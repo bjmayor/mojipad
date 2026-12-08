@@ -150,7 +150,9 @@ Windows 和 Linux 上用 Ctrl 代替 ⌘。
 
 如果装了**语言服务器**（rust-analyzer、gopls、clangd、pyright、typescript-language-server、intelephense、ruby-lsp 等），Mojipad 会自动启动它，改用它给出的精确结果（知道类型，调用关系也是真实的）。没装的话，仍然用内置索引。
 
-不想用语言服务器的话，在 `settings.json` 里设置 `"language_servers": false`。
+- **找得到**：和你的终端一样，读取登录 shell 的 `PATH`（nvm、fnm、asdf、mise、gvm、rbenv 等都能找到），再加上常见的工具目录；每个都会先检查能不能运行。
+- **没装？一键安装**：打开文件时会提示。npm 类（intelephense、pyright、typescript-language-server）和 gopls 装在 Mojipad 自己的目录里，不碰全局环境；rust-analyzer 用 rustup 安装；clangd 用 Apple 命令行工具或官方发布包。
+- **可切换**：状态栏显示当前语言服务器和版本，点一下可以在已安装的多个版本之间切换、选择其他路径，或者关闭这个语言的语言服务器。选择保存在 `settings.json`（`"language_server_paths": {"php": "…"}`、`"language_servers_off": ["php"]`；`"language_servers": false` 全部关闭）。
 
 **文件夹工具**（文件菜单）：
 - **在文件夹中查找**（⇧⌘F）：

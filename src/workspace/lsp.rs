@@ -2,19 +2,27 @@
 //! about open files, asked first by code navigation (which falls back to the
 //! built-in index when there's no server or no answer).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use gpui_kit::component::{
+    Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    notification::Notification,
+};
 use gpui_kit::*;
 use mojipad_core::code::{self, Lang, Location, Tag};
-use mojipad_core::lsp::{self, Client, Server};
+use mojipad_core::lsp::{self, Client};
+use mojipad_core::servers::{self, Found, Installed, Source};
 use mojipad_core::encoding;
 use serde_json::Value;
 
 use super::Workspace;
+use crate::i18n::tr;
 
 /// A document's link to its language server, shared with the editor's
 /// providers.
@@ -74,14 +82,49 @@ enum Slot {
     Failed,
 }
 
+/// Servers found for a language.
+enum Discovery {
+    Searching(Vec<u64>),
+    Done {
+        found: Vec<Found>,
+        /// What installing one needs first ("Node.js (npm)"), when none
+        /// was found.
+        missing: Option<&'static str>,
+    },
+}
+
+/// A running server: (language key, executable, project root).
+type SlotKey = (&'static str, PathBuf, PathBuf);
+
 #[derive(Default)]
 pub(super) struct LspState {
-    servers: HashMap<(String, PathBuf), Slot>,
-    found: HashMap<Lang, Option<Server>>,
+    servers: HashMap<SlotKey, Slot>,
+    found: HashMap<&'static str, Discovery>,
+    /// Languages offered an install this session.
+    prompted: HashSet<&'static str>,
+    installing: HashSet<&'static str>,
+    /// Notifications to show at the next render (they need the window).
+    notes: Vec<Notification>,
+}
+
+/// What the status bar says about a document's server.
+pub(super) enum ServerState {
+    Searching,
+    None,
+    Off,
+    Installing(&'static str),
+    Starting(String),
+    Ready(String),
+    Failed(String),
 }
 
 impl Workspace {
-    /// Connect a document to its language server (starting it if needed).
+    fn servers_dir(&self) -> PathBuf {
+        self.data_dir.join("servers")
+    }
+
+    /// Connect a document to its language server (finding and starting it
+    /// if needed).
     pub(super) fn lsp_attach(&mut self, id: u64, cx: &mut Context<Self>) {
         if !self.settings.language_servers {
             return;
@@ -93,16 +136,66 @@ impl Workspace {
         }
         let Some(path) = doc.path.clone() else { return };
         let Some(lang) = Lang::for_path(&path) else { return };
-        let server = self.lsp.found.entry(lang).or_insert_with(|| lsp::server_for(lang)).clone();
-        let Some(server) = server else { return };
-        let root = lsp::project_root(&path, lang, self.sidebar.root.as_deref());
-        let key = (server.name.to_string(), root.clone());
+        let key = servers::lang_key(lang);
         {
             let mut d = doc.lsp.lock().unwrap();
             d.close();
-            *d = LspDoc { path: Some(path), lang: Some(lang), ..Default::default() };
+            *d = LspDoc { path: Some(path.clone()), lang: Some(lang), ..Default::default() };
         }
-        match self.lsp.servers.get_mut(&key) {
+        if self.settings.language_servers_off.iter().any(|k| k == key) {
+            return;
+        }
+        let chosen = self.settings.language_server_paths.get(key).cloned();
+        let found = match self.lsp.found.get_mut(key) {
+            Some(Discovery::Searching(waiting)) => {
+                waiting.push(id);
+                return;
+            }
+            Some(Discovery::Done { found, missing }) => {
+                if found.is_empty() {
+                    let missing = *missing;
+                    self.lsp_offer_install(lang, missing, cx);
+                    return;
+                }
+                servers::choose(found, chosen.as_deref()).or(found.first()).cloned()
+            }
+            None => {
+                self.lsp.found.insert(key, Discovery::Searching(vec![id]));
+                let dir = self.servers_dir();
+                let task = cx.background_executor().spawn(async move {
+                    let mut found = servers::discover(lang, Some(&dir));
+                    if let Some(c) = chosen
+                        && servers::choose(&found, Some(&c)).is_none()
+                        && let Some(f) = servers::at_path(lang, &c)
+                    {
+                        found.insert(0, f);
+                    }
+                    let missing = if found.is_empty() { servers::installable(lang).and_then(servers::missing_tool) } else { None };
+                    (found, missing)
+                });
+                cx.spawn(async move |this, cx| {
+                    let (found, missing) = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        let waiting = match this.lsp.found.insert(key, Discovery::Done { found, missing }) {
+                            Some(Discovery::Searching(w)) => w,
+                            _ => Vec::new(),
+                        };
+                        for id in waiting {
+                            this.lsp_attach(id, cx);
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+        };
+        let Some(found) = found else { return };
+        let server = found.server();
+        let root = lsp::project_root(&path, lang, self.sidebar.root.as_deref());
+        let slot_key = (key, server.exe.clone(), root.clone());
+        match self.lsp.servers.get_mut(&slot_key) {
             Some(Slot::Ready(c)) if c.is_alive() => {
                 let c = c.clone();
                 self.lsp_connect(id, c, cx);
@@ -110,26 +203,24 @@ impl Workspace {
             Some(Slot::Starting(waiting)) => waiting.push(id),
             Some(Slot::Failed) => {}
             _ => {
-                self.lsp.servers.insert(key.clone(), Slot::Starting(vec![id]));
+                self.lsp.servers.insert(slot_key.clone(), Slot::Starting(vec![id]));
                 let task = cx.background_executor().spawn(async move { Client::start(server, &root) });
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
                     let _ = this.update(cx, |this, cx| {
-                        let waiting = match this.lsp.servers.remove(&key) {
-                            Some(Slot::Starting(w)) => w,
-                            _ => Vec::new(),
-                        };
+                        // Gone meanwhile (switched or turned off): let it stop.
+                        let Some(Slot::Starting(waiting)) = this.lsp.servers.remove(&slot_key) else { return };
                         match result {
                             Ok(c) => {
                                 let c = Arc::new(c);
-                                this.lsp.servers.insert(key, Slot::Ready(c.clone()));
+                                this.lsp.servers.insert(slot_key, Slot::Ready(c.clone()));
                                 for id in waiting {
                                     this.lsp_connect(id, c.clone(), cx);
                                 }
                                 this.watch_lsp_progress(cx);
                             }
                             Err(_) => {
-                                this.lsp.servers.insert(key, Slot::Failed);
+                                this.lsp.servers.insert(slot_key, Slot::Failed);
                             }
                         }
                         cx.notify();
@@ -147,6 +238,184 @@ impl Workspace {
         let mut d = self.docs[ix].lsp.lock().unwrap();
         d.client = Some(client);
         d.sync(&text);
+    }
+
+    /// Stop `key`'s servers and reconnect its documents (after a switch).
+    fn lsp_restart(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.lsp.servers.retain(|k, _| k.0 != key);
+        let ids: Vec<u64> = self
+            .docs
+            .iter()
+            .filter(|d| d.path.as_deref().and_then(Lang::for_path).is_some_and(|l| servers::lang_key(l) == key))
+            .map(|d| d.id)
+            .collect();
+        for id in ids {
+            if let Some(ix) = self.doc_ix(id)
+                && let Ok(mut d) = self.docs[ix].lsp.lock()
+            {
+                d.close();
+                d.client = None;
+            }
+            self.lsp_attach(id, cx);
+        }
+        cx.notify();
+    }
+
+    /// Offer once per session to install a server for `lang`.
+    fn lsp_offer_install(&mut self, lang: Lang, missing: Option<&'static str>, cx: &mut Context<Self>) {
+        let key = servers::lang_key(lang);
+        let Some(spec) = servers::installable(lang) else { return };
+        if self.settings.no_install_prompt.iter().any(|k| k == key) || !self.lsp.prompted.insert(key) {
+            return;
+        }
+        let view = cx.entity();
+        let lang_name = servers::lang_name(lang);
+        let message = match missing {
+            Some(tool) => format!("{}{tool}{}{}", tr("需要先安装 ", "Install "), tr("，然后才能一键安装 ", " first; then Mojipad can install "), spec.name),
+            None => format!(
+                "{}{}{}",
+                tr("装上 ", "Install "),
+                spec.name,
+                tr(
+                    "，跳转定义、查找引用会按类型精确匹配（现在用的是内置索引）。",
+                    " for exact, type-aware definitions and references (now using the built-in index).",
+                )
+            ),
+        };
+        let title = format!("{lang_name} {}", tr("语言服务器", "language server"));
+        let never = view.clone();
+        let mut note = Notification::info(message)
+            .title(title)
+            .id1::<LspState>(key)
+            .autohide(false)
+            .content(move |_, _, cx| {
+                let never = never.clone();
+                let me = cx.entity();
+                div()
+                    .w_full()
+                    .pt_1()
+                    .child(Button::new("never").ghost().xsmall().label(tr("不再提示", "Don't ask again")).on_click(
+                        move |_, window, cx| {
+                            never.update(cx, |this, cx| {
+                                this.settings.no_install_prompt.push(key.to_string());
+                                this.schedule_persist(cx);
+                            });
+                            me.update(cx, |n, cx| n.dismiss(window, cx));
+                        },
+                    ))
+                    .into_any_element()
+            });
+        if missing.is_none() {
+            note = note.action(move |_, _, cx| {
+                let view = view.clone();
+                let me = cx.entity();
+                Button::new("install").primary().small().label(tr("安装", "Install")).on_click(move |_, window, cx| {
+                    view.update(cx, |this, cx| this.lsp_install(lang, cx));
+                    me.update(cx, |n, cx| n.dismiss(window, cx));
+                })
+            });
+        }
+        self.lsp.notes.push(note);
+        // Screenshots of the install flow press "Install" by themselves.
+        #[cfg(debug_assertions)]
+        if missing.is_none() && std::env::var_os("MOJIPAD_DEBUG_INSTALL").is_some() {
+            self.lsp_install(lang, cx);
+        }
+        cx.notify();
+    }
+
+    /// Install `lang`'s server in the background, then use it.
+    pub(super) fn lsp_install(&mut self, lang: Lang, cx: &mut Context<Self>) {
+        let key = servers::lang_key(lang);
+        let Some(spec) = servers::installable(lang) else { return };
+        if !self.lsp.installing.insert(key) {
+            return;
+        }
+        let dir = self.servers_dir();
+        let task = cx.background_executor().spawn(async move { servers::install(spec, &dir, &mut |_| {}) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.lsp.installing.remove(key);
+                let note = match result {
+                    Ok(Installed::Done) => {
+                        // Find it again (it may be the only one) and use it.
+                        this.lsp.found.remove(key);
+                        this.settings.language_servers_off.retain(|k| k != key);
+                        this.lsp_restart(key, cx);
+                        Notification::success(format!("{} {}", spec.name, tr("已安装，正在启动。", "is installed and starting.")))
+                    }
+                    Ok(Installed::Started) => Notification::info(tr(
+                        "已打开 Apple 的命令行工具安装程序。装好后重新打开文件即可使用 clangd。",
+                        "Apple's command line tools installer is open. Reopen the file once it's done to use clangd.",
+                    )),
+                    Err(e) => Notification::error(format!(
+                        "{}{}\n{e}\n{}{}",
+                        tr("安装失败：", "Couldn't install "),
+                        spec.name,
+                        tr("也可以手动安装：", "To install by hand: "),
+                        spec.hint
+                    ))
+                    .autohide(false),
+                };
+                this.lsp.notes.push(note);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Use the server at `exe` for `key`'s language.
+    fn lsp_use(&mut self, key: &'static str, exe: PathBuf, cx: &mut Context<Self>) {
+        self.settings.language_servers_off.retain(|k| k != key);
+        // Not among those found: look again (that checks the chosen path).
+        if let Some(Discovery::Done { found, .. }) = self.lsp.found.get(key)
+            && servers::choose(found, Some(&exe)).is_none()
+        {
+            self.lsp.found.remove(key);
+        }
+        self.settings.language_server_paths.insert(key.to_string(), exe);
+        self.schedule_persist(cx);
+        self.lsp_restart(key, cx);
+    }
+
+    /// Pick a server executable by hand.
+    fn lsp_choose_path(&mut self, lang: Lang, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+        let key = servers::lang_key(lang);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = rx.await else { return };
+            let Some(p) = paths.pop() else { return };
+            let check = p.clone();
+            let found = cx.background_executor().spawn(async move { servers::at_path(lang, &check) }).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(f) = found else { return };
+                if let Some(Discovery::Done { found, .. }) = this.lsp.found.get_mut(key) {
+                    found.retain(|x| x.exe != f.exe);
+                    found.insert(0, f);
+                }
+                this.lsp_use(key, p, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn lsp_toggle_off(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        if self.settings.language_servers_off.iter().any(|k| k == key) {
+            self.settings.language_servers_off.retain(|k| k != key);
+        } else {
+            self.settings.language_servers_off.push(key.to_string());
+        }
+        self.schedule_persist(cx);
+        self.lsp_restart(key, cx);
+    }
+
+    /// Show queued notifications (called from render).
+    pub(super) fn show_lsp_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for note in std::mem::take(&mut self.lsp.notes) {
+            window.push_notification(note, cx);
+        }
     }
 
     /// Tell the server about edits, shortly after typing stops.
@@ -207,21 +476,158 @@ impl Workspace {
         .detach();
     }
 
-    /// "rust-analyzer", "rust-analyzer: Indexing (40%)", "… starting".
-    pub(super) fn lsp_status(&self) -> Option<String> {
+    /// The active document's language and the server it uses (if found).
+    fn lsp_current(&self) -> Option<(Lang, Option<&Found>)> {
         let doc = self.docs.get(self.active)?;
-        let path = doc.path.as_ref()?;
-        let lang = Lang::for_path(path)?;
-        let server = self.lsp.found.get(&lang)?.as_ref()?;
-        let root = lsp::project_root(path, lang, self.sidebar.root.as_deref());
-        match self.lsp.servers.get(&(server.name.to_string(), root))? {
-            Slot::Starting(_) => Some(format!("{} {}", server.name, crate::i18n::tr("启动中…", "starting…"))),
-            Slot::Ready(c) if c.is_alive() => Some(match c.progress() {
-                Some(p) => format!("{}: {p}", server.name),
-                None => server.name.to_string(),
-            }),
-            _ => None,
+        if doc.compare.is_some() || doc.panel.is_some() {
+            return None;
         }
+        let lang = Lang::for_path(doc.path.as_ref()?)?;
+        let key = servers::lang_key(lang);
+        let found = match self.lsp.found.get(key) {
+            Some(Discovery::Done { found, .. }) => {
+                let chosen = self.settings.language_server_paths.get(key);
+                servers::choose(found, chosen.map(PathBuf::as_path)).or(found.first())
+            }
+            _ => None,
+        };
+        Some((lang, found))
+    }
+
+    /// The active document's server, for the status bar.
+    pub(super) fn lsp_state(&self) -> Option<(Lang, ServerState)> {
+        if !self.settings.language_servers {
+            return None;
+        }
+        let (lang, found) = self.lsp_current()?;
+        let key = servers::lang_key(lang);
+        if let Some(spec) = servers::installable(lang).filter(|_| self.lsp.installing.contains(key)) {
+            return Some((lang, ServerState::Installing(spec.name)));
+        }
+        if self.settings.language_servers_off.iter().any(|k| k == key) {
+            return Some((lang, ServerState::Off));
+        }
+        let Some(found) = found else {
+            return Some((lang, if matches!(self.lsp.found.get(key), Some(Discovery::Done { .. })) { ServerState::None } else { ServerState::Searching }));
+        };
+        let path = self.docs.get(self.active)?.path.as_ref()?;
+        let root = lsp::project_root(path, lang, self.sidebar.root.as_deref());
+        let label = found.label();
+        Some((
+            lang,
+            match self.lsp.servers.get(&(key, found.exe.clone(), root)) {
+                Some(Slot::Ready(c)) if c.is_alive() => ServerState::Ready(match c.progress() {
+                    Some(p) => format!("{}: {p}", found.spec.name),
+                    None => label,
+                }),
+                Some(Slot::Starting(_)) | None => ServerState::Starting(label),
+                _ => ServerState::Failed(label),
+            },
+        ))
+    }
+
+    /// What the status bar says about the active document's language
+    /// server ("intelephense 1.18.5", "No language server" …).
+    pub fn language_server_label(&self) -> Option<String> {
+        self.lsp_state().map(|(_, s)| state_label(&s))
+    }
+
+    /// Use the server at `exe` for `lang` (as picking it in the status bar
+    /// menu does).
+    pub fn use_language_server(&mut self, lang: Lang, exe: PathBuf, cx: &mut Context<Self>) {
+        self.lsp_use(servers::lang_key(lang), exe, cx);
+    }
+
+    /// Turn `lang`'s language server off or back on.
+    pub fn toggle_language_server(&mut self, lang: Lang, cx: &mut Context<Self>) {
+        self.lsp_toggle_off(servers::lang_key(lang), cx);
+    }
+
+    /// The status bar's server button and its menu.
+    pub(super) fn render_lsp_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (lang, state) = self.lsp_state()?;
+        let key = servers::lang_key(lang);
+        let label = state_label(&state);
+        let found: Vec<Found> = match self.lsp.found.get(key) {
+            Some(Discovery::Done { found, .. }) => found.clone(),
+            _ => Vec::new(),
+        };
+        let missing = match self.lsp.found.get(key) {
+            Some(Discovery::Done { missing, .. }) => *missing,
+            _ => None,
+        };
+        let current = self.lsp_current().and_then(|(_, f)| f.map(|f| f.exe.clone()));
+        let off = matches!(state, ServerState::Off);
+        let installing = matches!(state, ServerState::Installing(_));
+        let view = cx.entity();
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+        Some(
+            Button::new("lsp")
+                .ghost()
+                .xsmall()
+                .label(label)
+                .tooltip(tr("语言服务器：切换版本、安装或关闭", "Language server: switch, install or turn off"))
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu: PopupMenu, window, _| {
+                    let mut menu = menu.label(format!("{} {}", servers::lang_name(lang), tr("语言服务器", "language server")));
+                    for f in &found {
+                        let shown = match &home {
+                            Some(h) if f.exe.starts_with(h) => format!("~/{}", f.exe.strip_prefix(h).unwrap_or(&f.exe).display()),
+                            _ => f.exe.display().to_string(),
+                        };
+                        let exe = f.exe.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("{}    {shown}", f.label()))
+                                .checked(!off && current.as_ref() == Some(&f.exe))
+                                .on_click(window.listener_for(&view, move |this, _, _, cx| this.lsp_use(key, exe.clone(), cx))),
+                        );
+                    }
+                    if found.is_empty() {
+                        menu = menu.label(tr("没有找到已安装的语言服务器", "None installed"));
+                    }
+                    menu = menu.separator();
+                    if let Some(spec) = servers::installable(lang) {
+                        let ours = found.iter().any(|f| f.source == Source::Mojipad);
+                        if let Some(tool) = missing.filter(|t| !t.is_empty()) {
+                            menu = menu.label(format!("{}{}{}{tool}", tr("安装 ", "Installing "), spec.name, tr(" 需要先装 ", " needs ")));
+                        } else if !installing {
+                            menu = menu.item(
+                                PopupMenuItem::new(format!(
+                                    "{}{}",
+                                    if ours { tr("安装最新版 ", "Install Latest ") } else { tr("安装 ", "Install ") },
+                                    spec.name
+                                ))
+                                .on_click(window.listener_for(&view, move |this, _, _, cx| this.lsp_install(lang, cx))),
+                            );
+                        }
+                    } else if found.is_empty()
+                        && let Some(spec) = servers::specs(lang).first()
+                    {
+                        menu = menu.label(format!("{}{}", tr("手动安装：", "Install with: "), spec.hint));
+                    }
+                    menu = menu.item(
+                        PopupMenuItem::new(tr("选择其他路径…", "Choose Another Path…"))
+                            .on_click(window.listener_for(&view, move |this, _, window, cx| this.lsp_choose_path(lang, window, cx))),
+                    );
+                    menu.item(
+                        PopupMenuItem::new(format!("{}{}", tr("不使用语言服务器（", "Don't Use a Language Server for "), servers::lang_name(lang)) + tr("）", ""))
+                            .checked(off)
+                            .on_click(window.listener_for(&view, move |this, _, _, cx| this.lsp_toggle_off(key, cx))),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+}
+
+fn state_label(state: &ServerState) -> String {
+    match state {
+        ServerState::Searching => tr("正在查找语言服务器…", "Finding language server…").to_string(),
+        ServerState::None => tr("无语言服务器", "No language server").to_string(),
+        ServerState::Off => tr("语言服务器已关闭", "Language server off").to_string(),
+        ServerState::Installing(n) => format!("{}{n}…", tr("正在安装 ", "Installing ")),
+        ServerState::Starting(l) => format!("{l} {}", tr("启动中…", "starting…")),
+        ServerState::Ready(l) => l.clone(),
+        ServerState::Failed(l) => format!("{l} {}", tr("启动失败", "failed to start")),
     }
 }
 

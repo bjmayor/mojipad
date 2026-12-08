@@ -12,6 +12,7 @@ mod lang_data;
 pub mod memory;
 pub mod mojibake;
 pub mod recent;
+pub mod servers;
 pub mod session;
 pub mod tree;
 pub mod vcs;

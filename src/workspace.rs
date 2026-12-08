@@ -54,11 +54,26 @@ struct Settings {
     vim_mode: bool,
     /// Use installed language servers for code navigation.
     language_servers: bool,
+    /// The server executable chosen per language ("php" → path).
+    language_server_paths: std::collections::BTreeMap<String, PathBuf>,
+    /// Languages with their language server turned off.
+    language_servers_off: Vec<String>,
+    /// Languages not to offer installing a server for.
+    no_install_prompt: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { soft_wrap: false, line_numbers: true, font_size: DEFAULT_FONT_SIZE, vim_mode: false, language_servers: true }
+        Self {
+            soft_wrap: false,
+            line_numbers: true,
+            font_size: DEFAULT_FONT_SIZE,
+            vim_mode: false,
+            language_servers: true,
+            language_server_paths: Default::default(),
+            language_servers_off: Vec::new(),
+            no_install_prompt: Vec::new(),
+        }
     }
 }
 
@@ -1701,7 +1716,8 @@ impl Workspace {
                 }
             });
 
-        let index_label = self.index_status().or_else(|| self.lsp_status()).map(|m| div().text_xs().text_color(cx.theme().muted_foreground).child(m));
+        let lsp_btn = self.render_lsp_button(cx);
+        let index_label = self.index_status().map(|m| div().text_xs().text_color(cx.theme().muted_foreground).child(m));
         let vim_label = self.vim_status().map(|m| {
             div().px_1().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().primary).child(m)
         });
@@ -1751,6 +1767,7 @@ impl Workspace {
                     language_label(&lang)
                 },
             ))
+            .when_some(lsp_btn, |bar, b| bar.right(b))
             .when_some(vcs_btn, |bar, b| bar.right(b))
             .right(eol_btn)
             .right(encoding_btn)
@@ -1813,6 +1830,7 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.show_lsp_notes(window, cx);
         self.sync_vim_cursor(cx);
         self.sync_compare_scroll(cx);
         let active = self.active.min(self.docs.len().saturating_sub(1));

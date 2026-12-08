@@ -214,3 +214,10 @@ Vim 模式在「显示」菜单打开，默认关闭。
 - **测试**：
   - 核心测试实测了 rust-analyzer、clangd、gopls 三个服务器。
   - UI 测试：B::run 和 A::run 同名时，F12 直接跳到正确的那个；调用者只列出真实的那一次调用。
+
+0.4.1（语言服务器好用性）：
+- `mojipad-core::servers`：读取登录 shell 的 PATH（`$SHELL -ilc`，一次、后台）+ nvm/fnm/gvm/volta/asdf/mise/Homebrew/CLT 等目录；每个候选跑 `--version`（npm 包读 package.json），rustup 占位符这类跑不起来的剔除；启动时把服务器自己的目录和 node 的目录放到 PATH 前面。
+- 一键安装：npm / go install 装到 `<数据目录>/servers/<名字>/<版本>/`；rust-analyzer 用 rustup（没有就下官方二进制）；clangd 在 macOS 调 `xcode-select --install`，其他系统下官方 zip；C# 用 `dotnet tool install`。
+- 状态栏按钮：显示服务器和版本；菜单可切换、安装、选路径、按语言关闭；首次缺服务器时弹通知（安装 / 不再提示）。
+- 下一步（0.4.2）：项目里的版本文件（rust-toolchain.toml、.nvmrc、.tool-versions、go.mod toolchain、.python-version）和 `.mojipad/settings.json` 固定版本；项目文件只能指定版本、不能指定路径（安全）。
+

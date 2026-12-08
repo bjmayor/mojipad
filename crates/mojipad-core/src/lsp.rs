@@ -17,7 +17,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::code::Lang;
-use crate::vcs;
 
 /// A language server Mojipad knows how to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,31 +26,9 @@ pub struct Server {
     pub args: &'static [&'static str],
 }
 
-/// Candidates per language, best first: (executable, arguments).
-fn candidates(lang: Lang) -> &'static [(&'static str, &'static [&'static str])] {
-    match lang {
-        Lang::Rust => &[("rust-analyzer", &[])],
-        Lang::Go => &[("gopls", &[])],
-        Lang::C | Lang::Cpp => &[("clangd", &[])],
-        Lang::Python => &[
-            ("basedpyright-langserver", &["--stdio"]),
-            ("pyright-langserver", &["--stdio"]),
-            ("pylsp", &[]),
-        ],
-        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => &[("typescript-language-server", &["--stdio"])],
-        Lang::Ruby => &[("ruby-lsp", &[]), ("solargraph", &["stdio"])],
-        Lang::Php => &[("intelephense", &["--stdio"])],
-        Lang::CSharp => &[("csharp-ls", &[])],
-        Lang::Java => &[("jdtls", &[])],
-    }
-}
-
-/// The installed server for `lang`, if any.
+/// The installed server to use for `lang` (the first that works), if any.
 pub fn server_for(lang: Lang) -> Option<Server> {
-    candidates(lang).iter().find_map(|(name, args)| {
-        let exe = vcs::find_tool(name)?;
-        Some(Server { name, exe, args })
-    })
+    crate::servers::discover(lang, None).first().map(crate::servers::Found::server)
 }
 
 /// LSP `languageId` of a language.
@@ -128,7 +105,7 @@ impl Client {
     /// handshake.
     pub fn start(server: Server, root: &Path) -> Result<Client, String> {
         let mut cmd = Command::new(&server.exe);
-        cmd.args(server.args).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.args(server.args).env("PATH", crate::servers::spawn_path(&server.exe)).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

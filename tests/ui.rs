@@ -697,3 +697,55 @@ async fn language_server_definition(cx: &mut TestAppContext) {
     let refs: Vec<usize> = cx.update(|cx| view.read(cx).reference_results()).into_iter().map(|r| r.1).collect();
     assert_eq!(refs, [4, 7]);
 }
+
+/// The status bar names the server in use; switching to another copy and
+/// turning servers off are remembered in settings.json.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn language_server_switching(cx: &mut TestAppContext) {
+    use mojipad_core::code::Lang;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("lsp-switch");
+    // Fake servers: they print a version and exit (so they fail to start).
+    let fake = |v: &str| {
+        let p = dir.join("bin").join(v).join("intelephense");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, format!("#!/bin/sh\necho 'intelephense {v}'\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let (a, b) = (fake("9.9.1"), fake("9.9.2"));
+    let php = dir.join("index.php");
+    std::fs::write(&php, "<?php\nfunction hello() {}\nhello();\n").unwrap();
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let settings = serde_json::json!({ "language_servers": true, "language_server_paths": { "php": a } });
+    std::fs::write(data.join("settings.json"), settings.to_string()).unwrap();
+    let (_h, view) = open(cx, &data, vec![php]).await;
+
+    let label = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).language_server_label()).unwrap_or_default();
+    let wait_for = |cx: &mut TestAppContext, want: &str| {
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let l = label(cx);
+            if l.contains(want) && !l.contains("…") {
+                return l;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("status never showed {want}: {}", label(cx));
+    };
+    wait_for(cx, "intelephense 9.9.1");
+
+    cx.update(|cx| view.update(cx, |w, cx| w.use_language_server(Lang::Php, b.clone(), cx)));
+    wait_for(cx, "intelephense 9.9.2");
+
+    cx.update(|cx| view.update(cx, |w, cx| w.toggle_language_server(Lang::Php, cx)));
+    cx.run_until_parked();
+    assert!(["语言服务器已关闭", "Language server off"].contains(&label(cx).as_str()), "{}", label(cx));
+
+    cx.update(|cx| view.update(cx, |w, cx| w.persist_now(cx)));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(data.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(saved["language_server_paths"]["php"], serde_json::json!(b));
+    assert_eq!(saved["language_servers_off"], serde_json::json!(["php"]));
+}

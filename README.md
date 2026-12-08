@@ -153,8 +153,20 @@ for 200 files) and matches by name, like GitHub's code navigation. When a
 **language server** is installed (rust-analyzer, gopls, clangd, pyright,
 typescript-language-server, intelephense, ruby-lsp …), Mojipad starts it and
 uses its exact answers (types, real call hierarchy) instead, falling back to
-the index otherwise. Turn this off with `"language_servers": false` in
-`settings.json`.
+the index otherwise.
+
+- It finds servers wherever your shell would: your login shell's `PATH`
+  (nvm, fnm, asdf, mise, gvm, rbenv …) plus the usual tool folders, and checks
+  each one runs.
+- Missing one? Mojipad offers to **install it with one click**: npm servers
+  (intelephense, pyright, typescript-language-server) and gopls go into
+  Mojipad's own folder, rust-analyzer via rustup, clangd via Apple's command
+  line tools or the official release.
+- The server's name and version sit in the status bar; click it to **switch
+  between installed copies**, pick another path, or turn servers off for that
+  language. Choices are saved in `settings.json`
+  (`"language_server_paths": {"php": "…"}`, `"language_servers_off": ["php"]`;
+  `"language_servers": false` turns them all off).
 
 **Folder tools** (File menu):
 - *Find in Folder* (⇧⌘F) searches every text file in a folder **whatever its

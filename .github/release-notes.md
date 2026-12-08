@@ -1,6 +1,15 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.4.1 / 新功能
+
+- **Finds your language servers wherever your shell does** (nvm, fnm, asdf, mise, gvm …), and checks each one actually runs.
+  像终端一样找到语言服务器（nvm、fnm、asdf、mise、gvm 等），并确认能运行。
+- **One-click install** when a server is missing (intelephense, pyright, typescript-language-server, gopls, rust-analyzer, clangd …), into Mojipad's own folder.
+  缺语言服务器时一键安装，装在 Mojipad 自己的目录里。
+- **Status bar switcher**: see the server and version, switch between installed copies, pick a path, or turn it off per language.
+  状态栏显示语言服务器和版本，可切换版本、选择路径、按语言关闭。
+
 ### What's new in 0.4 / 新功能 — a code reader
 
 - **Go to Definition** (F12 or ⌘-click) with **Back / Forward** (⌃- / ⌃⇧-), **Find References** (⇧F12) and **Show Callers** (⌥⇧H), each result labelled with the function it sits in.
