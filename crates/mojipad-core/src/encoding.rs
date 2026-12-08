@@ -312,7 +312,12 @@ pub fn analyze(bytes: &[u8], tld: Option<&[u8]>) -> Detection {
 fn is_utf8(bytes: &[u8]) -> bool {
     match std::str::from_utf8(bytes) {
         Ok(_) => true,
-        Err(e) => e.error_len().is_none() && e.valid_up_to() > 0 && e.valid_up_to() + 4 > bytes.len(),
+        // The valid part must itself contain multi-byte UTF-8: a lone
+        // high byte at the end of ASCII text ("café" in Latin-1, cut after
+        // the é) is far more likely a legacy encoding.
+        Err(e) => {
+            e.error_len().is_none() && e.valid_up_to() + 4 > bytes.len() && !bytes[..e.valid_up_to()].is_ascii()
+        }
     }
 }
 
@@ -380,10 +385,20 @@ fn statistical(bytes: &[u8], sample: &[u8], tld: Option<&[u8]>) -> Detection {
         (Some(p), Some(&(best, s))) if s.value > p.value + 0.15 => best,
         (Some(_), _) => primary,
         // chardetng chose a single-byte encoding, but the bytes read as
-        // natural CJK text (happens with very short files).
-        (None, Some(&(best, s))) if s.value >= 0.6 && s.letters >= 2 => best,
+        // natural CJK text that chardetng itself would pick under some
+        // locale (happens with very short files).
+        (None, Some(&(best, s))) if s.value >= 0.6 && s.letters >= 2 && guesses.contains(&best) => best,
         _ if clean.contains(&primary) || clean.is_empty() => primary,
         _ => clean[0],
+    };
+
+    // The locale bias pulled a Western/Cyrillic/… file into a CJK encoding
+    // (German "über" in GBK reads as the rare "黚er"): if that reading
+    // isn't natural and the unbiased guess is a single-byte encoding, use it.
+    let unbiased = det.guess(None, chardetng::Utf8Detection::Allow);
+    let chosen = match cjk.iter().find(|(e, _)| *e == chosen) {
+        Some((_, s)) if s.value < 0.5 && !CJK.contains(&unbiased) && decodes_cleanly(unbiased, sample) => unbiased,
+        _ => chosen,
     };
 
     let confidence = if !decodes_cleanly(chosen, sample) {
@@ -687,6 +702,23 @@ mod tests {
         }
         // And Chinese stays Chinese on a Korean system.
         assert_eq!(detect(&enc_bytes(GBK, ZH), Some(b"kr")).encoding, GBK);
+    }
+
+    #[test]
+    fn western_text_on_east_asian_systems() {
+        // The locale bias used to read Latin-1 umlauts as rare hanzi ("黚er").
+        let de = "Die Straße führt über die Brücke nach Köln.\n";
+        for tld in [&b"cn"[..], b"tw", b"jp", b"kr"] {
+            let d = decode_auto(&enc_bytes(WINDOWS_1252, de), Some(tld));
+            assert_eq!(d.text, de, "{:?}", std::str::from_utf8(tld));
+        }
+    }
+
+    #[test]
+    fn lone_high_byte_at_end_is_not_truncated_utf8() {
+        // "rediffusé" in Latin-1, cut right after the é.
+        assert_eq!(detect(b"Le film a \xe9t\xe9 rediffus\xe9", None).encoding, WINDOWS_1252);
+        assert_eq!(detect(b" rediffus\xe9", None).encoding, WINDOWS_1252);
     }
 
     #[test]

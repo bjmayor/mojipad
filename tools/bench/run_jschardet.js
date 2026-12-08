@@ -9,5 +9,8 @@ for (const m of manifest) {
   const data = fs.readFileSync(path.join(out, "samples", m.id + ".bin"));
   try { preds[m.id] = jschardet.detect(data).encoding || null; } catch { preds[m.id] = null; }
 }
-const version = require("jschardet/package.json").version;
+// The package doesn't export package.json; find it next to the entry point.
+let dir = path.dirname(require.resolve("jschardet"));
+while (!fs.existsSync(path.join(dir, "package.json"))) dir = path.dirname(dir);
+const version = JSON.parse(fs.readFileSync(path.join(dir, "package.json"))).version;
 fs.writeFileSync(path.join(out, `pred-jschardet ${version}.json`), JSON.stringify(preds));

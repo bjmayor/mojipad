@@ -101,11 +101,12 @@ fn main() {
     for (name, preds) in &others {
         detectors.push((name.clone(), Box::new(move |s, _| preds.get(&s.id).cloned().flatten().and_then(|l| resolve(&l)))));
     }
-    // Same detectors on a Simplified Chinese system (locale hint "cn").
-    let biased: Vec<Detector> = vec![
-        ("**Mojipad**, zh-CN system".into(), Box::new(|_, b| Some(analyze(b, Some(b"cn")).encoding.encoding))),
-        ("chardetng, zh-CN system".into(), Box::new(move |_, b| Some(chardetng(b, Some(b"cn"))))),
-    ];
+    // The same two on East Asian systems (chardetng's locale hint).
+    let mut biased: Vec<Detector> = Vec::new();
+    for (tld, system) in [(&b"cn"[..], "zh-CN"), (b"tw", "zh-TW"), (b"jp", "ja-JP"), (b"kr", "ko-KR")] {
+        biased.push((format!("**Mojipad**, {system} system"), Box::new(move |_, b| Some(analyze(b, Some(tld)).encoding.encoding))));
+        biased.push((format!("chardetng, {system} system"), Box::new(move |_, b| Some(chardetng(b, Some(tld))))));
+    }
 
     let groups: Vec<(String, String)> = {
         let mut g: Vec<(String, String)> = samples.iter().map(|s| (s.lang.clone(), s.encoding.clone())).collect();
@@ -126,6 +127,20 @@ fn main() {
             (fs::read(p.join(format!("{}.bin", s.id))).unwrap(), fs::read_to_string(p.join(format!("{}.txt", s.id))).unwrap())
         })
         .collect();
+
+    // BENCH_DIFF=cn|none: list samples Mojipad gets wrong but chardetng gets right.
+    if let Ok(mode) = std::env::var("BENCH_DIFF") {
+        let tld: Option<&[u8]> = if mode == "cn" { Some(b"cn") } else { None };
+        for (s, (bytes, truth)) in samples.iter().zip(&data) {
+            let ours = analyze(bytes, tld).encoding.encoding;
+            let theirs = chardetng(bytes, if mode == "cn" { None } else { tld });
+            if !correct(bytes, truth, Some(ours)) && correct(bytes, truth, Some(theirs)) {
+                let shown = ours.decode_without_bom_handling(bytes).0.replace('\n', " ");
+                println!("{} {} {} -> {} (should be {}): {}", s.id, s.lang, s.length, ours.name(), theirs.name(), shown.chars().take(60).collect::<String>());
+            }
+        }
+        return;
+    }
 
     let run = |dets: &[Detector]| {
         let mut rows = Vec::new();
