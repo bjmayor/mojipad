@@ -64,7 +64,7 @@ and notarized on macOS. MIT licensed.
 
 Tabs · find & replace with regular expressions (`$1` groups), every match
 highlighted · column selection and multiple cursors · Vim mode · compare files ·
-Git/SVN change marks · recent files · go to line · syntax highlighting for ~200 languages ·
+Git/SVN change marks · find in folder · convert a folder to UTF-8 · recent files · go to line · syntax highlighting for ~200 languages ·
 word wrap · zoom · light/dark mode following the system · drag & drop ·
 "Open With" integration · English and Chinese UI · encoding declared in the
 file (`<meta charset>`, `# coding:`) respected.
@@ -110,7 +110,8 @@ Ctrl instead of ⌘ on Windows and Linux.
 |---|---|
 | New / Open / Save / Save As | ⌘N / ⌘O / ⌘S / ⇧⌘S |
 | Close tab / next / previous | ⌘W / ⌃Tab / ⌃⇧Tab |
-| Find / Replace | ⌘F / ⇧⌘F (Ctrl+F / Ctrl+H) |
+| Find / Replace | ⌘F / ⌥⌘F (Ctrl+F / Ctrl+H) |
+| Find in folder | ⇧⌘F (Ctrl+Shift+F) |
 | Find next / previous | ⌘G / ⇧⌘G, Enter / ⇧Enter in the find bar (F3 / ⇧F3) |
 | Match case / whole word / regex | ⌥⌘C / ⌥⌘W / ⌥⌘R in the find bar |
 | Column selection | ⌥⇧ + drag; ⌥-click adds a cursor; ⌘⌥↑ / ⌘⌥↓ add cursors above / below |
@@ -129,6 +130,14 @@ branch, and its menu compares with the last commit or tells who last changed
 the current line. Uses the `git` / `svn` you have installed; Mojipad never
 commits or changes your repository.
 
+**Folder tools** (File menu):
+- *Find in Folder* (⇧⌘F) searches every text file in a folder **whatever its
+  encoding**: a GBK or Shift_JIS file is found just like a UTF-8 one. Plain
+  text or regex, `.gitignore` honoured, click a result to open it there.
+- *Convert Folder to UTF-8* lists the files that aren't UTF-8 yet with their
+  detected encoding and a preview; unsure guesses start unticked. Converting
+  keeps line endings and content, and backs up every original first.
+
 **Vim mode** (View → Vim Mode, off by default): normal, insert, visual and
 visual-line modes; motions (`hjkl w b e 0 ^ $ gg G f t % { }` …) with counts;
 operators `d c y > < gu gU` with text objects (`iw a" i( i{ ip` …); `x r J ~ p P
@@ -143,7 +152,6 @@ the BOM, convert line endings.
 
 Version 0.1 — the everyday editor is done. Planned next:
 - **Large files:** files over 1 GB (today's limit) opened instantly.
-- **Next:** find in folder, batch-convert a folder to UTF-8.
 
 Not planned: plugins, LSP/IDE features, AI, Markdown preview.
 

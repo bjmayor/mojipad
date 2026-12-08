@@ -29,6 +29,7 @@ use crate::actions::*;
 
 mod compare;
 mod find;
+mod folder;
 mod vcs;
 mod vim;
 pub use compare::CompareTarget;
@@ -63,6 +64,8 @@ enum ReadOnly {
     DecodeErrors,
     /// A compare tab.
     Compare,
+    /// A folder tool's tab.
+    Tool,
 }
 
 impl ReadOnly {
@@ -77,6 +80,7 @@ impl ReadOnly {
                 "Some bytes are invalid in this encoding. Opened read-only so no data is lost on save. Try reopening with another encoding (bottom right).",
             ),
             ReadOnly::Compare => tr("对比视图不能编辑或保存。", "A comparison can't be edited or saved."),
+            ReadOnly::Tool => tr("这个标签页没有可保存的内容。", "This tab has nothing to save."),
         }
     }
 }
@@ -126,6 +130,8 @@ struct Doc {
     /// Tab title instead of the file name (compare tabs).
     custom_title: Option<String>,
     compare: Option<compare::Compare>,
+    /// Find in Folder / Convert to UTF-8 tab.
+    panel: Option<folder::Panel>,
     vcs: Option<vcs::VcsInfo>,
     vcs_marks: Option<gpui_kit::component::input::GutterDecorationCollection>,
     vcs_task: Option<Task<()>>,
@@ -394,6 +400,23 @@ impl Workspace {
             cx.defer_in(window, move |this, window, cx| this.debug_find(&q, window, cx));
         }
         #[cfg(debug_assertions)]
+        if let Ok(q) = std::env::var("MOJIPAD_DEBUG_FOLDER") {
+            cx.defer_in(window, move |this, window, cx| {
+                if q == "convert" {
+                    this.open_convert_folder(window, cx);
+                    this.debug_scan_now();
+                } else {
+                    this.open_find_in_folder(window, cx);
+                    if let Some(folder::Panel::Search(p)) = this.docs[this.active].panel.as_ref() {
+                        let input = p.query.clone();
+                        input.update(cx, |i, cx| i.set_value(q.clone(), window, cx));
+                    }
+                    let id = this.docs[this.active].id;
+                    this.start_search(id, window, cx);
+                }
+            });
+        }
+        #[cfg(debug_assertions)]
         if std::env::var_os("MOJIPAD_DEBUG_COMPARE").is_some()
             && let Some(doc) = this.docs.get_mut(this.active)
             && let Some(st) = doc.path.as_deref().and_then(mojipad_core::vcs::status)
@@ -506,6 +529,7 @@ impl Workspace {
             find_marks: None,
             custom_title: None,
             compare: None,
+            panel: None,
             vcs: None,
             vcs_marks: None,
             vcs_task: None,
@@ -583,7 +607,7 @@ impl Workspace {
         let title = format!("{} — Mojipad", doc.title());
         window.set_window_title(&title);
         let focus = doc.editor.focus_handle(cx);
-        if !self.find.open {
+        if !self.find.open && doc.panel.is_none() {
             window.defer(cx, move |window, cx| focus.focus(window, cx));
         }
         if doc.id != self.vim_doc {
@@ -665,8 +689,8 @@ impl Workspace {
         let doc = &self.docs[ix];
         // Writing back a binary file or one with undecodable bytes would
         // corrupt it; only after "Edit Anyway" is that the user's call.
-        if doc.readonly == Some(ReadOnly::Compare) {
-            return self.notify_error(ReadOnly::Compare.message(), window, cx);
+        if let Some(r @ (ReadOnly::Compare | ReadOnly::Tool)) = doc.readonly {
+            return self.notify_error(r.message(), window, cx);
         }
         if doc.readonly.is_some() {
             self.notify_error(
@@ -1022,7 +1046,7 @@ impl Workspace {
         let mut buffers = Vec::new();
         for d in &mut self.docs {
             let ed = d.editor.read(cx);
-            if d.compare.is_some() || (d.path.is_none() && !d.dirty && ed.text().len() == 0) {
+            if d.compare.is_some() || d.panel.is_some() || (d.path.is_none() && !d.dirty && ed.text().len() == 0) {
                 continue;
             }
             if d.dirty && d.persisted != d.version {
@@ -1399,7 +1423,7 @@ impl Workspace {
     }
 
     fn render_banner(&self, doc: &Doc, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if doc.compare.is_some() {
+        if doc.compare.is_some() || doc.panel.is_some() {
             return None;
         }
         let (msg, button): (&str, Option<(&str, u8)>) = if let Some(r) = doc.readonly {
@@ -1476,6 +1500,9 @@ impl Workspace {
     }
 
     fn render_status(&self, doc: &Doc, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if doc.panel.is_some() {
+            return StatusBar::new().left(div().text_xs().child(" ")).into_any_element();
+        }
         let ed = doc.editor.read(cx);
         let pos = ed.cursor_position();
         let view = cx.entity();
@@ -1487,7 +1514,13 @@ impl Workspace {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| {
-                if doc.compare.is_some() { tr("比较（只读）", "Comparison (read-only)") } else { tr("未保存的新文件", "New file") }
+                if doc.compare.is_some() {
+                    tr("比较（只读）", "Comparison (read-only)")
+                } else if doc.panel.is_some() {
+                    ""
+                } else {
+                    tr("未保存的新文件", "New file")
+                }
                     .to_string()
             });
         let lang = ed.language_name();
@@ -1702,7 +1735,9 @@ impl Render for Workspace {
             .text_size(font_size)
             .into_any_element();
         let doc_id = doc.id;
-        let body = if doc.compare.is_some() {
+        let body = if doc.panel.is_some() {
+            self.render_panel(cx).unwrap_or_else(|| div().into_any_element())
+        } else if doc.compare.is_some() {
             self.render_compare(editor, (mono, font_size), cx).unwrap_or_else(|| div().into_any_element())
         } else {
             editor
@@ -1735,6 +1770,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleFindRegex, w, cx| this.toggle_find_option(FindOption::Regex, w, cx)))
             .on_action(cx.listener(|this, _: &ToggleVimMode, w, cx| this.toggle_vim(w, cx)))
             .on_action(cx.listener(|this, _: &CompareWith, w, cx| this.open_compare_picker(w, cx)))
+            .on_action(cx.listener(|this, _: &FindInFolder, w, cx| this.open_find_in_folder(w, cx)))
+            .on_action(cx.listener(|this, _: &ConvertFolder, w, cx| this.open_convert_folder(w, cx)))
             .on_action(cx.listener(|this, _: &BlameLine, w, cx| this.blame_current_line(w, cx)))
             .on_action(cx.listener(Self::on_open_recent))
             .on_action(cx.listener(Self::on_clear_recent))

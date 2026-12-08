@@ -33,6 +33,8 @@ actions!(
         ClearRecent,
         ToggleVimMode,
         CompareWith,
+        FindInFolder,
+        ConvertFolder,
         BlameLine,
         About,
         Hide,
@@ -76,8 +78,14 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-z", ToggleSoftWrap, None),
         // Find bar (the editor's own bindings only work while it has focus).
         KeyBinding::new(k!("f"), Search, None),
+        // ⇧⌘F finds in folder (as in VS Code / Sublime); ⌥⌘F replaces. Also
+        // in the editor's context, overriding its own ⇧⌘F = Replace.
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-f", Replace, None),
+        KeyBinding::new("cmd-alt-f", Replace, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-alt-f", Replace, Some("Input")),
+        KeyBinding::new(k!("shift-f"), FindInFolder, None),
+        KeyBinding::new(k!("shift-f"), FindInFolder, Some("Input")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-h", Replace, None),
         #[cfg(target_os = "macos")]
@@ -151,6 +159,9 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
         MenuItem::action(tr("另存为…", "Save As…"), SaveFileAs),
         MenuItem::action(tr("从磁盘重新载入", "Reload from Disk"), ReloadFromDisk),
         MenuItem::action(tr("比较…", "Compare With…"), CompareWith),
+        MenuItem::separator(),
+        MenuItem::action(tr("在文件夹中查找…", "Find in Folder…"), FindInFolder),
+        MenuItem::action(tr("把文件夹转为 UTF-8…", "Convert Folder to UTF-8…"), ConvertFolder),
         MenuItem::separator(),
         MenuItem::action(tr("关闭标签页", "Close Tab"), CloseTab),
     ];

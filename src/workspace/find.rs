@@ -112,7 +112,7 @@ pub(super) enum FindOption {
 impl Workspace {
     /// ⌘F / ⇧⌘F: show the bar, seeded with the selected text.
     pub(super) fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(doc) = self.docs.get(self.active) else { return };
+        let Some(doc) = self.docs.get(self.active).filter(|d| d.panel.is_none()) else { return };
         let selected = doc.editor.read(cx).selected_text().to_string();
         // The selection is what the bar itself selected: keep the query
         // (it may be a regex).

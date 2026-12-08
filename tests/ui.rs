@@ -251,8 +251,9 @@ async fn find_and_replace_with_regex(cx: &mut TestAppContext) {
     })
     .unwrap();
     assert_eq!(selected(cx), "id=12");
+    cx.update_window(handle, |_, window, cx| window.dispatch_action(Box::new(gpui_kit::component::input::Replace), cx))
+        .unwrap();
     cx.update_window(handle, |_, window, cx| {
-        window.press("secondary-shift-f", cx);
         window.input("[$1]", cx);
         window.render_frame(cx);
         window.click("replace-all", cx);
@@ -280,7 +281,10 @@ async fn replace_one_at_a_time(cx: &mut TestAppContext) {
         window.press("secondary-f", cx);
         window.input("cat", cx);
         window.click("find-word", cx);
-        window.press("secondary-shift-f", cx);
+        window.dispatch_action(Box::new(gpui_kit::component::input::Replace), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
         window.input("dog", cx);
         window.press("enter", cx);
         window.press("enter", cx);
@@ -432,4 +436,87 @@ async fn git_branch_and_compare_with_last_commit(cx: &mut TestAppContext) {
     })
     .unwrap();
     cx.update(|cx| assert_eq!(view.read(cx).compare_changes(), Some(1)));
+}
+
+#[gpui_kit::test]
+async fn find_in_folder_any_encoding(cx: &mut TestAppContext) {
+    let dir = scratch("find-in-folder");
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    std::fs::write(dir.join("main.txt"), "start\n").unwrap();
+    std::fs::write(dir.join("docs/old.txt"), GBK.encode("第一行\n请联系管理员\n").0).unwrap();
+    std::fs::write(dir.join("docs/new.md"), "# 说明\n联系管理员即可\n").unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![dir.join("main.txt")]).await;
+
+    cx.update_window(h, |_, window, cx| {
+        window.press("secondary-shift-f", cx);
+        window.input("管理员", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let results = cx.update(|cx| view.read(cx).folder_search_results());
+    let names: Vec<String> =
+        results.iter().map(|(p, line, _)| format!("{}:{}", p.file_name().unwrap().to_string_lossy(), line + 1)).collect();
+    assert_eq!(names, ["new.md:2", "old.txt:2"]);
+    assert_eq!(results[1].2, "请联系管理员");
+
+    // Clicking a result opens the file with the match selected.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_search_result(1, 0, window, cx))).unwrap();
+    cx.update(|cx| {
+        let w = view.read(cx);
+        let t = &w.tabs(cx)[w.active_index()];
+        assert_eq!(t.title, "old.txt");
+        assert_eq!(t.encoding.encoding, GBK);
+        assert_eq!(w.selected_text(cx), "管理员");
+    });
+}
+
+#[gpui_kit::test]
+async fn convert_folder_to_utf8(cx: &mut TestAppContext) {
+    let dir = scratch("convert");
+    let data = dir.join("data");
+    let gbk = dir.join("a.txt");
+    let big5 = dir.join("b.txt");
+    std::fs::write(&gbk, GBK.encode("你好，世界。今天的天气很好。\r\n").0).unwrap();
+    std::fs::write(&big5, BIG5.encode("繁體中文的檔案內容，你好嗎？\n").0).unwrap();
+    std::fs::write(dir.join("c.txt"), "already utf-8 文字\n").unwrap();
+    let (h, view) = open(cx, &data, vec![gbk.clone()]).await;
+
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_convert_folder(window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("cv-scan", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let plan = cx.update(|cx| view.read(cx).convert_candidates());
+    let names: Vec<(String, String)> =
+        plan.iter().map(|(p, e, _)| (p.file_name().unwrap().to_string_lossy().into_owned(), e.clone())).collect();
+    assert_eq!(names, [("a.txt".to_string(), "GBK".to_string()), ("b.txt".into(), "Big5".into())]);
+
+    cx.update_window(h, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("cv-run", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&gbk).unwrap(), "你好，世界。今天的天气很好。\r\n");
+    assert_eq!(std::fs::read_to_string(&big5).unwrap(), "繁體中文的檔案內容，你好嗎？\n");
+    // The open tab now reads the file as UTF-8; originals are backed up.
+    cx.update(|cx| {
+        let t = &view.read(cx).tabs(cx)[0];
+        assert_eq!(t.encoding.encoding, mojipad_core::encoding_rs::UTF_8);
+        assert_eq!(t.text, "你好，世界。今天的天气很好。\n");
+    });
+    let backups: Vec<_> = walk(&data.join("backups"));
+    assert_eq!(backups.len(), 2);
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
+    }
+    out
 }

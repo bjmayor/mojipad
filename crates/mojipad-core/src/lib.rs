@@ -3,6 +3,7 @@ pub mod diff;
 pub mod encoding;
 pub mod file;
 pub mod find;
+pub mod folder;
 pub mod lang;
 mod lang_data;
 pub mod memory;
