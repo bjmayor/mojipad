@@ -20,7 +20,30 @@ pub fn url_to_path(url: &str) -> Option<PathBuf> {
         out.push(b[i]);
         i += 1;
     }
-    Some(PathBuf::from(String::from_utf8(out).ok()?))
+    let s = String::from_utf8(out).ok()?;
+    // file:///C:/x → C:/x on Windows.
+    let s = match s.as_bytes() {
+        [b'/', d, b':', ..] if cfg!(windows) && d.is_ascii_alphabetic() => s[1..].to_string(),
+        _ => s,
+    };
+    Some(PathBuf::from(s))
+}
+
+/// `/a/b c.txt` → `file:///a/b%20c.txt` (`C:\x` → `file:///C:/x`).
+pub fn path_to_url(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::from("file://");
+    if !s.starts_with('/') {
+        out.push('/');
+    }
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/:".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -32,5 +55,7 @@ mod tests {
     fn file_urls() {
         assert_eq!(url_to_path("file:///tmp/a%20b/%E4%B8%AD.txt"), Some(PathBuf::from("/tmp/a b/中.txt")));
         assert_eq!(url_to_path("https://x"), None);
+        let p = PathBuf::from("/tmp/a b/中#1.txt");
+        assert_eq!(url_to_path(&super::path_to_url(&p)), Some(p));
     }
 }

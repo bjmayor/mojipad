@@ -36,11 +36,31 @@ struct Row {
     open: bool,
 }
 
+/// Where a Quick Open entry leads.
+#[derive(Clone, Debug)]
+pub(super) enum QuickTarget {
+    File(PathBuf),
+    /// A place in a file: 0-based line, column and length in characters.
+    Loc { path: PathBuf, line: usize, col: usize, len: usize },
+    /// A place in the active document (which may be unsaved).
+    Here { line: usize, col: usize, len: usize },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum QuickMode {
+    Files,
+    /// Symbols, definition candidates …: a name and a detail line.
+    List,
+}
+
 pub(super) struct QuickOpen {
     pub(super) open: bool,
     input: Entity<InputState>,
-    files: Vec<PathBuf>,
+    mode: QuickMode,
+    targets: Vec<QuickTarget>,
+    /// What the query is matched against.
     labels: Vec<String>,
+    details: Vec<String>,
     results: Vec<(usize, Vec<usize>)>,
     selected: usize,
     loading: bool,
@@ -49,7 +69,7 @@ pub(super) struct QuickOpen {
 }
 
 /// Quick Open shows this many matches.
-const QUICK_LIMIT: usize = 60;
+const QUICK_LIMIT: usize = 300;
 /// …from at most this many files.
 const QUICK_MAX_FILES: usize = 100_000;
 
@@ -70,8 +90,10 @@ impl QuickOpen {
         Self {
             open: false,
             input,
-            files: Vec::new(),
+            mode: QuickMode::Files,
+            targets: Vec::new(),
             labels: Vec::new(),
+            details: Vec::new(),
             results: Vec::new(),
             selected: 0,
             loading: false,
@@ -99,12 +121,14 @@ impl Workspace {
         self.sidebar.hidden = false;
         self.add_recent(&dir, cx);
         self.rebuild_tree();
+        self.start_index(cx);
         self.after_tab_change(window, cx);
         self.schedule_persist(cx);
     }
 
     pub(super) fn close_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar = Sidebar::default();
+        self.start_index(cx);
         self.after_tab_change(window, cx);
         self.schedule_persist(cx);
     }
@@ -187,6 +211,7 @@ impl Workspace {
             self.sidebar.cache.clear();
             self.sidebar.expanded.retain(|p| p.is_dir());
             self.rebuild_tree();
+            self.start_index(cx);
             cx.notify();
         }
     }
@@ -309,9 +334,12 @@ impl Workspace {
         let root = self.sidebar.root.clone();
         self.quick.open = true;
         self.quick.selected = 0;
+        self.quick.mode = QuickMode::Files;
+        self.quick.details.clear();
         let input = self.quick.input.clone();
         input.update(cx, |i, cx| {
             i.set_value("", window, cx);
+            i.set_placeholder(tr("输入文件名查找…", "Type a file name…"), window, cx);
             i.focus(window, cx);
         });
         match root {
@@ -327,7 +355,7 @@ impl Workspace {
                     let files = task.await;
                     let _ = this.update(cx, |this, cx| {
                         this.quick.labels = files.iter().map(|p| label(Some(&root), p)).collect();
-                        this.quick.files = files;
+                        this.quick.targets = files.into_iter().map(QuickTarget::File).collect();
                         this.quick.loading = false;
                         this.quick_filter(cx);
                     });
@@ -341,7 +369,7 @@ impl Workspace {
                     }
                 }
                 self.quick.labels = files.iter().map(|p| label(None, p)).collect();
-                self.quick.files = files;
+                self.quick.targets = files.into_iter().map(QuickTarget::File).collect();
                 self.quick_filter(cx);
             }
         }
@@ -355,7 +383,7 @@ impl Workspace {
         self.open_quick_open(window, cx);
         let files = folder::walk(&root, "", &AtomicBool::new(false)).unwrap_or_default();
         self.quick.labels = files.iter().map(|p| label(Some(&root), p)).collect();
-        self.quick.files = files;
+        self.quick.targets = files.into_iter().map(QuickTarget::File).collect();
         self.quick.loading = false;
         self.quick._task = None;
         let input = self.quick.input.clone();
@@ -377,7 +405,7 @@ impl Workspace {
     fn quick_filter(&mut self, cx: &mut Context<Self>) {
         let q = self.quick.input.read(cx).value().to_string();
         self.quick.results = if q.trim().is_empty() {
-            (0..self.quick.files.len().min(QUICK_LIMIT)).map(|i| (i, Vec::new())).collect()
+            (0..self.quick.targets.len().min(QUICK_LIMIT)).map(|i| (i, Vec::new())).collect()
         } else {
             fuzzy::rank(&q, self.quick.labels.iter().map(String::as_str), QUICK_LIMIT)
         };
@@ -386,11 +414,39 @@ impl Workspace {
     }
 
     fn quick_accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pick = self.quick.results.get(self.quick.selected).and_then(|(i, _)| self.quick.files.get(*i)).cloned();
+        let pick = self.quick.results.get(self.quick.selected).and_then(|(i, _)| self.quick.targets.get(*i)).cloned();
         self.close_quick_open(window, cx);
-        if let Some(p) = pick {
-            self.open_path(p, window, cx);
+        match pick {
+            Some(QuickTarget::File(p)) => self.open_path(p, window, cx),
+            Some(QuickTarget::Loc { path, line, col, len }) => self.show_location(&path, line, col, len, window, cx),
+            Some(QuickTarget::Here { line, col, len }) => self.show_here(line, col, len, window, cx),
+            None => {}
         }
+    }
+
+    /// Show a list (symbols, definition candidates …) in the Quick Open box.
+    pub(super) fn open_quick_list(
+        &mut self,
+        placeholder: &str,
+        items: Vec<(String, String, QuickTarget)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.quick.open = true;
+        self.quick.mode = QuickMode::List;
+        self.quick.loading = false;
+        self.quick._task = None;
+        self.quick.labels = items.iter().map(|i| i.0.clone()).collect();
+        self.quick.details = items.iter().map(|i| i.1.clone()).collect();
+        self.quick.targets = items.into_iter().map(|i| i.2).collect();
+        let input = self.quick.input.clone();
+        let placeholder = placeholder.to_string();
+        input.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+            i.set_placeholder(placeholder, window, cx);
+            i.focus(window, cx);
+        });
+        self.quick_filter(cx);
     }
 
     /// Up/Down move through the results (before the input sees them).
@@ -423,8 +479,34 @@ impl Workspace {
         } else if q.results.is_empty() {
             list = list.child(div().px_3().py_1().text_sm().text_color(muted).child(tr("没有匹配的文件", "No matching files")));
         }
+        let list_mode = q.mode == QuickMode::List;
         for (row, (i, idx)) in q.results.iter().enumerate().take(14) {
             let label = &q.labels[*i];
+            if list_mode {
+                let offsets: Vec<usize> = label.char_indices().map(|(b, _)| b).collect();
+                let runs: Vec<(std::ops::Range<usize>, HighlightStyle)> = idx
+                    .iter()
+                    .filter_map(|&ci| offsets.get(ci).map(|&b| (b, label[b..].chars().next().map_or(1, char::len_utf8))))
+                    .map(|(b, l)| (b..b + l, HighlightStyle { color: Some(hl), font_weight: Some(FontWeight::BOLD), ..Default::default() }))
+                    .collect();
+                list = list.child(
+                    h_flex()
+                        .id(("quick-row", row))
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .text_sm()
+                        .when(row == q.selected, |d| d.bg(sel))
+                        .child(StyledText::new(label.clone()).with_highlights(runs))
+                        .child(div().text_xs().text_color(muted).overflow_hidden().whitespace_nowrap().child(q.details.get(*i).cloned().unwrap_or_default()))
+                        .on_hover(cx.listener(|this, h: &bool, _, _| this.quick_hovered = *h))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.quick.selected = row;
+                            this.quick_accept(window, cx);
+                        })),
+                );
+                continue;
+            }
             let name_at = label.rfind('/').map_or(0, |p| p + 1);
             // Matched characters in bold.
             let mut runs: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();

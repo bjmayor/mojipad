@@ -110,6 +110,9 @@ Ctrl instead of ⌘ on Windows and Linux.
 |---|---|
 | New / Open / Save / Save As | ⌘N / ⌘O / ⌘S / ⇧⌘S |
 | Open folder / Go to file / Sidebar | ⇧⌘O / ⌘P / ⌘B |
+| Definition / references / callers | F12 or ⌘-click / ⇧F12 / ⌥⇧H |
+| Symbol in file / in folder | ⌘R / ⌘T |
+| Back / forward | ⌃- / ⌃⇧- (Alt+← / Alt+→) |
 | Close tab / next / previous | ⌘W / ⌃Tab / ⌃⇧Tab |
 | Find / Replace | ⌘F / ⌥⌘F (Ctrl+F / Ctrl+H) |
 | Find in folder | ⇧⌘F (Ctrl+Shift+F) |
@@ -136,6 +139,18 @@ commits or changes your repository.
 `.gitignore`d files dimmed, ⌘P to jump to any file by a few letters of its
 name. The folder comes back after a restart.
 
+**Read code** (Go menu), built in for Rust, Python, JavaScript, TypeScript, Go,
+C, C++, Java, C#, Ruby and PHP, nothing to install:
+- *Go to definition*: F12 or ⌘-click; a short list when a name is defined in
+  several places. *Back / forward*: ⌃- / ⌃⇧- (Alt+←/→).
+- *Find references* (⇧F12), grouped by file, each with the function it's in;
+  *Show callers* (⌥⇧H): the functions that call the current one.
+- *Symbols*: ⌘R in the current file, ⌘T across the folder.
+- *Hover* a name to see its definition line and doc comment.
+
+It indexes the open folder in the background with tree-sitter (about 0.2 s
+for 200 files) and matches by name, like GitHub's code navigation.
+
 **Folder tools** (File menu):
 - *Find in Folder* (⇧⌘F) searches every text file in a folder **whatever its
   encoding**: a GBK or Shift_JIS file is found just like a UTF-8 one. Plain
@@ -159,7 +174,9 @@ the BOM, convert line endings.
 Version 0.3. Planned next:
 - **Large files:** files over 1 GB (today's limit) opened instantly.
 
-Not planned: plugins, LSP/IDE features, AI, Markdown preview.
+- **Language servers:** exact results from rust-analyzer, pyright, gopls … when installed.
+
+Not planned: plugins, debugging/building/running code, AI, Markdown preview.
 
 ## How it works
 

@@ -1,3 +1,4 @@
+pub mod code;
 pub mod declared;
 pub mod diff;
 pub mod encoding;

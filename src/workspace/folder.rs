@@ -29,6 +29,8 @@ use crate::i18n::tr;
 pub(super) enum Panel {
     Search(SearchPanel),
     Convert(ConvertPanel),
+    /// References / callers.
+    Refs(super::code::RefsPanel),
 }
 
 #[derive(Clone, Copy)]
@@ -215,6 +217,7 @@ impl Workspace {
         let Some(ix) = self.doc_ix(id) else { return };
         match self.docs[ix].panel.as_mut() {
             Some(Panel::Search(p)) => p.root = Some(root),
+            Some(Panel::Refs(_)) => {}
             Some(Panel::Convert(p)) => {
                 p.root = Some(root);
                 p.items.clear();
@@ -299,7 +302,7 @@ impl Workspace {
         match self.docs.get(self.active).and_then(|d| d.panel.as_ref()) {
             Some(Panel::Search(p)) => p.running,
             Some(Panel::Convert(p)) => p.running,
-            None => false,
+            Some(Panel::Refs(_)) | None => false,
         }
     }
 
@@ -461,6 +464,7 @@ impl Workspace {
         Some(match doc.panel.as_ref()? {
             Panel::Search(p) => self.render_search(id, p, cx),
             Panel::Convert(p) => self.render_convert(id, p, cx),
+            Panel::Refs(p) => self.render_refs(id, p, cx),
         })
     }
 

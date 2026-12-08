@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::*;
 
+mod code;
 mod compare;
 mod find;
 mod folder;
@@ -240,6 +241,7 @@ pub struct Workspace {
     cmdline: Entity<InputState>,
     cmdline_open: bool,
     sidebar: sidebar::Sidebar,
+    code: code::CodeNav,
     quick: sidebar::QuickOpen,
     /// The pointer is over a Quick Open result (don't close on blur).
     quick_hovered: bool,
@@ -389,6 +391,7 @@ impl Workspace {
             cmdline,
             cmdline_open: false,
             sidebar: Default::default(),
+            code: Default::default(),
             quick,
             quick_hovered: false,
             persist_task: None,
@@ -399,6 +402,7 @@ impl Workspace {
         this._subs.push(cmdline_sub);
         this._subs.push(intercept);
         this.restore_session(window, cx);
+        this.start_index(cx);
         for p in initial {
             this.open_path(p, window, cx);
         }
@@ -411,6 +415,13 @@ impl Workspace {
         #[cfg(debug_assertions)]
         if let Ok(q) = std::env::var("MOJIPAD_DEBUG_FIND") {
             cx.defer_in(window, move |this, window, cx| this.debug_find(&q, window, cx));
+        }
+        #[cfg(debug_assertions)]
+        if let Ok(q) = std::env::var("MOJIPAD_DEBUG_CODE") {
+            cx.defer_in(window, move |this, window, cx| {
+                let (what, name) = q.split_once(':').unwrap_or(("def", q.as_str()));
+                this.debug_code(what, name, window, cx);
+            });
         }
         #[cfg(debug_assertions)]
         if let Ok(q) = std::env::var("MOJIPAD_DEBUG_QUICK") {
@@ -463,6 +474,13 @@ impl Workspace {
                 detection: d.detection.clone(),
             })
             .collect()
+    }
+
+    /// Put the caret at `offset` in the active tab (tests, scripting).
+    pub fn set_cursor_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
+        if let Some(d) = self.docs.get(self.active) {
+            d.editor.update(cx, |e, cx| e.set_selected_range(offset..offset, cx));
+        }
     }
 
     /// The selected text in the active tab.
@@ -554,7 +572,9 @@ impl Workspace {
             vim_block_at: None,
             _sub: sub,
         });
-        self.docs.len() - 1
+        let ix = self.docs.len() - 1;
+        self.install_code_nav(ix, cx);
+        ix
     }
 
     fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -777,6 +797,12 @@ impl Workspace {
                 self.refresh_vcs(id, cx);
                 if path_changed {
                     self.refresh_tree(cx);
+                    if let Some(ix) = self.doc_ix(id) {
+                        self.install_code_nav(ix, cx);
+                    }
+                }
+                if let Some(p) = self.doc_ix(id).and_then(|ix| self.docs[ix].path.clone()) {
+                    self.index_saved(&p, &text);
                 }
                 if close_after {
                     self.remove_tab(id, window, cx);
@@ -1655,6 +1681,7 @@ impl Workspace {
                 }
             });
 
+        let index_label = self.index_status().map(|m| div().text_xs().text_color(cx.theme().muted_foreground).child(m));
         let vim_label = self.vim_status().map(|m| {
             div().px_1().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().primary).child(m)
         });
@@ -1689,6 +1716,7 @@ impl Workspace {
         StatusBar::new()
             .when_some(vim_label, |bar, l| bar.left(l))
             .left(div().text_xs().text_color(cx.theme().muted_foreground).child(path_label))
+            .when_some(index_label, |bar, l| bar.left(l))
             .right(
                 Button::new("cursor")
                     .ghost()
@@ -1846,6 +1874,13 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CloseFolder, w, cx| this.close_folder(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &QuickOpen, w, cx| this.open_quick_open(w, cx)))
+            .on_action(cx.listener(|this, _: &GoToDef, w, cx| this.go_to_definition(w, cx)))
+            .on_action(cx.listener(|this, _: &FindReferences, w, cx| this.find_references(w, cx)))
+            .on_action(cx.listener(|this, _: &ShowCallers, w, cx| this.show_callers(w, cx)))
+            .on_action(cx.listener(|this, _: &GoBack, w, cx| this.go_back(w, cx)))
+            .on_action(cx.listener(|this, _: &GoForward, w, cx| this.go_forward(w, cx)))
+            .on_action(cx.listener(|this, _: &OutlineSymbols, w, cx| this.outline(w, cx)))
+            .on_action(cx.listener(|this, _: &FolderSymbols, w, cx| this.project_symbols(w, cx)))
             .on_action(cx.listener(|this, _: &ConvertFolder, w, cx| this.open_convert_folder(w, cx)))
             .on_action(cx.listener(|this, _: &BlameLine, w, cx| this.blame_current_line(w, cx)))
             .on_action(cx.listener(Self::on_open_recent))

@@ -38,6 +38,13 @@ actions!(
         CloseFolder,
         ToggleSidebar,
         QuickOpen,
+        GoToDef,
+        FindReferences,
+        ShowCallers,
+        GoBack,
+        GoForward,
+        OutlineSymbols,
+        FolderSymbols,
         ConvertFolder,
         BlameLine,
         About,
@@ -71,6 +78,20 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(k!("shift-o"), OpenFolder, None),
         KeyBinding::new(k!("p"), QuickOpen, None),
         KeyBinding::new(k!("b"), ToggleSidebar, None),
+        // Code navigation.
+        KeyBinding::new("f12", GoToDef, None),
+        KeyBinding::new("shift-f12", FindReferences, None),
+        KeyBinding::new("alt-shift-h", ShowCallers, None),
+        KeyBinding::new(k!("r"), OutlineSymbols, None),
+        KeyBinding::new(k!("t"), FolderSymbols, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl--", GoBack, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-shift--", GoForward, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("alt-left", GoBack, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("alt-right", GoForward, None),
         KeyBinding::new(k!("s"), SaveFile, None),
         KeyBinding::new(k!("shift-s"), SaveFileAs, None),
         KeyBinding::new(k!("w"), CloseTab, None),
@@ -193,9 +214,20 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
         MenuItem::action(tr("查找下一个", "Find Next"), FindNext),
         MenuItem::action(tr("查找上一个", "Find Previous"), FindPrevious),
         MenuItem::action(tr("跳转到行…", "Go to Line…"), GoToLine),
-        MenuItem::action(tr("转到文件…", "Go to File…"), QuickOpen),
         MenuItem::separator(),
         MenuItem::action(tr("修复乱码", "Repair Garbled Text"), RepairMojibake),
+    ]));
+    menus.push(Menu::new(tr("转到", "Go")).items([
+        MenuItem::action(tr("后退", "Back"), GoBack),
+        MenuItem::action(tr("前进", "Forward"), GoForward),
+        MenuItem::separator(),
+        MenuItem::action(tr("转到文件…", "Go to File…"), QuickOpen),
+        MenuItem::action(tr("转到当前文件里的符号…", "Go to Symbol in File…"), OutlineSymbols),
+        MenuItem::action(tr("转到文件夹里的符号…", "Go to Symbol in Folder…"), FolderSymbols),
+        MenuItem::separator(),
+        MenuItem::action(tr("转到定义", "Go to Definition"), GoToDef),
+        MenuItem::action(tr("查找引用", "Find References"), FindReferences),
+        MenuItem::action(tr("显示调用者", "Show Callers"), ShowCallers),
     ]));
     menus.push(Menu::new(tr("显示", "View")).items([
         MenuItem::action(tr("侧边栏", "Sidebar"), ToggleSidebar),

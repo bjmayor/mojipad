@@ -567,3 +567,70 @@ async fn open_folder_tree_and_quick_open(cx: &mut TestAppContext) {
         assert_eq!(w.tree_rows().len(), 6);
     });
 }
+
+#[gpui_kit::test]
+async fn code_navigation(cx: &mut TestAppContext) {
+    let dir = scratch("codenav");
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    let main_rs = "mod util;\n\nfn main() {\n    util::helper(1);\n    run();\n}\n\nfn run() {}\n";
+    std::fs::write(proj.join("src/main.rs"), main_rs).unwrap();
+    std::fs::write(proj.join("src/util.rs"), "/// Does the thing.\npub fn helper(n: i32) -> i32 {\n    n + 1\n}\n").unwrap();
+    std::fs::write(proj.join("src/other.rs"), "pub fn run() {}\n").unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![proj.clone(), proj.join("src/main.rs")]).await;
+    cx.run_until_parked();
+    let active = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let w = view.read(cx);
+            (w.tabs(cx)[w.active_index()].title.clone(), w.selected_text(cx))
+        })
+    };
+
+    // F12 on `helper` opens util.rs at the definition.
+    let at = main_rs.find("helper").unwrap() + 2;
+    cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(at, cx)));
+    cx.update_window(h, |_, window, cx| window.press("f12", cx)).unwrap();
+    assert_eq!(active(cx), ("util.rs".into(), "helper".into()));
+
+    // Back returns to main.rs where we were.
+    cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(mojipad::actions::GoBack), cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(active(cx).0, "main.rs");
+
+    // `run` is defined twice: a picker, nearest (same file) first.
+    let at = main_rs.find("run();").unwrap() + 1;
+    cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(at, cx)));
+    cx.update_window(h, |_, window, cx| window.press("f12", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert_eq!(active(cx), ("main.rs".into(), "run".into()));
+    cx.update(|cx| assert_eq!(view.read(cx).selected_text(cx), "run"));
+
+    // References of `helper`: its definition and the call in main().
+    let at = main_rs.find("helper").unwrap();
+    cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(at, cx)));
+    cx.update_window(h, |_, window, cx| window.press("shift-f12", cx)).unwrap();
+    let refs = cx.update(|cx| view.read(cx).reference_results());
+    let refs: Vec<(String, usize, bool)> = refs
+        .into_iter()
+        .map(|(p, l, n)| (p.file_name().unwrap().to_string_lossy().into_owned(), l, n.ends_with("main")))
+        .collect();
+    assert_eq!(refs, [("main.rs".to_string(), 4, true), ("util.rs".into(), 2, false)]);
+
+    // Callers of the function the caret is in.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(proj.join("src/util.rs"), window, cx))).unwrap();
+    cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(50, cx)));
+    cx.update_window(h, |_, window, cx| window.press("alt-shift-h", cx)).unwrap();
+    let callers = cx.update(|cx| view.read(cx).reference_results());
+    assert_eq!(callers.len(), 1);
+    assert_eq!(callers[0].1, 4);
+
+    // ⌘R: symbols of the current file.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(proj.join("src/main.rs"), window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("secondary-r", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| {
+        window.input("run", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    assert_eq!(active(cx), ("main.rs".into(), "run".into()));
+}
