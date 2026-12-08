@@ -5,6 +5,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use encoding_rs::Encoding;
+
 use crate::encoding::{self, Decoded, TextEncoding};
 
 /// What we knew about a file on disk the last time we read or wrote it.
@@ -23,20 +25,55 @@ pub fn stamp(path: &Path) -> io::Result<DiskStamp> {
 pub struct Loaded {
     pub decoded: Decoded,
     pub stamp: DiskStamp,
+    /// An excerpt decoded with the detected encoding and each alternative
+    /// (empty when there is nothing to choose between).
+    pub previews: Vec<(&'static Encoding, String)>,
+    /// `decoded` used the caller's preferred encoding rather than the
+    /// detected one.
+    pub preferred: bool,
 }
 
 /// Read a file and detect its encoding.
 pub fn load(path: &Path, tld: Option<&[u8]>) -> io::Result<Loaded> {
+    load_preferring(path, tld, None)
+}
+
+/// Read a file and detect its encoding, but decode with `prefer` (the
+/// user's earlier choice for this file) if the file still decodes cleanly
+/// with it. The detection result is kept either way.
+pub fn load_preferring(path: &Path, tld: Option<&[u8]>, prefer: Option<&'static Encoding>) -> io::Result<Loaded> {
     let st = stamp(path)?;
     let bytes = fs::read(path)?;
-    Ok(Loaded { decoded: encoding::decode_auto(&bytes, tld), stamp: st })
+    let mut decoded = encoding::decode_auto(&bytes, tld);
+    let mut preferred = prefer == Some(decoded.encoding.encoding);
+    if let Some(p) = prefer
+        && p != decoded.encoding.encoding
+    {
+        let alt = encoding::decode_with(&bytes, TextEncoding::new(p));
+        if !alt.had_errors {
+            let detection = std::mem::replace(&mut decoded.detection, alt.detection.clone());
+            decoded = Decoded { detection, binary: decoded.binary, ..alt };
+            preferred = true;
+        }
+    }
+    let mut candidates = vec![decoded.detection.encoding.encoding];
+    candidates.extend(decoded.detection.alternatives.iter().copied());
+    if !candidates.contains(&decoded.encoding.encoding) {
+        candidates.push(decoded.encoding.encoding);
+    }
+    let previews = if candidates.len() > 1 && !decoded.binary {
+        candidates.into_iter().map(|e| (e, encoding::preview(&bytes, e, 40))).collect()
+    } else {
+        Vec::new()
+    };
+    Ok(Loaded { decoded, stamp: st, previews, preferred })
 }
 
 /// Read a file with an encoding chosen by the user.
 pub fn load_with(path: &Path, enc: TextEncoding) -> io::Result<Loaded> {
     let st = stamp(path)?;
     let bytes = fs::read(path)?;
-    Ok(Loaded { decoded: encoding::decode_with(&bytes, enc), stamp: st })
+    Ok(Loaded { decoded: encoding::decode_with(&bytes, enc), stamp: st, previews: Vec::new(), preferred: true })
 }
 
 /// Write `bytes` to `path` without ever leaving a half-written file.

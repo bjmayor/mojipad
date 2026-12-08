@@ -22,6 +22,7 @@ actions!(
         ZoomOut,
         ZoomReset,
         ReloadFromDisk,
+        RepairMojibake,
         About,
         Hide,
         HideOthers,
@@ -112,6 +113,8 @@ fn set_menus(cx: &mut App) {
         MenuItem::action(tr("查找…", "Find…"), Search),
         MenuItem::action(tr("替换…", "Replace…"), Replace),
         MenuItem::action(tr("跳转到行…", "Go to Line…"), GoToLine),
+        MenuItem::separator(),
+        MenuItem::action(tr("修复乱码", "Repair Garbled Text"), RepairMojibake),
     ]));
     menus.push(Menu::new(tr("显示", "View")).items([
         MenuItem::action(tr("自动换行", "Word Wrap"), ToggleSoftWrap),

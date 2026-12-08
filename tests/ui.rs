@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, AppContext, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, px, size};
 use mojipad::workspace::Workspace;
-use mojipad_core::encoding_rs::{GB18030, GBK};
+use mojipad_core::encoding_rs::{BIG5, GB18030, GBK};
 
 fn scratch(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("mojipad-ui-{name}-{}", std::process::id()));
@@ -172,4 +172,51 @@ async fn binary_files_open_read_only(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| window.input("x", cx)).unwrap();
     cx.update_window(handle, |_, window, cx| window.press("secondary-s", cx)).unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), bytes, "binary file untouched");
+}
+
+#[gpui_kit::test]
+async fn manual_encoding_choice_is_remembered(cx: &mut TestAppContext) {
+    let dir = scratch("memory");
+    let data = dir.join("data");
+    let file = dir.join("short.txt");
+    // Two hanzi: valid in GBK and in Big5, detection can't be sure.
+    std::fs::write(&file, GBK.encode("中文").0).unwrap();
+
+    let (handle, view) = open(cx, &data, vec![file.clone()]).await;
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |w, cx| w.reopen_with(BIG5, window, cx));
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let t = &view.read(cx).tabs(cx)[0];
+        assert_eq!(t.encoding.encoding, BIG5);
+        assert_eq!(t.detection.encoding.encoding, GBK, "detection result kept for switching back");
+    });
+
+    // A fresh start (no session) opens the file as Big5 again.
+    std::fs::remove_dir_all(data.join("session")).ok();
+    let (_, again) = open(cx, &data, vec![file.clone()]).await;
+    cx.update(|cx| assert_eq!(again.read(cx).tabs(cx)[0].encoding.encoding, BIG5));
+}
+
+#[gpui_kit::test]
+async fn garbled_file_can_be_repaired_and_undone(cx: &mut TestAppContext) {
+    let dir = scratch("mojibake");
+    let file = dir.join("garbled.txt");
+    // UTF-8 text that was once read as GBK and saved as UTF-8.
+    let original = "打开文件失败，请重试\n";
+    let garbled = GBK.decode(original.as_bytes()).0.into_owned();
+    std::fs::write(&file, &garbled).unwrap();
+
+    let (handle, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    cx.update_window(handle, |_, window, cx| window.click(("banner-action", 2usize), cx)).unwrap();
+    cx.update(|cx| {
+        let t = &view.read(cx).tabs(cx)[0];
+        assert_eq!(t.text, original);
+        assert!(t.dirty, "repaired text is not saved until the user saves");
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), garbled, "file untouched");
+
+    cx.update_window(handle, |_, window, cx| window.press("secondary-z", cx)).unwrap();
+    cx.update(|cx| assert_eq!(view.read(cx).tabs(cx)[0].text, garbled, "undo restores"));
 }

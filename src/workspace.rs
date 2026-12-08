@@ -17,7 +17,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mojipad_core::encoding_rs;
-use mojipad_core::encoding::{self, LineEnding, TextEncoding};
+use mojipad_core::encoding::{self, Confidence, Detection, Evidence, LineEnding, TextEncoding};
+use mojipad_core::memory::EncodingMemory;
+use mojipad_core::mojibake::{self, Repair};
 use mojipad_core::file::{self, DiskStamp};
 use mojipad_core::session::{Session, SessionStore, SessionTab};
 use serde::{Deserialize, Serialize};
@@ -77,6 +79,8 @@ pub struct TabInfo {
     pub line_ending: LineEnding,
     pub read_only: bool,
     pub text: String,
+    /// What auto-detection said when the file was opened.
+    pub detection: Detection,
 }
 
 struct Doc {
@@ -94,6 +98,17 @@ struct Doc {
     stamp: Option<DiskStamp>,
     readonly: Option<ReadOnly>,
     changed_on_disk: bool,
+    /// Auto-detection result from opening the file (kept when the user
+    /// reopens with another encoding, so they can switch back).
+    detection: Detection,
+    /// Excerpts decoded with the detected encoding and its alternatives.
+    previews: Vec<(&'static encoding_rs::Encoding, String)>,
+    /// The user confirmed or chose the encoding; no "unsure" banner.
+    encoding_settled: bool,
+    /// The text looks garbled by an earlier wrong conversion and can be fixed.
+    repair: Option<Repair>,
+    /// The text contains "锟斤拷"-style remains of an earlier lossy conversion.
+    lost_text: bool,
     _sub: Subscription,
 }
 
@@ -117,6 +132,11 @@ struct DocInit {
     stamp: Option<DiskStamp>,
     readonly: Option<ReadOnly>,
     cursor: Option<(u32, u32)>,
+    detection: Detection,
+    previews: Vec<(&'static encoding_rs::Encoding, String)>,
+    encoding_settled: bool,
+    repair: Option<Repair>,
+    lost_text: bool,
 }
 
 impl DocInit {
@@ -131,6 +151,11 @@ impl DocInit {
             stamp: None,
             readonly: None,
             cursor: None,
+            detection: Detection::user_choice(TextEncoding::UTF8),
+            previews: Vec::new(),
+            encoding_settled: true,
+            repair: None,
+            lost_text: false,
         }
     }
 
@@ -143,7 +168,11 @@ impl DocInit {
         } else {
             None
         };
+        let repair = if d.binary { None } else { mojibake::find_repair(&d.text) };
+        let lost_text = !d.binary && !d.had_errors && mojibake::has_lost_text(&d.text);
         Self {
+            repair,
+            lost_text,
             path: Some(path),
             text: d.text,
             encoding: d.encoding,
@@ -153,6 +182,9 @@ impl DocInit {
             stamp: Some(l.stamp),
             readonly,
             cursor: None,
+            encoding_settled: l.preferred || d.detection.confidence > Confidence::Low,
+            detection: d.detection,
+            previews: l.previews,
         }
     }
 }
@@ -165,6 +197,8 @@ pub struct Workspace {
     settings: Settings,
     data_dir: PathBuf,
     store: SessionStore,
+    /// Encodings the user picked by hand, per file.
+    memory: EncodingMemory,
     persist_task: Option<Task<()>>,
     go_to_line: Entity<InputState>,
     focus: FocusHandle,
@@ -281,6 +315,7 @@ impl Workspace {
             }),
         ];
 
+        let memory_file = dir.join("encodings.json");
         let mut this = Self {
             docs: Vec::new(),
             active: 0,
@@ -289,6 +324,7 @@ impl Workspace {
             settings,
             data_dir: dir,
             store,
+            memory: EncodingMemory::load(memory_file),
             persist_task: None,
             go_to_line,
             focus,
@@ -320,6 +356,7 @@ impl Workspace {
                 line_ending: d.line_ending,
                 read_only: d.readonly.is_some(),
                 text: d.editor.read(cx).text().to_string(),
+                detection: d.detection.clone(),
             })
             .collect()
     }
@@ -382,6 +419,11 @@ impl Workspace {
             stamp: di.stamp,
             readonly: di.readonly,
             changed_on_disk: false,
+            detection: di.detection,
+            previews: di.previews,
+            encoding_settled: di.encoding_settled,
+            repair: di.repair,
+            lost_text: di.lost_text,
             _sub: sub,
         });
         self.docs.len() - 1
@@ -411,7 +453,7 @@ impl Workspace {
             );
             return;
         }
-        match file::load(&path, tld()) {
+        match file::load_preferring(&path, tld(), self.memory.get(&path)) {
             Ok(l) => {
                 // Replace the pristine empty tab the app starts with.
                 let replace = self.docs.len() == 1 && {
@@ -513,6 +555,19 @@ impl Workspace {
     fn save(&mut self, id: u64, save_as: bool, close_after: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.doc_ix(id) else { return };
         let doc = &self.docs[ix];
+        // Writing back a binary file or one with undecodable bytes would
+        // corrupt it; only after "Edit Anyway" is that the user's call.
+        if doc.readonly.is_some() {
+            self.notify_error(
+                tr(
+                    "这个文件以只读方式打开，没有保存。如确实要改，先点上方的「仍要编辑」。",
+                    "This file is open read-only and was not saved. Click \"Edit Anyway\" above first.",
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
         match (&doc.path, save_as) {
             (Some(p), false) => {
                 let p = p.clone();
@@ -647,7 +702,8 @@ impl Workspace {
     // ---------------------------------------------------------------------
     // Encoding and line endings
 
-    fn reopen_with(&mut self, enc: &'static encoding_rs::Encoding, window: &mut Window, cx: &mut Context<Self>) {
+    /// Reopen the active file with `enc`, and remember the choice for it.
+    pub fn reopen_with(&mut self, enc: &'static encoding_rs::Encoding, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.docs.get(self.active) else { return };
         let Some(path) = doc.path.clone() else {
             self.set_save_encoding(enc, window, cx);
@@ -663,8 +719,12 @@ impl Workspace {
         }
         match file::load_with(&path, TextEncoding::new(enc)) {
             Ok(l) => {
+                self.memory.set(&path, Some(enc));
                 let di = DocInit::from_loaded(path, l);
                 let doc = &mut self.docs[self.active];
+                doc.encoding_settled = true;
+                doc.repair = di.repair;
+                doc.lost_text = di.lost_text;
                 doc.encoding = di.encoding;
                 doc.line_ending = di.line_ending;
                 doc.mixed_eol = di.mixed_eol;
@@ -679,6 +739,32 @@ impl Workspace {
             }
             Err(e) => self.notify_error(e.to_string(), window, cx),
         }
+    }
+
+    /// Fix mojibake in the active document (undoable).
+    pub fn repair_mojibake(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get_mut(self.active) else { return };
+        let text = doc.editor.read(cx).text().to_string();
+        let Some(r) = doc.repair.take().or_else(|| mojibake::find_repair(&text)) else {
+            window.push_notification(
+                Notification::info(tr("没有发现能修复的乱码。", "Found no garbled text that can be repaired.")),
+                cx,
+            );
+            return;
+        };
+        let (fixed, lines) = mojibake::repair(&text, r.read_as, r.really);
+        if lines == 0 {
+            return;
+        }
+        doc.readonly = None;
+        doc.editor.update(cx, |e, cx| e.replace_all(fixed, window, cx));
+        let msg = format!(
+            "{}{lines}{}",
+            tr("已修复 ", "Repaired "),
+            tr(" 行乱码，可以撤销。保存后才会写入文件。", " garbled lines (undoable). Save to keep the result.")
+        );
+        window.push_notification(Notification::success(msg), cx);
+        cx.notify();
     }
 
     fn set_save_encoding(&mut self, enc: &'static encoding_rs::Encoding, window: &mut Window, cx: &mut Context<Self>) {
@@ -792,14 +878,15 @@ impl Workspace {
                     }),
                     readonly: None,
                     cursor: Some(t.cursor),
+                    detection: Detection::user_choice(t.text_encoding()),
+                    previews: Vec::new(),
+                    encoding_settled: true,
+                    repair: None,
+                    lost_text: false,
                 }
             } else {
                 let Some(path) = t.path.clone() else { continue };
-                let loaded = if t.encoding == "UTF-8" {
-                    file::load(&path, tld())
-                } else {
-                    file::load_with(&path, t.text_encoding())
-                };
+                let loaded = file::load_preferring(&path, tld(), self.memory.get(&path));
                 let Ok(l) = loaded else { continue };
                 let mut di = DocInit::from_loaded(path, l);
                 di.cursor = Some(t.cursor);
@@ -998,6 +1085,10 @@ impl Workspace {
         }
     }
 
+    fn on_repair(&mut self, _: &RepairMojibake, window: &mut Window, cx: &mut Context<Self>) {
+        self.repair_mojibake(window, cx);
+    }
+
     fn on_go_to_line(&mut self, _: &GoToLine, window: &mut Window, cx: &mut Context<Self>) {
         self.open_go_to_line(window, cx);
     }
@@ -1074,6 +1165,72 @@ impl Workspace {
         .into_any_element()
     }
 
+    /// Low-confidence detection: show the candidates side by side.
+    fn render_encoding_banner(&self, doc: &Doc, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if doc.encoding_settled || doc.previews.len() < 2 || doc.readonly == Some(ReadOnly::Binary) {
+            return None;
+        }
+        let id = doc.id;
+        let current = doc.encoding.encoding;
+        let mut rows = v_flex().gap_1();
+        for (i, (e, text)) in doc.previews.iter().take(4).enumerate() {
+            let e = *e;
+            let selected = e == current;
+            rows = rows.child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        Button::new(("enc-candidate", i))
+                            .small()
+                            .w(px(120.))
+                            .when(selected, |b| b.primary())
+                            .label(encoding::display_name(e))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.doc_ix(id) == Some(this.active) {
+                                    this.reopen_with(e, window, cx);
+                                }
+                            })),
+                    )
+                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(text.clone())),
+            );
+        }
+        Some(
+            v_flex()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .text_sm()
+                .bg(cx.theme().warning.opacity(0.15))
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .child(div().flex_1().child(tr(
+                            "没法确定这个文件的编码。哪一行看起来是正常文字，就点哪个：",
+                            "Not sure about this file's encoding. Pick the one whose text reads correctly:",
+                        )))
+                        .child(
+                            Button::new("enc-ok")
+                                .small()
+                                .label(tr("当前的没问题", "Current Is Fine"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let Some(ix) = this.doc_ix(id) else { return };
+                                    let doc = &mut this.docs[ix];
+                                    doc.encoding_settled = true;
+                                    if let Some(p) = doc.path.clone() {
+                                        let enc = doc.encoding.encoding;
+                                        this.memory.set(&p, Some(enc));
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(rows)
+                .into_any_element(),
+        )
+    }
+
     fn render_banner(&self, doc: &Doc, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (msg, button): (&str, Option<(&str, u8)>) = if let Some(r) = doc.readonly {
             (r.message(), Some((tr("仍要编辑", "Edit Anyway"), 0)))
@@ -1082,6 +1239,22 @@ impl Workspace {
                 tr("磁盘上的文件已被其他程序修改。", "The file on disk was changed by another program."),
                 Some((tr("载入磁盘版本（放弃修改）", "Load Disk Version (discard changes)"), 1)),
             )
+        } else if let Some(b) = self.render_encoding_banner(doc, cx) {
+            return Some(b);
+        } else if let Some(r) = &doc.repair {
+            let msg = format!(
+                "{}「{}」→「{}」",
+                tr("文字看起来是乱码，像是以前被错误转换过。例如：", "The text looks garbled by an earlier wrong conversion, e.g. "),
+                excerpt(&r.before),
+                excerpt(&r.after),
+            );
+            return Some(self.banner(doc.id, msg, &[(tr("修复乱码", "Repair"), 2), (tr("忽略", "Ignore"), 3)], cx));
+        } else if doc.lost_text {
+            let msg = tr(
+                "文件里有「锟斤拷」或 � 这样的字符：这部分文字在以前的转换中已经丢失，无法恢复。",
+                "The file contains \"锟斤拷\" or � characters: that text was lost in an earlier conversion and can't be recovered.",
+            );
+            return Some(self.banner(doc.id, msg.to_string(), &[(tr("知道了", "OK"), 4)], cx));
         } else if doc.mixed_eol {
             (
                 tr(
@@ -1093,32 +1266,43 @@ impl Workspace {
         } else {
             return None;
         };
-        let id = doc.id;
-        Some(
-            h_flex()
-                .px_3()
-                .py_1p5()
-                .gap_3()
-                .text_sm()
-                .bg(cx.theme().warning.opacity(0.15))
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(div().flex_1().child(msg.to_string()))
-                .when_some(button, |el, (label, kind)| {
-                    el.child(Button::new("banner-action").small().label(label).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            let Some(ix) = this.doc_ix(id) else { return };
-                            if kind == 0 {
-                                this.docs[ix].readonly = None;
-                            } else {
-                                this.reload(ix, window, cx);
-                            }
-                            cx.notify();
-                        },
-                    )))
-                })
-                .into_any_element(),
-        )
+        let buttons: Vec<(&str, u8)> = button.into_iter().collect();
+        Some(self.banner(doc.id, msg.to_string(), &buttons, cx))
+    }
+
+    /// A one-line notice above the editor with action buttons; `kind`
+    /// selects the action (see `banner_action`).
+    fn banner(&self, id: u64, msg: String, buttons: &[(&str, u8)], cx: &mut Context<Self>) -> AnyElement {
+        let mut row = h_flex()
+            .px_3()
+            .py_1p5()
+            .gap_3()
+            .text_sm()
+            .bg(cx.theme().warning.opacity(0.15))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(div().flex_1().child(msg));
+        for &(label, kind) in buttons {
+            row = row.child(Button::new(("banner-action", kind as usize)).small().label(label.to_string()).on_click(
+                cx.listener(move |this, _, window, cx| this.banner_action(id, kind, window, cx)),
+            ));
+        }
+        row.into_any_element()
+    }
+
+    fn banner_action(&mut self, id: u64, kind: u8, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.doc_ix(id) else { return };
+        match kind {
+            0 => self.docs[ix].readonly = None,
+            1 => self.reload(ix, window, cx),
+            2 => {
+                self.active = ix;
+                self.repair_mojibake(window, cx);
+            }
+            3 => self.docs[ix].repair = None,
+            _ => self.docs[ix].lost_text = false,
+        }
+        cx.notify();
     }
 
     fn render_status(&self, doc: &Doc, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1136,19 +1320,41 @@ impl Workspace {
         let lang = ed.language_name();
         let _ = window;
 
+        let unsure = !doc.encoding_settled;
+        let detection = doc.detection.clone();
+        let previews = doc.previews.clone();
         let encoding_btn = Button::new("encoding")
             .ghost()
             .xsmall()
-            .label(enc.label())
+            .label(if unsure { format!("{} ?", enc.label()) } else { enc.label() })
             .tooltip(tr("编码：换编码重新打开，或改变保存时的编码", "Encoding: reopen or save with another encoding"))
             .dropdown_menu_with_anchor(Anchor::BottomRight, {
                 let view = view.clone();
                 move |menu: PopupMenu, window, cx| {
                     let view2 = view.clone();
                     let view3 = view.clone();
-                    let mut menu = menu
-                        .label(tr("当前编码：", "Current: ").to_string() + &enc.label())
-                        .separator();
+                    let mut menu = menu.label(format!(
+                        "{}{}{}{}{}",
+                        tr("自动识别：", "Detected: "),
+                        detection.encoding.label(),
+                        tr("（把握：", " (confidence: "),
+                        confidence_label(detection.confidence),
+                        tr("）", ")"),
+                    ));
+                    menu = menu.label(format!("{}{}", tr("依据：", "Based on: "), evidence_label(detection.evidence)));
+                    if !previews.is_empty() && has_path {
+                        menu = menu.separator().label(tr("候选（点一下用它重新打开）", "Candidates (click to reopen)"));
+                        for (e, text) in previews.iter().cloned() {
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("{}    {}", encoding::display_name(e), text))
+                                    .checked(e == enc.encoding)
+                                    .on_click(window.listener_for(&view, move |this, _, window, cx| {
+                                        this.reopen_with(e, window, cx)
+                                    })),
+                            );
+                        }
+                    }
+                    menu = menu.separator();
                     if has_path {
                         menu = menu.submenu(tr("用此编码重新打开", "Reopen with Encoding"), window, cx, move |m, window, _| {
                             encoding_items(m, &view2, window, true)
@@ -1216,6 +1422,34 @@ impl Workspace {
     }
 }
 
+/// At most 24 characters of `s`.
+fn excerpt(s: &str) -> String {
+    let t = s.trim();
+    if t.chars().count() > 24 { t.chars().take(24).collect::<String>() + "…" } else { t.to_string() }
+}
+
+fn confidence_label(c: Confidence) -> &'static str {
+    match c {
+        Confidence::Certain => tr("确定", "certain"),
+        Confidence::High => tr("高", "high"),
+        Confidence::Medium => tr("中", "medium"),
+        Confidence::Low => tr("低", "low"),
+    }
+}
+
+fn evidence_label(e: Evidence) -> &'static str {
+    match e {
+        Evidence::Empty => tr("空文件", "empty file"),
+        Evidence::Bom => tr("文件开头的 BOM 标记", "byte-order mark"),
+        Evidence::Utf16Pattern => tr("UTF-16 的字节规律", "UTF-16 byte pattern"),
+        Evidence::Ascii => tr("只有英文字符，按 UTF-8 处理", "ASCII only, treated as UTF-8"),
+        Evidence::Utf8 => tr("内容是合法的 UTF-8", "valid UTF-8"),
+        Evidence::Declared => tr("文件里声明的编码", "encoding declared in the file"),
+        Evidence::Statistics => tr("字节和常用字统计", "byte and character statistics"),
+        Evidence::UserChoice => tr("你的选择", "your choice"),
+    }
+}
+
 /// Menu items listing the common encodings.
 fn encoding_items(mut menu: PopupMenu, view: &Entity<Workspace>, window: &mut Window, reopen: bool) -> PopupMenu {
     menu = menu.scrollable(true).max_h(px(420.));
@@ -1273,6 +1507,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_prev_tab))
             .on_action(cx.listener(Self::on_reload))
             .on_action(cx.listener(Self::on_go_to_line))
+            .on_action(cx.listener(Self::on_repair))
             .on_action(cx.listener(Self::on_toggle_wrap))
             .on_action(cx.listener(Self::on_toggle_line_numbers))
             .on_action(cx.listener(Self::on_zoom_in))

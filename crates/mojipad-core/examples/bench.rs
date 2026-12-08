@@ -1,0 +1,179 @@
+//! Encoding-detection accuracy benchmark.
+//!
+//! `cargo run --release -p mojipad-core --example bench -- OUTDIR`
+//!
+//! OUTDIR comes from `tools/bench/make_samples.py`; other detectors'
+//! predictions (`pred-<name>.json`, from `tools/bench/run_*.{py,js}`) are
+//! picked up automatically. A prediction counts as correct when decoding
+//! the sample with the predicted encoding gives back exactly the original
+//! text (so e.g. GBK vs GB18030, or ISO-8859-1 vs windows-1252, don't
+//! matter when the text is the same).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use encoding_rs::Encoding;
+use mojipad_core::encoding::analyze;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct Sample {
+    id: String,
+    lang: String,
+    encoding: String,
+    length: usize,
+}
+
+/// Labels other detectors use that aren't WHATWG labels.
+fn resolve(label: &str) -> Option<&'static Encoding> {
+    let l = label.trim().to_ascii_lowercase();
+    let alias = match l.as_str() {
+        "ascii" | "us-ascii" => "windows-1252",
+        "cp949" | "uhc" => "euc-kr",
+        "cp932" | "ms932" | "windows-31j" | "sjis" => "shift_jis",
+        "big5-hkscs" | "big5hkscs" | "cp950" => "big5",
+        "utf-8-sig" | "utf_8" => "utf-8",
+        "cp874" | "tis-620" | "iso-8859-11" => "windows-874",
+        "maccyrillic" | "mac-cyrillic" => "x-mac-cyrillic",
+        "euc_jp" => "euc-jp",
+        "euc_kr" => "euc-kr",
+        "shift_jis_2004" | "shift_jisx0213" => "shift_jis",
+        "euc_jis_2004" | "euc_jisx0213" => "euc-jp",
+        _ => "",
+    };
+    let l = if !alias.is_empty() {
+        alias.to_string()
+    } else if let Some(n) = l.strip_prefix("cp").filter(|n| n.starts_with("125")) {
+        format!("windows-{n}")
+    } else {
+        l.replace('_', "-")
+    };
+    Encoding::for_label(l.as_bytes())
+}
+
+fn correct(bytes: &[u8], truth: &str, enc: Option<&'static Encoding>) -> bool {
+    enc.and_then(|e| e.decode_without_bom_handling_and_without_replacement(bytes))
+        .is_some_and(|t| t == truth)
+}
+
+#[derive(Default, Clone, Copy)]
+struct Tally {
+    ok: u32,
+    n: u32,
+}
+
+impl Tally {
+    fn add(&mut self, ok: bool) {
+        self.n += 1;
+        self.ok += ok as u32;
+    }
+    fn pct(self) -> String {
+        if self.n == 0 { "–".into() } else { format!("{:.1}", 100.0 * self.ok as f64 / self.n as f64) }
+    }
+}
+
+fn main() {
+    let dir = std::env::args().nth(1).expect("usage: bench OUTDIR");
+    let dir = Path::new(&dir);
+    let samples: Vec<Sample> = serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+
+    // Other detectors' predictions.
+    let mut others: Vec<(String, BTreeMap<String, Option<String>>)> = Vec::new();
+    for e in fs::read_dir(dir).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(n) = name.strip_prefix("pred-").and_then(|n| n.strip_suffix(".json")) {
+            others.push((n.to_string(), serde_json::from_slice(&fs::read(e.path()).unwrap()).unwrap()));
+        }
+    }
+    others.sort_by(|a, b| a.0.cmp(&b.0));
+
+    type Detector<'a> = (String, Box<dyn Fn(&Sample, &[u8]) -> Option<&'static Encoding> + 'a>);
+    let chardetng = |b: &[u8], tld: Option<&[u8]>| {
+        let mut d = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
+        d.feed(b, true);
+        d.guess(tld, chardetng::Utf8Detection::Allow)
+    };
+    let mut detectors: Vec<Detector> = vec![
+        ("**Mojipad**".into(), Box::new(|_, b| Some(analyze(b, None).encoding.encoding))),
+        ("chardetng 1.0 (Firefox)".into(), Box::new(move |_, b| Some(chardetng(b, None)))),
+    ];
+    for (name, preds) in &others {
+        detectors.push((name.clone(), Box::new(move |s, _| preds.get(&s.id).cloned().flatten().and_then(|l| resolve(&l)))));
+    }
+    // Same detectors on a Simplified Chinese system (locale hint "cn").
+    let biased: Vec<Detector> = vec![
+        ("**Mojipad**, zh-CN system".into(), Box::new(|_, b| Some(analyze(b, Some(b"cn")).encoding.encoding))),
+        ("chardetng, zh-CN system".into(), Box::new(move |_, b| Some(chardetng(b, Some(b"cn"))))),
+    ];
+
+    let groups: Vec<(String, String)> = {
+        let mut g: Vec<(String, String)> = samples.iter().map(|s| (s.lang.clone(), s.encoding.clone())).collect();
+        g.dedup();
+        g
+    };
+    let lengths: Vec<usize> = {
+        let mut l: Vec<usize> = samples.iter().map(|s| s.length).collect();
+        l.sort();
+        l.dedup();
+        l
+    };
+
+    let data: Vec<(Vec<u8>, String)> = samples
+        .iter()
+        .map(|s| {
+            let p = dir.join("samples");
+            (fs::read(p.join(format!("{}.bin", s.id))).unwrap(), fs::read_to_string(p.join(format!("{}.txt", s.id))).unwrap())
+        })
+        .collect();
+
+    let run = |dets: &[Detector]| {
+        let mut rows = Vec::new();
+        for (name, f) in dets {
+            let mut by_group: BTreeMap<(String, String), Tally> = BTreeMap::new();
+            let mut by_len: BTreeMap<usize, Tally> = BTreeMap::new();
+            let mut all = Tally::default();
+            for (s, (bytes, truth)) in samples.iter().zip(&data) {
+                let ok = correct(bytes, truth, f(s, bytes));
+                by_group.entry((s.lang.clone(), s.encoding.clone())).or_default().add(ok);
+                by_len.entry(s.length).or_default().add(ok);
+                all.add(ok);
+            }
+            rows.push((name.clone(), by_group, by_len, all));
+        }
+        rows
+    };
+    let mut rows = run(&detectors);
+    rows.extend(run(&biased));
+
+    println!("{} samples, {} languages/encodings, lengths {:?} characters.\n", samples.len(), groups.len(), lengths);
+    println!("### Accuracy by text length (%)\n");
+    print!("| Detector |");
+    for l in &lengths {
+        print!(" {l} chars |");
+    }
+    println!(" All |");
+    println!("|---|{}---|", "---|".repeat(lengths.len()));
+    for (name, _, by_len, all) in &rows {
+        print!("| {name} |");
+        for l in &lengths {
+            print!(" {} |", by_len.get(l).copied().unwrap_or_default().pct());
+        }
+        println!(" {} |", all.pct());
+    }
+
+    println!("\n### Accuracy by language and encoding (%)\n");
+    print!("| Detector |");
+    for (lang, enc) in &groups {
+        print!(" {lang} {enc} |");
+    }
+    println!();
+    println!("|---|{}", "---|".repeat(groups.len()));
+    for (name, by_group, _, _) in &rows {
+        print!("| {name} |");
+        for g in &groups {
+            print!(" {} |", by_group.get(g).copied().unwrap_or_default().pct());
+        }
+        println!();
+    }
+}

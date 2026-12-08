@@ -3,12 +3,20 @@
 //! Detection order:
 //! 1. Byte-order mark (UTF-8 / UTF-16LE / UTF-16BE).
 //! 2. UTF-16 without BOM (zero-byte pattern heuristic).
-//! 3. Binary sniffing (NUL bytes that are not explained by UTF-16).
-//! 4. Valid UTF-8 (pure ASCII counts as UTF-8).
-//! 5. `chardetng` (Firefox's detector) for legacy encodings, nudged by the
-//!    user's locale (e.g. zh-CN → GBK beats Big5 on a tie).
+//! 3. Valid UTF-8 (pure ASCII counts as UTF-8, unless the file declares
+//!    another encoding or uses ISO-2022-JP escapes).
+//! 4. An encoding the file declares (`<meta charset>`, `coding:` …), if the
+//!    bytes decode cleanly with it.
+//! 5. `chardetng` (Firefox's detector), nudged by the user's locale; for the
+//!    East Asian multi-byte encodings, whose byte ranges overlap, the
+//!    candidates are re-ranked by character frequency (see [`crate::lang`]).
+//!
+//! Binary files (NUL bytes not explained by UTF-16) are flagged separately.
 
-use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
+use encoding_rs::{Encoding, GB18030, GBK, UTF_8, UTF_16BE, UTF_16LE};
+
+use crate::declared::declared_encoding;
+use crate::lang::{self, Lang};
 
 /// How a file's bytes map to text, plus the details needed to write it back
 /// byte-for-byte compatible.
@@ -112,6 +120,53 @@ impl LineEnding {
     }
 }
 
+/// How sure the detector is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Confidence {
+    /// Statistical guess with a close runner-up; worth double-checking.
+    Low,
+    Medium,
+    High,
+    /// A BOM, valid non-ASCII UTF-8, or the user's own choice.
+    Certain,
+}
+
+/// What the detection was based on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Evidence {
+    Empty,
+    Bom,
+    Utf16Pattern,
+    Ascii,
+    Utf8,
+    /// `<meta charset>`, `coding:` and similar inside the file.
+    Declared,
+    /// Byte statistics and character frequencies.
+    Statistics,
+    /// The user picked the encoding.
+    UserChoice,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Detection {
+    pub encoding: TextEncoding,
+    pub confidence: Confidence,
+    pub evidence: Evidence,
+    /// Other plausible encodings, most likely first. Each decodes the file
+    /// without errors.
+    pub alternatives: Vec<&'static Encoding>,
+}
+
+impl Detection {
+    fn sure(encoding: TextEncoding, evidence: Evidence) -> Self {
+        Self { encoding, confidence: Confidence::Certain, evidence, alternatives: Vec::new() }
+    }
+
+    pub fn user_choice(encoding: TextEncoding) -> Self {
+        Self::sure(encoding, Evidence::UserChoice)
+    }
+}
+
 /// Result of loading a file's bytes.
 #[derive(Debug)]
 pub struct Decoded {
@@ -126,15 +181,23 @@ pub struct Decoded {
     pub had_errors: bool,
     /// Looks like a binary file (NUL bytes etc.).
     pub binary: bool,
+    pub detection: Detection,
 }
 
 /// Detect the encoding and decode. `tld` is a hint such as `b"cn"` derived
 /// from the user's locale; see [`tld_for_locale`].
 pub fn decode_auto(bytes: &[u8], tld: Option<&[u8]>) -> Decoded {
-    let enc = detect(bytes, tld);
-    let binary = looks_binary(bytes, enc.encoding);
-    let mut d = decode_with(bytes, enc);
+    let mut detection = analyze(bytes, tld);
+    let binary = looks_binary(bytes, detection.encoding.encoding);
+    let mut d = decode_with(bytes, detection.encoding);
+    // GBK and GB18030 decode identically; only GB18030 can write back the
+    // four-byte sequences, so name the file GB18030 if it uses them.
+    if d.encoding.encoding == GBK && !d.had_errors && !encodable(&d.text, GBK) {
+        d.encoding.encoding = GB18030;
+        detection.encoding.encoding = GB18030;
+    }
     d.binary = binary;
+    d.detection = detection;
     d
 }
 
@@ -151,114 +214,231 @@ pub fn decode_with(bytes: &[u8], enc: TextEncoding) -> Decoded {
     }
     let (text, had_errors) = enc.encoding.decode_without_bom_handling(body);
     let (text, line_ending, mixed) = normalize_newlines(text.into_owned());
+    let encoding = TextEncoding { encoding: enc.encoding, bom: bom || (enc.bom && is_unicode(enc.encoding)) };
     Decoded {
         text,
-        encoding: TextEncoding { encoding: enc.encoding, bom: bom || (enc.bom && is_unicode(enc.encoding)) },
+        encoding,
         line_ending,
         mixed_line_endings: mixed,
         had_errors,
         binary: false,
+        detection: Detection::user_choice(encoding),
+    }
+}
+
+fn encodable(text: &str, enc: &'static Encoding) -> bool {
+    let mut encoder = enc.new_encoder();
+    let mut buf = vec![0u8; 16 << 10];
+    let mut rest = text;
+    loop {
+        let (result, read, _) = encoder.encode_from_utf8_without_replacement(rest, &mut buf, true);
+        rest = &rest[read..];
+        match result {
+            encoding_rs::EncoderResult::InputEmpty => return true,
+            encoding_rs::EncoderResult::OutputFull => {}
+            encoding_rs::EncoderResult::Unmappable(_) => return false,
+        }
     }
 }
 
 pub fn detect(bytes: &[u8], tld: Option<&[u8]>) -> TextEncoding {
+    analyze(bytes, tld).encoding
+}
+
+/// The longest prefix of at most `max` bytes that ends on a line boundary,
+/// so that a multi-byte sequence is not cut in half.
+fn prefix(bytes: &[u8], max: usize) -> &[u8] {
+    if bytes.len() <= max {
+        return bytes;
+    }
+    match bytes[..max].iter().rposition(|&b| b == b'\n') {
+        Some(nl) => &bytes[..nl + 1],
+        None => &bytes[..max],
+    }
+}
+
+/// Detect the encoding, with confidence and alternatives.
+pub fn analyze(bytes: &[u8], tld: Option<&[u8]>) -> Detection {
+    if bytes.is_empty() {
+        return Detection::sure(TextEncoding::UTF8, Evidence::Empty);
+    }
     if let Some((enc, _)) = Encoding::for_bom(bytes) {
-        return TextEncoding { encoding: enc, bom: true };
+        return Detection::sure(TextEncoding { encoding: enc, bom: true }, Evidence::Bom);
     }
     if let Some(enc) = sniff_utf16(bytes) {
-        return TextEncoding::new(enc);
-    }
-    if std::str::from_utf8(bytes).is_ok() {
-        return TextEncoding::UTF8;
-    }
-    // Valid UTF-8 apart from a sequence cut off at the very end (truncated
-    // download, or we only read a prefix): still UTF-8.
-    if let Err(e) = std::str::from_utf8(bytes)
-        && e.error_len().is_none()
-        && e.valid_up_to() + 4 > bytes.len()
-        && e.valid_up_to() > 0
-    {
-        return TextEncoding::UTF8;
-    }
-    let mut det = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
-    det.feed(bytes, true);
-    let guess = det.guess(tld, chardetng::Utf8Detection::Allow);
-    TextEncoding::new(rerank_cjk(bytes, guess))
-}
-
-/// chardetng's locale bias can turn short CJK text into plausible-looking
-/// garbage (a short Big5 file on a zh-CN system decodes cleanly as GBK, but
-/// into rare characters and stray kana). Re-rank the multi-byte CJK
-/// candidates by how "readable" their decoding is.
-fn rerank_cjk(bytes: &[u8], guess: &'static Encoding) -> &'static Encoding {
-    use encoding_rs::*;
-    const CJK: [&Encoding; 5] = [GBK, BIG5, SHIFT_JIS, EUC_JP, EUC_KR];
-    if !CJK.contains(&guess) {
-        return guess;
-    }
-    // Cut on a line boundary so we don't split a multi-byte sequence.
-    let mut end = bytes.len().min(64 << 10);
-    if end < bytes.len()
-        && let Some(nl) = bytes[..end].iter().rposition(|&b| b == b'\n')
-    {
-        end = nl + 1;
-    }
-    let sample = &bytes[..end];
-    let score = |e: &'static Encoding| -> Option<f64> {
-        let (text, errors) = e.decode_without_bom_handling(sample);
-        if errors {
-            return None;
-        }
-        Some(readability(&text, e))
-    };
-    let mut best = (guess, score(guess).unwrap_or(-1.0));
-    for e in CJK {
-        if e == guess {
-            continue;
-        }
-        // Require a clear margin to overrule chardetng.
-        if let Some(s) = score(e)
-            && s > best.1 + 0.15
-        {
-            best = (e, s);
-        }
-    }
-    best.0
-}
-
-/// Fraction of non-ASCII characters that are "normal" for text in `enc`:
-/// common hanzi (GB2312 level 1 or Big5 level 1 — both tables are ordered
-/// by frequency class), plus kana for Japanese and Hangul for Korean.
-fn readability(text: &str, enc: &'static Encoding) -> f64 {
-    use encoding_rs::*;
-    let japanese = enc == SHIFT_JIS || enc == EUC_JP;
-    let korean = enc == EUC_KR;
-    let (mut total, mut good) = (0usize, 0usize);
-    let mut buf = [0u8; 8];
-    for c in text.chars().filter(|c| !c.is_ascii()) {
-        total += 1;
-        let ok = match c as u32 {
-            0x3040..=0x30FF => japanese,         // kana
-            0xAC00..=0xD7AF => korean,           // Hangul syllables
-            0x3000..=0x303F | 0xFF00..=0xFFEF => true, // CJK punctuation, fullwidth
-            0x4E00..=0x9FFF => {
-                let s = c.encode_utf8(&mut buf);
-                common_in(GBK, s, |b| (0xB0..=0xD7).contains(&b[0]) && b[1] >= 0xA1)
-                    || common_in(BIG5, s, |b| {
-                        let v = u16::from_be_bytes([b[0], b[1]]);
-                        (0xA440..=0xC67E).contains(&v)
-                    })
-            }
-            _ => false,
+        return Detection {
+            confidence: Confidence::High,
+            ..Detection::sure(TextEncoding::new(enc), Evidence::Utf16Pattern)
         };
-        good += ok as usize;
     }
-    if total == 0 { 0.0 } else { good as f64 / total as f64 }
+    let declared = declared_encoding(bytes);
+    if bytes.is_ascii() {
+        if let Some(enc) = iso_2022_jp(bytes) {
+            return Detection::sure(TextEncoding::new(enc), Evidence::Statistics);
+        }
+        // Any ASCII-compatible encoding reads the file the same way; the
+        // choice matters for what non-ASCII text will be saved as.
+        return match declared {
+            Some(enc) if enc != UTF_8 => Detection {
+                alternatives: vec![UTF_8],
+                ..Detection::sure(TextEncoding::new(enc), Evidence::Declared)
+            },
+            _ => Detection::sure(TextEncoding::UTF8, Evidence::Ascii),
+        };
+    }
+    if is_utf8(bytes) {
+        return Detection::sure(TextEncoding::UTF8, Evidence::Utf8);
+    }
+    let sample = prefix(bytes, 64 << 10);
+    let stats = statistical(bytes, sample, tld);
+    match declared {
+        Some(enc) if enc != stats.encoding.encoding && decodes_cleanly(enc, sample) => {
+            let mut alternatives = vec![stats.encoding.encoding];
+            alternatives.extend(stats.alternatives.into_iter().filter(|&e| e != enc));
+            Detection {
+                encoding: TextEncoding::new(enc),
+                confidence: Confidence::High,
+                evidence: Evidence::Declared,
+                alternatives,
+            }
+        }
+        Some(_) => Detection { evidence: Evidence::Declared, confidence: Confidence::High, ..stats },
+        None => stats,
+    }
 }
 
-fn common_in(enc: &'static Encoding, s: &str, test: impl Fn(&[u8]) -> bool) -> bool {
-    let (bytes, _, unmappable) = enc.encode(s);
-    !unmappable && bytes.len() == 2 && test(&bytes)
+/// Valid UTF-8, allowing a multi-byte sequence cut off at the very end
+/// (truncated download, or only a prefix was read).
+fn is_utf8(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none() && e.valid_up_to() > 0 && e.valid_up_to() + 4 > bytes.len(),
+    }
+}
+
+/// ISO-2022-JP is 7-bit: it would pass as ASCII, but its escape sequences
+/// give it away.
+fn iso_2022_jp(bytes: &[u8]) -> Option<&'static Encoding> {
+    let esc = [&b"\x1b$B"[..], b"\x1b$@", b"\x1b(J", b"\x1b(I"];
+    let found = esc.iter().any(|e| bytes.windows(e.len()).any(|w| w == *e));
+    (found && decodes_cleanly(encoding_rs::ISO_2022_JP, bytes)).then_some(encoding_rs::ISO_2022_JP)
+}
+
+fn decodes_cleanly(enc: &'static Encoding, bytes: &[u8]) -> bool {
+    !enc.decode_without_bom_handling(bytes).1
+}
+
+/// The East Asian multi-byte encodings whose byte ranges overlap.
+const CJK: [&Encoding; 5] =
+    [encoding_rs::GBK, encoding_rs::BIG5, encoding_rs::SHIFT_JIS, encoding_rs::EUC_JP, encoding_rs::EUC_KR];
+
+/// Locale hints tried to collect chardetng's alternative guesses.
+const HINTS: [Option<&[u8]>; 13] = [
+    None,
+    Some(b"cn"),
+    Some(b"tw"),
+    Some(b"jp"),
+    Some(b"kr"),
+    Some(b"ru"),
+    Some(b"gr"),
+    Some(b"il"),
+    Some(b"sa"),
+    Some(b"th"),
+    Some(b"tr"),
+    Some(b"vn"),
+    Some(b"pl"),
+];
+
+fn statistical(bytes: &[u8], sample: &[u8], tld: Option<&[u8]>) -> Detection {
+    let mut det = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
+    det.feed(prefix(bytes, 1 << 20), true);
+    let primary = det.guess(tld, chardetng::Utf8Detection::Allow);
+    // chardetng's runners-up: its guesses under other locale biases.
+    let mut guesses = vec![primary];
+    for hint in HINTS {
+        let g = det.guess(hint, chardetng::Utf8Detection::Allow);
+        if !guesses.contains(&g) {
+            guesses.push(g);
+        }
+    }
+    let clean: Vec<&'static Encoding> = guesses.iter().copied().filter(|&e| decodes_cleanly(e, sample)).collect();
+
+    // Character-frequency scores of every CJK encoding that decodes cleanly.
+    let mut cjk: Vec<(&'static Encoding, lang::Score)> = CJK
+        .iter()
+        .filter(|&&e| decodes_cleanly(e, sample))
+        .map(|&e| {
+            let text = e.decode_without_bom_handling(sample).0;
+            (e, lang::score(&text, Lang::of(e).expect("CJK encoding")))
+        })
+        .collect();
+    cjk.sort_by(|a, b| b.1.value.total_cmp(&a.1.value));
+
+    let primary_cjk = cjk.iter().find(|(e, _)| *e == primary).map(|(_, s)| *s);
+    let chosen = match (primary_cjk, cjk.first()) {
+        // A CJK guess is overruled only by a clearly more natural reading.
+        (Some(p), Some(&(best, s))) if s.value > p.value + 0.15 => best,
+        (Some(_), _) => primary,
+        // chardetng chose a single-byte encoding, but the bytes read as
+        // natural CJK text (happens with very short files).
+        (None, Some(&(best, s))) if s.value >= 0.6 && s.letters >= 2 => best,
+        _ if clean.contains(&primary) || clean.is_empty() => primary,
+        _ => clean[0],
+    };
+
+    let confidence = if !decodes_cleanly(chosen, sample) {
+        Confidence::Low
+    } else if let Some(&(_, s)) = cjk.iter().find(|(e, _)| *e == chosen) {
+        let runner_up = cjk.iter().filter(|(e, _)| *e != chosen).map(|(_, s)| s.value).fold(0.0, f64::max);
+        let margin = s.value - runner_up;
+        if s.value >= 0.6 && margin >= 0.25 && s.letters >= 8 {
+            Confidence::High
+        } else if margin >= 0.1 || (s.value >= 0.6 && margin > 0.0) {
+            Confidence::Medium
+        } else {
+            Confidence::Low
+        }
+    } else if clean.len() <= 1 {
+        Confidence::High
+    } else {
+        Confidence::Medium
+    };
+
+    // Alternatives: CJK readings that look like real text, then chardetng's
+    // other guesses.
+    let mut alternatives: Vec<&'static Encoding> = Vec::new();
+    let plausible_cjk = cjk.iter().filter(|(_, s)| s.value >= 0.3).map(|(e, _)| *e);
+    for e in plausible_cjk.chain(clean.iter().copied()) {
+        if e != chosen && !alternatives.contains(&e) {
+            alternatives.push(e);
+        }
+    }
+    alternatives.truncate(4);
+    Detection { encoding: TextEncoding::new(chosen), confidence, evidence: Evidence::Statistics, alternatives }
+}
+
+/// A short excerpt of the file decoded with `enc`: the first line that
+/// contains non-ASCII text, so wrong encodings are easy to spot.
+pub fn preview(bytes: &[u8], enc: &'static Encoding, max_chars: usize) -> String {
+    let head = prefix(bytes, 64 << 10);
+    let line = head
+        .split(|&b| b == b'\n')
+        .find(|l| !l.is_ascii())
+        .unwrap_or(head);
+    let line = &line[..line.len().min(max_chars * 4)];
+    let text = enc.decode_without_bom_handling(line).0;
+    let text = text.trim();
+    // Start a little before the first non-ASCII character.
+    let first = text.char_indices().find(|(_, c)| !c.is_ascii()).map_or(0, |(i, _)| i);
+    let start = text[..first].char_indices().rev().nth(7).map_or(0, |(i, _)| i);
+    let mut out: String = text[start..].chars().take(max_chars).collect();
+    if out.chars().count() < text[start..].chars().count() {
+        out.push('…');
+    }
+    if start > 0 {
+        out.insert(0, '…');
+    }
+    out
 }
 
 /// UTF-16 without BOM: in mostly-ASCII/Latin text every other byte is zero.
@@ -494,10 +674,89 @@ mod tests {
         // Japanese stays Japanese on a Chinese system.
         let ja = "吾輩は猫である。名前はまだ無い。\n";
         assert_eq!(detect(&enc_bytes(SHIFT_JIS, ja), Some(b"cn")).encoding, SHIFT_JIS);
-        // Known limit: EUC-KR Hangul bytes fall exactly in GB2312's level-1
-        // hanzi block, so with a zh-CN bias Korean decodes as "common" hanzi.
-        // Needs bigram statistics (M3). Without a bias it is detected fine.
         assert_eq!(detect(&enc_bytes(EUC_KR, "안녕하세요 세계\n"), None).encoding, EUC_KR);
+    }
+
+    #[test]
+    fn korean_on_simplified_chinese_system() {
+        // EUC-KR Hangul bytes fall in GB2312's level-1 hanzi block, so the
+        // zh-CN bias reads Korean as (rare) hanzi; character frequency fixes it.
+        for s in ["안녕하세요 세계\n", "대한민국은 민주공화국이다. 모든 권력은 국민으로부터 나온다.\n"] {
+            let d = analyze(&enc_bytes(EUC_KR, s), Some(b"cn"));
+            assert_eq!(d.encoding.encoding, EUC_KR, "{s}");
+        }
+        // And Chinese stays Chinese on a Korean system.
+        assert_eq!(detect(&enc_bytes(GBK, ZH), Some(b"kr")).encoding, GBK);
+    }
+
+    #[test]
+    fn very_short_gbk() {
+        for s in ["中文", "你好", "测试一下", "文件名称", "错误：找不到文件"] {
+            assert_eq!(detect(&enc_bytes(GBK, s), Some(b"cn")).encoding, GBK, "{s}");
+        }
+    }
+
+    #[test]
+    fn confidence_levels() {
+        let d = analyze(ZH.as_bytes(), None);
+        assert_eq!((d.confidence, d.evidence), (Confidence::Certain, Evidence::Utf8));
+        assert_eq!(analyze(b"plain", None).evidence, Evidence::Ascii);
+
+        let long = ZH.repeat(5);
+        let d = analyze(&enc_bytes(GBK, &long), Some(b"cn"));
+        assert_eq!(d.encoding.encoding, GBK);
+        assert_eq!(d.confidence, Confidence::High, "{d:?}");
+        assert_eq!(d.evidence, Evidence::Statistics);
+        assert!(!d.alternatives.contains(&GBK));
+
+        // Two hanzi could be several things; must not claim to be sure.
+        let d = analyze(&enc_bytes(GBK, "中文"), Some(b"cn"));
+        assert!(d.confidence < Confidence::High, "{d:?}");
+        assert!(!d.alternatives.is_empty());
+    }
+
+    #[test]
+    fn declared_encoding_used() {
+        let html = format!("<html><head><meta charset=\"gbk\"></head><body>{ZH}</body></html>");
+        let d = analyze(&enc_bytes(GBK, &html), None);
+        assert_eq!((d.encoding.encoding, d.evidence), (GBK, Evidence::Declared));
+        // ASCII-only file: the declaration decides how new text is saved.
+        let d = analyze(b"# -*- coding: big5 -*-\nprint('hi')\n", Some(b"cn"));
+        assert_eq!((d.encoding.encoding, d.evidence), (BIG5, Evidence::Declared));
+        // Valid UTF-8 wins over a wrong declaration.
+        let d = analyze(format!("<meta charset=\"gbk\">{ZH}").as_bytes(), None);
+        assert_eq!(d.encoding, TextEncoding::UTF8);
+        // A declaration the bytes contradict is ignored.
+        let html = format!("<meta charset=\"shift_jis\">{ZH}");
+        assert_eq!(detect(&enc_bytes(GBK, &html), Some(b"cn")).encoding, GBK);
+    }
+
+    #[test]
+    fn previews_show_the_first_non_ascii_line() {
+        let bytes = enc_bytes(GBK, "ascii header line\nkey = 第一章 石猴出世，花果山上有一块仙石\n");
+        assert_eq!(preview(&bytes, GBK, 12), "key = 第一章 石猴…");
+        let wrong = preview(&bytes, BIG5, 10);
+        assert!(!wrong.contains("第一章"), "{wrong}");
+    }
+
+    #[test]
+    fn iso_2022_jp_is_not_ascii() {
+        let s = "吾輩は猫である。\n";
+        let bytes = enc_bytes(ISO_2022_JP, s);
+        assert!(bytes.is_ascii());
+        let d = decode_auto(&bytes, None);
+        assert_eq!(d.encoding.encoding, ISO_2022_JP);
+        assert_eq!(d.text, s);
+    }
+
+    #[test]
+    fn gb18030_four_byte_sequences() {
+        let s = "中文 😀 €\n".repeat(3);
+        let bytes = enc_bytes(GB18030, &s);
+        let d = decode_auto(&bytes, Some(b"cn"));
+        assert_eq!(d.encoding.encoding, GB18030);
+        assert_eq!(d.text, s);
+        assert_eq!(encode(&d.text, d.encoding, d.line_ending).bytes, bytes);
     }
 
     #[test]
