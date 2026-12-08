@@ -80,6 +80,8 @@ Download from the [latest release](https://github.com/bjmayor/mojipad/releases/l
 On macOS you can also use Homebrew, which adds a `mojipad FILE…` command too:
 
 ```sh
+brew tap bjmayor/tap
+brew trust --cask bjmayor/tap/mojipad   # Homebrew 7+: trust the tap once
 brew install --cask bjmayor/tap/mojipad
 ```
 

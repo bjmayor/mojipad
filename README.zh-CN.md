@@ -74,6 +74,8 @@
 macOS 也可以用 Homebrew 安装，同时会装上命令行的 `mojipad 文件…`：
 
 ```sh
+brew tap bjmayor/tap
+brew trust --cask bjmayor/tap/mojipad   # Homebrew 7 及以上：先信任这个源
 brew install --cask bjmayor/tap/mojipad
 ```
 
