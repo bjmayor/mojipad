@@ -1,0 +1,1297 @@
+//! The main window: tabs of documents, status bar, dialogs, hot exit.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
+
+use gpui_kit::component::{
+    ActiveTheme, IconName, Sizable, Theme, WindowExt,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Editor, EditorState, Input, InputEvent, InputState, Position, TabSize},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    notification::Notification,
+    status_bar::StatusBar,
+    tab::{Tab, TabBar},
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use mojipad_core::encoding_rs;
+use mojipad_core::encoding::{self, LineEnding, TextEncoding};
+use mojipad_core::file::{self, DiskStamp};
+use mojipad_core::session::{Session, SessionStore, SessionTab};
+use serde::{Deserialize, Serialize};
+
+use crate::actions::*;
+use crate::i18n::{LOCALE, tr};
+
+/// Files above this size open without syntax highlighting.
+const HIGHLIGHT_MAX_BYTES: usize = 8 << 20;
+/// Until the large-file engine lands (M2), refuse files above this size.
+const MAX_FILE_BYTES: u64 = 1 << 30;
+const DEFAULT_FONT_SIZE: f32 = 14.0;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    soft_wrap: bool,
+    line_numbers: bool,
+    font_size: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { soft_wrap: false, line_numbers: true, font_size: DEFAULT_FONT_SIZE }
+    }
+}
+
+/// Why a document opened read-only.
+#[derive(Clone, Copy, PartialEq)]
+enum ReadOnly {
+    Binary,
+    DecodeErrors,
+}
+
+impl ReadOnly {
+    fn message(self) -> &'static str {
+        match self {
+            ReadOnly::Binary => tr(
+                "这看起来是二进制文件，已以只读方式打开，避免保存时损坏它。",
+                "This looks like a binary file. It was opened read-only so saving can't damage it.",
+            ),
+            ReadOnly::DecodeErrors => tr(
+                "有些字节不符合当前编码，已以只读方式打开，避免保存时丢失数据。可在右下角换一种编码重新打开。",
+                "Some bytes are invalid in this encoding. Opened read-only so no data is lost on save. Try reopening with another encoding (bottom right).",
+            ),
+        }
+    }
+}
+
+/// A snapshot of one tab, see [`Workspace::tabs`].
+#[derive(Clone, Debug)]
+pub struct TabInfo {
+    pub title: String,
+    pub path: Option<PathBuf>,
+    pub dirty: bool,
+    pub encoding: TextEncoding,
+    pub line_ending: LineEnding,
+    pub read_only: bool,
+    pub text: String,
+}
+
+struct Doc {
+    id: u64,
+    path: Option<PathBuf>,
+    untitled_no: usize,
+    editor: Entity<EditorState>,
+    encoding: TextEncoding,
+    line_ending: LineEnding,
+    mixed_eol: bool,
+    dirty: bool,
+    /// Bumped on every edit; compared with `persisted` for hot exit.
+    version: u64,
+    persisted: u64,
+    stamp: Option<DiskStamp>,
+    readonly: Option<ReadOnly>,
+    changed_on_disk: bool,
+    _sub: Subscription,
+}
+
+impl Doc {
+    fn title(&self) -> String {
+        match &self.path {
+            Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            None => format!("{} {}", tr("未命名", "Untitled"), self.untitled_no),
+        }
+    }
+}
+
+/// Initial contents of a new tab.
+struct DocInit {
+    path: Option<PathBuf>,
+    text: String,
+    encoding: TextEncoding,
+    line_ending: LineEnding,
+    mixed_eol: bool,
+    dirty: bool,
+    stamp: Option<DiskStamp>,
+    readonly: Option<ReadOnly>,
+    cursor: Option<(u32, u32)>,
+}
+
+impl DocInit {
+    fn empty() -> Self {
+        Self {
+            path: None,
+            text: String::new(),
+            encoding: TextEncoding::UTF8,
+            line_ending: LineEnding::platform_default(),
+            mixed_eol: false,
+            dirty: false,
+            stamp: None,
+            readonly: None,
+            cursor: None,
+        }
+    }
+
+    fn from_loaded(path: PathBuf, l: file::Loaded) -> Self {
+        let d = l.decoded;
+        let readonly = if d.binary {
+            Some(ReadOnly::Binary)
+        } else if d.had_errors {
+            Some(ReadOnly::DecodeErrors)
+        } else {
+            None
+        };
+        Self {
+            path: Some(path),
+            text: d.text,
+            encoding: d.encoding,
+            line_ending: d.line_ending,
+            mixed_eol: d.mixed_line_endings,
+            dirty: false,
+            stamp: Some(l.stamp),
+            readonly,
+            cursor: None,
+        }
+    }
+}
+
+pub struct Workspace {
+    docs: Vec<Doc>,
+    active: usize,
+    next_id: u64,
+    next_untitled: usize,
+    settings: Settings,
+    data_dir: PathBuf,
+    store: SessionStore,
+    persist_task: Option<Task<()>>,
+    go_to_line: Entity<InputState>,
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+/// Where settings and the hot-exit session live. `MOJIPAD_DATA_DIR`
+/// overrides it (manual testing).
+pub fn default_data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("MOJIPAD_DATA_DIR") {
+        return PathBuf::from(d);
+    }
+    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("Mojipad")
+}
+
+/// Same file state, at the millisecond precision the session stores.
+fn same_stamp(a: &DiskStamp, b: &DiskStamp) -> bool {
+    a.len == b.len && mtime_ms(a) == mtime_ms(b)
+}
+
+fn tld() -> Option<&'static [u8]> {
+    encoding::tld_for_locale(&LOCALE)
+}
+
+fn mtime_ms(st: &DiskStamp) -> Option<u128> {
+    st.modified.and_then(|m| m.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis())
+}
+
+/// Syntax for highlighting, as a token syntect understands (usually the
+/// file extension).
+fn language_for(path: Option<&Path>, len: usize) -> Option<String> {
+    if len > HIGHLIGHT_MAX_BYTES {
+        return None;
+    }
+    let path = path?;
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let special = match name.as_str() {
+        "makefile" | "gnumakefile" => Some("Makefile"),
+        "dockerfile" => Some("Dockerfile"),
+        "cmakelists.txt" => Some("cmake"),
+        ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" => Some("bash"),
+        _ => None,
+    };
+    if let Some(s) = special {
+        return Some(s.to_string());
+    }
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    match ext.as_str() {
+        "txt" | "text" | "log" => None,
+        _ => Some(ext),
+    }
+}
+
+/// Human name for the status bar.
+fn language_label(token: &str) -> String {
+    let name = match token.to_ascii_lowercase().as_str() {
+        "rs" => "Rust",
+        "py" | "pyw" => "Python",
+        "js" | "mjs" | "cjs" => "JavaScript",
+        "jsx" => "JavaScript (JSX)",
+        "ts" | "mts" | "cts" => "TypeScript",
+        "tsx" => "TypeScript (TSX)",
+        "json" | "jsonc" => "JSON",
+        "md" | "markdown" => "Markdown",
+        "html" | "htm" => "HTML",
+        "css" => "CSS",
+        "scss" => "SCSS",
+        "c" | "h" => "C",
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" => "C++",
+        "cs" => "C#",
+        "go" => "Go",
+        "java" => "Java",
+        "kt" | "kts" => "Kotlin",
+        "swift" => "Swift",
+        "rb" => "Ruby",
+        "php" => "PHP",
+        "sh" | "bash" | "zsh" => "Shell",
+        "ps1" => "PowerShell",
+        "bat" | "cmd" => "Batch",
+        "yaml" | "yml" => "YAML",
+        "toml" => "TOML",
+        "xml" | "plist" | "svg" => "XML",
+        "sql" => "SQL",
+        "lua" => "Lua",
+        "ini" | "cfg" | "conf" => "INI",
+        "makefile" => "Makefile",
+        "dockerfile" => "Dockerfile",
+        "cmake" => "CMake",
+        "diff" | "patch" => "Diff",
+        _ => return token.to_ascii_uppercase(),
+    };
+    name.to_string()
+}
+
+impl Workspace {
+    pub fn new(dir: PathBuf, initial: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = SessionStore::new(dir.join("session"));
+        let settings: Settings = std::fs::read(dir.join("settings.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let go_to_line = cx.new(|cx| InputState::new(window, cx));
+        let focus = cx.focus_handle();
+
+        Theme::sync_system_appearance(Some(window), cx);
+        let subs = vec![
+            cx.observe_window_appearance(window, |_, window, cx| {
+                Theme::sync_system_appearance(Some(window), cx);
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.check_disk(window, cx);
+                }
+            }),
+        ];
+
+        let mut this = Self {
+            docs: Vec::new(),
+            active: 0,
+            next_id: 1,
+            next_untitled: 1,
+            settings,
+            data_dir: dir,
+            store,
+            persist_task: None,
+            go_to_line,
+            focus,
+            _subs: subs,
+        };
+        this.restore_session(window, cx);
+        for p in initial {
+            this.open_path(p, window, cx);
+        }
+        if this.docs.is_empty() {
+            this.new_file(window, cx);
+        }
+        this.after_tab_change(window, cx);
+        this
+    }
+
+    // ---------------------------------------------------------------------
+    // Read API (status for embedders and tests)
+
+    /// One entry per tab, in order.
+    pub fn tabs(&self, cx: &App) -> Vec<TabInfo> {
+        self.docs
+            .iter()
+            .map(|d| TabInfo {
+                title: d.title(),
+                path: d.path.clone(),
+                dirty: d.dirty,
+                encoding: d.encoding,
+                line_ending: d.line_ending,
+                read_only: d.readonly.is_some(),
+                text: d.editor.read(cx).text().to_string(),
+            })
+            .collect()
+    }
+
+    pub fn active_index(&self) -> usize {
+        self.active
+    }
+
+    // ---------------------------------------------------------------------
+    // Documents
+
+    fn add_doc(&mut self, di: DocInit, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        let untitled_no = if di.path.is_none() {
+            self.next_untitled += 1;
+            self.next_untitled - 1
+        } else {
+            0
+        };
+        let language = language_for(di.path.as_deref(), di.text.len());
+        let s = self.settings.clone();
+        let text = di.text;
+        let editor = cx.new(|cx| {
+            let mut st = EditorState::new(window, cx)
+                .line_number(s.line_numbers)
+                .soft_wrap(s.soft_wrap)
+                .tab_size(TabSize { tab_size: 4, hard_tabs: false })
+                .searchable(true);
+            st.set_value(text, window, cx);
+            if let Some(lang) = &language {
+                st.set_highlighter(lang.clone(), cx);
+            }
+            if let Some((line, col)) = di.cursor {
+                st.set_cursor_position(Position::new(line, col), window, cx);
+            }
+            st
+        });
+        let sub = cx.subscribe(&editor, move |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change)
+                && let Some(d) = this.docs.iter_mut().find(|d| d.id == id)
+            {
+                d.dirty = true;
+                d.version += 1;
+                this.schedule_persist(cx);
+            }
+            cx.notify();
+        });
+        self.docs.push(Doc {
+            id,
+            path: di.path,
+            untitled_no,
+            editor,
+            encoding: di.encoding,
+            line_ending: di.line_ending,
+            mixed_eol: di.mixed_eol,
+            dirty: di.dirty,
+            version: 0,
+            persisted: if di.dirty { u64::MAX } else { 0 },
+            stamp: di.stamp,
+            readonly: di.readonly,
+            changed_on_disk: false,
+            _sub: sub,
+        });
+        self.docs.len() - 1
+    }
+
+    fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = self.add_doc(DocInit::empty(), window, cx);
+    }
+
+    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        if let Some(ix) = self.docs.iter().position(|d| d.path.as_ref() == Some(&path)) {
+            self.activate(ix, window, cx);
+            return;
+        }
+        if path.is_dir() {
+            self.notify_error(tr("不能打开文件夹。", "Folders can't be opened."), window, cx);
+            return;
+        }
+        if let Ok(m) = std::fs::metadata(&path)
+            && m.len() > MAX_FILE_BYTES
+        {
+            self.notify_error(
+                tr("文件超过 1GB，暂不支持（大文件模式开发中）。", "Files over 1 GB aren't supported yet."),
+                window,
+                cx,
+            );
+            return;
+        }
+        match file::load(&path, tld()) {
+            Ok(l) => {
+                // Replace the pristine empty tab the app starts with.
+                let replace = self.docs.len() == 1 && {
+                    let d = &self.docs[0];
+                    d.path.is_none() && !d.dirty && d.editor.read(cx).text().len() == 0
+                };
+                let ix = self.add_doc(DocInit::from_loaded(path, l), window, cx);
+                if replace {
+                    self.docs.remove(0);
+                    self.active = ix - 1;
+                } else {
+                    self.active = ix;
+                }
+                self.after_tab_change(window, cx);
+                self.schedule_persist(cx);
+            }
+            Err(e) => {
+                let msg = format!("{}{}: {e}", tr("无法打开 ", "Can't open "), path.display());
+                self.notify_error(msg, window, cx);
+            }
+        }
+    }
+
+    fn doc_ix(&self, id: u64) -> Option<usize> {
+        self.docs.iter().position(|d| d.id == id)
+    }
+
+    fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix < self.docs.len() {
+            self.active = ix;
+            self.after_tab_change(window, cx);
+        }
+    }
+
+    fn after_tab_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get(self.active) else { return };
+        let title = format!("{} — Mojipad", doc.title());
+        window.set_window_title(&title);
+        let focus = doc.editor.focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.doc_ix(id) else { return };
+        if !self.docs[ix].dirty {
+            self.remove_tab(id, window, cx);
+            return;
+        }
+        let name = self.docs[ix].title();
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (v1, v2) = (view.clone(), view.clone());
+            dialog
+                .title(format!("{}「{name}」{}", tr("要保存对", "Save changes to \""), tr("的修改吗？", "\"?")))
+                .child(tr("不保存的话，修改会丢失。", "Your changes will be lost if you don't save them."))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(Button::new("dont-save").label(tr("不保存", "Don't Save")).on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                v1.update(cx, |this, cx| this.remove_tab(id, window, cx));
+                            },
+                        ))
+                        .child(
+                            Button::new("cancel")
+                                .label(tr("取消", "Cancel"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(Button::new("save").primary().label(tr("保存", "Save")).on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                v2.update(cx, |this, cx| this.save(id, false, true, window, cx));
+                            },
+                        )),
+                )
+        });
+    }
+
+    fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.doc_ix(id) else { return };
+        self.docs.remove(ix);
+        if self.docs.is_empty() {
+            self.new_file(window, cx);
+        } else if self.active >= ix && self.active > 0 {
+            self.active -= 1;
+        }
+        self.after_tab_change(window, cx);
+        self.schedule_persist(cx);
+    }
+
+    // ---------------------------------------------------------------------
+    // Saving
+
+    /// Save a document. `close_after` closes the tab once saved.
+    fn save(&mut self, id: u64, save_as: bool, close_after: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.doc_ix(id) else { return };
+        let doc = &self.docs[ix];
+        match (&doc.path, save_as) {
+            (Some(p), false) => {
+                let p = p.clone();
+                self.write_doc(id, p, close_after, window, cx);
+            }
+            _ => {
+                let dir = doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                    .or_else(dirs::document_dir)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let name = match &doc.path {
+                    Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    None => format!("{}.txt", doc.title()),
+                };
+                let rx = cx.prompt_for_new_path(&dir, Some(&name));
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Ok(Ok(Some(path))) = rx.await {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.write_doc(id, path, close_after, window, cx)
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn write_doc(&mut self, id: u64, path: PathBuf, close_after: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.doc_ix(id) else { return };
+        let doc = &self.docs[ix];
+        let text = doc.editor.read(cx).text().to_string();
+        let out = encoding::encode(&text, doc.encoding, doc.line_ending);
+        if !out.unmappable.is_empty() {
+            self.confirm_unmappable(id, path, out.unmappable, close_after, window, cx);
+            return;
+        }
+        match file::write(&path, &out.bytes) {
+            Ok(st) => {
+                let doc = &mut self.docs[ix];
+                let path_changed = doc.path.as_ref() != Some(&path);
+                doc.path = Some(path);
+                doc.stamp = Some(st);
+                doc.dirty = false;
+                doc.changed_on_disk = false;
+                doc.mixed_eol = false;
+                if path_changed && let Some(lang) = language_for(doc.path.as_deref(), text.len()) {
+                    doc.editor.update(cx, |e, cx| e.set_highlighter(lang, cx));
+                }
+                if close_after {
+                    self.remove_tab(id, window, cx);
+                } else {
+                    self.after_tab_change(window, cx);
+                }
+                self.schedule_persist(cx);
+            }
+            Err(e) => {
+                let msg = format!("{}{e}", tr("保存失败：", "Save failed: "));
+                self.notify_error(msg, window, cx);
+            }
+        }
+    }
+
+    /// The text has characters the file's encoding can't store. Never drop
+    /// them silently: say which, and offer an encoding that can.
+    fn confirm_unmappable(
+        &mut self,
+        id: u64,
+        path: PathBuf,
+        chars: Vec<char>,
+        close_after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.doc_ix(id) else { return };
+        let enc = self.docs[ix].encoding;
+        let shown: String = chars.iter().take(30).flat_map(|c| [*c, ' ']).collect();
+        let more = if chars.len() > 30 { "…" } else { "" };
+        let gb = enc.encoding == encoding_rs::GBK;
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let alts: Vec<(&'static encoding_rs::Encoding, &'static str)> = if gb {
+                vec![(encoding_rs::GB18030, "GB18030"), (encoding_rs::UTF_8, "UTF-8")]
+            } else {
+                vec![(encoding_rs::UTF_8, "UTF-8")]
+            };
+            let mut footer = h_flex().w_full().gap_2().justify_end().child(
+                Button::new("cancel")
+                    .label(tr("取消", "Cancel"))
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            );
+            for (i, (alt, name)) in alts.into_iter().enumerate() {
+                let view = view.clone();
+                let path = path.clone();
+                footer = footer.child(
+                    Button::new(SharedString::from(format!("save-as-alt-{i}")))
+                        .when(i == 0, |b| b.primary())
+                        .label(format!("{}{name}{}", tr("改用 ", "Save as "), tr(" 保存", "")))
+                        .on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            let path = path.clone();
+                            view.update(cx, |this, cx| {
+                                if let Some(ix) = this.doc_ix(id) {
+                                    this.docs[ix].encoding = TextEncoding::new(alt);
+                                }
+                                this.write_doc(id, path, close_after, window, cx);
+                            });
+                        }),
+                );
+            }
+            dialog
+                .title(format!(
+                    "{} {} {}",
+                    tr("编码", "The encoding"),
+                    enc.label(),
+                    tr("无法保存这些字符", "can't store these characters")
+                ))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().text_lg().child(format!("{shown}{more}")))
+                        .child(tr(
+                            "为了不丢字，请换一种能表示它们的编码保存。",
+                            "To avoid losing them, save with an encoding that can represent them.",
+                        )),
+                )
+                .footer(footer)
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // Encoding and line endings
+
+    fn reopen_with(&mut self, enc: &'static encoding_rs::Encoding, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get(self.active) else { return };
+        let Some(path) = doc.path.clone() else {
+            self.set_save_encoding(enc, window, cx);
+            return;
+        };
+        if doc.dirty {
+            self.notify_error(
+                tr("请先保存或撤销修改，再换编码重新打开。", "Save or undo your changes before reopening with another encoding."),
+                window,
+                cx,
+            );
+            return;
+        }
+        match file::load_with(&path, TextEncoding::new(enc)) {
+            Ok(l) => {
+                let di = DocInit::from_loaded(path, l);
+                let doc = &mut self.docs[self.active];
+                doc.encoding = di.encoding;
+                doc.line_ending = di.line_ending;
+                doc.mixed_eol = di.mixed_eol;
+                doc.stamp = di.stamp;
+                doc.readonly = di.readonly;
+                doc.dirty = false;
+                doc.changed_on_disk = false;
+                let text = di.text;
+                doc.editor.update(cx, |e, cx| e.set_value(text, window, cx));
+                self.schedule_persist(cx);
+                cx.notify();
+            }
+            Err(e) => self.notify_error(e.to_string(), window, cx),
+        }
+    }
+
+    fn set_save_encoding(&mut self, enc: &'static encoding_rs::Encoding, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get_mut(self.active) else { return };
+        if doc.encoding.encoding == enc {
+            return;
+        }
+        doc.encoding = TextEncoding { encoding: enc, bom: doc.encoding.bom && encoding::is_unicode(enc) };
+        doc.dirty = true;
+        let msg = format!(
+            "{}{}{}",
+            tr("保存时将使用 ", "Will be saved as "),
+            encoding::display_name(enc),
+            tr("。", ".")
+        );
+        window.push_notification(Notification::info(msg), cx);
+        self.schedule_persist(cx);
+        cx.notify();
+    }
+
+    fn toggle_bom(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get_mut(self.active) else { return };
+        if doc.encoding.is_unicode() {
+            doc.encoding.bom = !doc.encoding.bom;
+            doc.dirty = true;
+            self.schedule_persist(cx);
+            cx.notify();
+        }
+    }
+
+    fn set_line_ending(&mut self, le: LineEnding, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get_mut(self.active) else { return };
+        if doc.line_ending != le || doc.mixed_eol {
+            doc.line_ending = le;
+            doc.mixed_eol = false;
+            doc.dirty = true;
+            self.schedule_persist(cx);
+            cx.notify();
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Disk changes
+
+    fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for ix in 0..self.docs.len() {
+            let doc = &self.docs[ix];
+            let (Some(path), Some(old)) = (doc.path.clone(), doc.stamp) else { continue };
+            let Ok(now) = file::stamp(&path) else { continue };
+            if same_stamp(&now, &old) || doc.changed_on_disk {
+                continue;
+            }
+            if doc.dirty {
+                self.docs[ix].changed_on_disk = true;
+                let msg = format!(
+                    "{}{}",
+                    self.docs[ix].title(),
+                    tr(" 已被其他程序修改。", " was changed by another program.")
+                );
+                window.push_notification(Notification::warning(msg), cx);
+            } else {
+                self.reload(ix, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn reload(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let doc = &self.docs[ix];
+        let Some(path) = doc.path.clone() else { return };
+        let enc = doc.encoding;
+        let Ok(l) = file::load_with(&path, enc) else { return };
+        let di = DocInit::from_loaded(path, l);
+        let doc = &mut self.docs[ix];
+        let cursor = doc.editor.read(cx).cursor_position();
+        doc.line_ending = di.line_ending;
+        doc.mixed_eol = di.mixed_eol;
+        doc.stamp = di.stamp;
+        doc.readonly = di.readonly;
+        doc.dirty = false;
+        doc.changed_on_disk = false;
+        let text = di.text;
+        doc.editor.update(cx, |e, cx| {
+            e.set_value(text, window, cx);
+            e.set_cursor_position(cursor, window, cx);
+        });
+        self.schedule_persist(cx);
+    }
+
+    // ---------------------------------------------------------------------
+    // Hot exit
+
+    fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.store.load() else { return };
+        for t in &session.tabs {
+            self.next_id = self.next_id.max(t.id + 1);
+        }
+        for t in session.tabs {
+            let di = if t.dirty {
+                let Some(text) = self.store.buffer(t.id) else { continue };
+                DocInit {
+                    path: t.path.clone(),
+                    text,
+                    encoding: t.text_encoding(),
+                    line_ending: t.line_ending(),
+                    mixed_eol: false,
+                    dirty: true,
+                    stamp: t.disk_len.map(|len| DiskStamp {
+                        len,
+                        modified: t.disk_mtime_ms.map(|ms| UNIX_EPOCH + Duration::from_millis(ms as u64)),
+                    }),
+                    readonly: None,
+                    cursor: Some(t.cursor),
+                }
+            } else {
+                let Some(path) = t.path.clone() else { continue };
+                let loaded = if t.encoding == "UTF-8" {
+                    file::load(&path, tld())
+                } else {
+                    file::load_with(&path, t.text_encoding())
+                };
+                let Ok(l) = loaded else { continue };
+                let mut di = DocInit::from_loaded(path, l);
+                di.cursor = Some(t.cursor);
+                di
+            };
+            self.add_doc(di, window, cx);
+        }
+        self.active = session.active.min(self.docs.len().saturating_sub(1));
+    }
+
+    fn snapshot(&mut self, cx: &App) -> (Session, Vec<(u64, String)>) {
+        let mut tabs = Vec::new();
+        let mut buffers = Vec::new();
+        for d in &mut self.docs {
+            let ed = d.editor.read(cx);
+            if d.path.is_none() && !d.dirty && ed.text().len() == 0 {
+                continue;
+            }
+            if d.dirty && d.persisted != d.version {
+                buffers.push((d.id, ed.text().to_string()));
+                d.persisted = d.version;
+            }
+            let pos = ed.cursor_position();
+            tabs.push(SessionTab {
+                id: d.id,
+                path: d.path.clone(),
+                encoding: d.encoding.encoding.name().to_string(),
+                bom: d.encoding.bom,
+                line_ending: d.line_ending.label().to_string(),
+                dirty: d.dirty,
+                cursor: (pos.line, pos.character),
+                disk_len: d.stamp.map(|s| s.len),
+                disk_mtime_ms: d.stamp.as_ref().and_then(mtime_ms),
+            });
+        }
+        (Session { tabs, active: self.active }, buffers)
+    }
+
+    fn schedule_persist(&mut self, cx: &mut Context<Self>) {
+        self.persist_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            let Ok((session, buffers, dir)) = this.update(cx, |this, cx| {
+                let (s, b) = this.snapshot(cx);
+                (s, b, this.store.dir().to_path_buf())
+            }) else {
+                return;
+            };
+            cx.background_executor()
+                .spawn(async move {
+                    let store = SessionStore::new(dir);
+                    for (id, text) in &buffers {
+                        let _ = store.save_buffer(*id, text);
+                    }
+                    let _ = store.save_index(&session);
+                })
+                .await;
+        }));
+    }
+
+    /// Write the session synchronously (quitting).
+    pub fn persist_now(&mut self, cx: &mut App) {
+        self.persist_task = None;
+        let (session, buffers) = self.snapshot(cx);
+        for (id, text) in &buffers {
+            let _ = self.store.save_buffer(*id, text);
+        }
+        let _ = self.store.save_index(&session);
+        if let Ok(json) = serde_json::to_vec_pretty(&self.settings) {
+            let _ = std::fs::create_dir_all(&self.data_dir);
+            let _ = file::write(&self.data_dir.join("settings.json"), &json);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Misc UI helpers
+
+    fn notify_error(&self, msg: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
+        window.push_notification(Notification::error(msg.into()), cx);
+    }
+
+    fn update_all_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let s = self.settings.clone();
+        for d in &self.docs {
+            d.editor.update(cx, |e, cx| {
+                e.set_soft_wrap(s.soft_wrap, window, cx);
+                e.set_line_number(s.line_numbers, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn open_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get(self.active) else { return };
+        let editor = doc.editor.clone();
+        let input = self.go_to_line.clone();
+        let pos = editor.read(cx).cursor_position();
+        input.update(cx, |st, cx| {
+            st.set_value("", window, cx);
+            st.set_placeholder(format!("{}:{}", pos.line + 1, pos.character + 1), window, cx);
+        });
+        window.open_dialog(cx, move |dialog, window, cx| {
+            input.update(cx, |st, cx| st.focus(window, cx));
+            let editor = editor.clone();
+            let input2 = input.clone();
+            dialog
+                .title(tr("跳转到行", "Go to Line"))
+                .child(Input::new(&input))
+                .on_ok(move |_, window, cx| {
+                    let q = input2.read(cx).value();
+                    let mut parts = q.split([':', ',', ' ']).filter_map(|s| s.trim().parse::<u32>().ok());
+                    let Some(line) = parts.next() else { return false };
+                    let col = parts.next().unwrap_or(1);
+                    editor.update(cx, |e, cx| {
+                        e.set_cursor_position(Position::new(line.saturating_sub(1), col.saturating_sub(1)), window, cx)
+                    });
+                    true
+                })
+        });
+    }
+
+    fn about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.open_dialog(cx, |dialog, _, _| {
+            dialog.title("Mojipad").child(
+                v_flex()
+                    .gap_2()
+                    .child(format!("{} {}", tr("版本", "Version"), env!("CARGO_PKG_VERSION")))
+                    .child(tr(
+                        "双击任何文本文件 —— 秒开、不乱码、不丢内容。",
+                        "Open any text file — instantly, never garbled, never lost.",
+                    ))
+                    .child(tr("不收集任何数据。", "Collects no data.")),
+            )
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // Action handlers
+
+    fn on_new(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_file(window, cx);
+        self.after_tab_change(window, cx);
+    }
+
+    fn on_open(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    for p in paths {
+                        this.open_path(p, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_save(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.docs.get(self.active).map(|d| d.id) {
+            self.save(id, false, false, window, cx);
+        }
+    }
+
+    fn on_save_as(&mut self, _: &SaveFileAs, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.docs.get(self.active).map(|d| d.id) {
+            self.save(id, true, false, window, cx);
+        }
+    }
+
+    fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.docs.get(self.active).map(|d| d.id) {
+            self.close_tab(id, window, cx);
+        }
+    }
+
+    fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.docs.len();
+        self.activate((self.active + 1) % n, window, cx);
+    }
+
+    fn on_prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.docs.len();
+        self.activate((self.active + n - 1) % n, window, cx);
+    }
+
+    fn on_reload(&mut self, _: &ReloadFromDisk, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.active;
+        if self.docs.get(ix).is_some_and(|d| d.path.is_some()) {
+            self.reload(ix, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_go_to_line(&mut self, _: &GoToLine, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_go_to_line(window, cx);
+    }
+
+    fn on_toggle_wrap(&mut self, _: &ToggleSoftWrap, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.soft_wrap = !self.settings.soft_wrap;
+        self.update_all_editors(window, cx);
+    }
+
+    fn on_toggle_line_numbers(&mut self, _: &ToggleLineNumbers, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.line_numbers = !self.settings.line_numbers;
+        self.update_all_editors(window, cx);
+    }
+
+    fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.settings.font_size = (self.settings.font_size + 1.0).min(48.0);
+        cx.notify();
+    }
+
+    fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.settings.font_size = (self.settings.font_size - 1.0).max(8.0);
+        cx.notify();
+    }
+
+    fn on_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+        self.settings.font_size = DEFAULT_FONT_SIZE;
+        cx.notify();
+    }
+
+    fn on_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
+        self.about(window, cx);
+    }
+
+    fn on_minimize(&mut self, _: &Minimize, window: &mut Window, _: &mut Context<Self>) {
+        window.minimize_window();
+    }
+
+    fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
+        self.persist_now(cx);
+        cx.quit();
+    }
+
+    // ---------------------------------------------------------------------
+    // Rendering
+
+    fn render_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut bar = TabBar::new("tabs")
+            .small()
+            .selected_index(self.active)
+            .on_click(cx.listener(|this, ix: &usize, window, cx| this.activate(*ix, window, cx)));
+        for d in &self.docs {
+            let id = d.id;
+            let label = if d.dirty { format!("● {}", d.title()) } else { d.title() };
+            let tab = Tab::new().label(label).suffix(
+                Button::new(("close", id))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .on_click(cx.listener(move |this, _, window, cx| this.close_tab(id, window, cx))),
+            );
+            bar = bar.child(tab);
+        }
+        bar.suffix(
+            Button::new("new-tab")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Plus)
+                .tooltip(tr("新建", "New"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.new_file(window, cx);
+                    this.after_tab_change(window, cx);
+                })),
+        )
+        .into_any_element()
+    }
+
+    fn render_banner(&self, doc: &Doc, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (msg, button): (&str, Option<(&str, u8)>) = if let Some(r) = doc.readonly {
+            (r.message(), Some((tr("仍要编辑", "Edit Anyway"), 0)))
+        } else if doc.changed_on_disk {
+            (
+                tr("磁盘上的文件已被其他程序修改。", "The file on disk was changed by another program."),
+                Some((tr("载入磁盘版本（放弃修改）", "Load Disk Version (discard changes)"), 1)),
+            )
+        } else if doc.mixed_eol {
+            (
+                tr(
+                    "这个文件混用了多种换行符，保存时会统一为右下角显示的那种。",
+                    "This file mixes line endings; they will be unified on save (see bottom right).",
+                ),
+                None,
+            )
+        } else {
+            return None;
+        };
+        let id = doc.id;
+        Some(
+            h_flex()
+                .px_3()
+                .py_1p5()
+                .gap_3()
+                .text_sm()
+                .bg(cx.theme().warning.opacity(0.15))
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(div().flex_1().child(msg.to_string()))
+                .when_some(button, |el, (label, kind)| {
+                    el.child(Button::new("banner-action").small().label(label).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            let Some(ix) = this.doc_ix(id) else { return };
+                            if kind == 0 {
+                                this.docs[ix].readonly = None;
+                            } else {
+                                this.reload(ix, window, cx);
+                            }
+                            cx.notify();
+                        },
+                    )))
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_status(&self, doc: &Doc, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let ed = doc.editor.read(cx);
+        let pos = ed.cursor_position();
+        let view = cx.entity();
+        let enc = doc.encoding;
+        let le = doc.line_ending;
+        let has_path = doc.path.is_some();
+        let path_label = doc
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| tr("未保存的新文件", "New file").to_string());
+        let lang = ed.language_name();
+        let _ = window;
+
+        let encoding_btn = Button::new("encoding")
+            .ghost()
+            .xsmall()
+            .label(enc.label())
+            .tooltip(tr("编码：换编码重新打开，或改变保存时的编码", "Encoding: reopen or save with another encoding"))
+            .dropdown_menu_with_anchor(Anchor::BottomRight, {
+                let view = view.clone();
+                move |menu: PopupMenu, window, cx| {
+                    let view2 = view.clone();
+                    let view3 = view.clone();
+                    let mut menu = menu
+                        .label(tr("当前编码：", "Current: ").to_string() + &enc.label())
+                        .separator();
+                    if has_path {
+                        menu = menu.submenu(tr("用此编码重新打开", "Reopen with Encoding"), window, cx, move |m, window, _| {
+                            encoding_items(m, &view2, window, true)
+                        });
+                    }
+                    menu = menu.submenu(tr("保存时使用此编码", "Save with Encoding"), window, cx, move |m, window, _| {
+                        encoding_items(m, &view3, window, false)
+                    });
+                    if enc.is_unicode() {
+                        let view = view.clone();
+                        menu = menu.separator().item(
+                            PopupMenuItem::new(tr("带 BOM", "With BOM"))
+                                .checked(enc.bom)
+                                .on_click(window.listener_for(&view, |this, _, _, cx| this.toggle_bom(cx))),
+                        );
+                    }
+                    menu
+                }
+            });
+
+        let eol_btn = Button::new("eol")
+            .ghost()
+            .xsmall()
+            .label(if doc.mixed_eol { format!("{} *", le.label()) } else { le.label().to_string() })
+            .tooltip(tr("换行符", "Line endings"))
+            .dropdown_menu_with_anchor(Anchor::BottomRight, {
+                let view = view.clone();
+                move |mut menu: PopupMenu, window, _| {
+                    for (opt, label) in [
+                        (LineEnding::Lf, "LF  (macOS / Linux)"),
+                        (LineEnding::CrLf, "CRLF  (Windows)"),
+                        (LineEnding::Cr, "CR  (Classic Mac)"),
+                    ] {
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(opt == le)
+                                .on_click(window.listener_for(&view, move |this, _, _, cx| {
+                                    this.set_line_ending(opt, cx)
+                                })),
+                        );
+                    }
+                    menu
+                }
+            });
+
+        StatusBar::new()
+            .left(div().text_xs().text_color(cx.theme().muted_foreground).child(path_label))
+            .right(
+                Button::new("cursor")
+                    .ghost()
+                    .xsmall()
+                    .label(format!("{} {}, {} {}", tr("行", "Ln"), pos.line + 1, tr("列", "Col"), pos.character + 1))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_go_to_line(window, cx))),
+            )
+            .right(div().text_xs().text_color(cx.theme().muted_foreground).child(
+                if lang.is_empty() || lang.as_ref() == "text" {
+                    tr("纯文本", "Plain Text").to_string()
+                } else {
+                    language_label(&lang)
+                },
+            ))
+            .right(eol_btn)
+            .right(encoding_btn)
+            .into_any_element()
+    }
+}
+
+/// Menu items listing the common encodings.
+fn encoding_items(mut menu: PopupMenu, view: &Entity<Workspace>, window: &mut Window, reopen: bool) -> PopupMenu {
+    menu = menu.scrollable(true).max_h(px(420.));
+    for enc in encoding::common_encodings() {
+        let item = PopupMenuItem::new(encoding::display_name(enc)).on_click(window.listener_for(
+            view,
+            move |this: &mut Workspace, _, window, cx| {
+                if reopen {
+                    this.reopen_with(enc, window, cx);
+                } else {
+                    this.set_save_encoding(enc, window, cx);
+                }
+            },
+        ));
+        menu = menu.item(item);
+    }
+    menu
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.active.min(self.docs.len().saturating_sub(1));
+        let font_size = px(self.settings.font_size);
+        let mono = cx.theme().mono_font_family.clone();
+        let doc = &self.docs[active];
+        let banner = self.render_banner(doc, cx);
+        let status = self.render_status(doc, window, cx);
+        let editor = Editor::new(&doc.editor)
+            .bordered(false)
+            .p_0()
+            .h(relative(1.))
+            .readonly(doc.readonly.is_some())
+            .font_family(mono)
+            .text_size(font_size);
+
+        v_flex()
+            .id("workspace")
+            .key_context("Workspace")
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .on_action(cx.listener(Self::on_new))
+            .on_action(cx.listener(Self::on_open))
+            .on_action(cx.listener(Self::on_save))
+            .on_action(cx.listener(Self::on_save_as))
+            .on_action(cx.listener(Self::on_close_tab))
+            .on_action(cx.listener(Self::on_next_tab))
+            .on_action(cx.listener(Self::on_prev_tab))
+            .on_action(cx.listener(Self::on_reload))
+            .on_action(cx.listener(Self::on_go_to_line))
+            .on_action(cx.listener(Self::on_toggle_wrap))
+            .on_action(cx.listener(Self::on_toggle_line_numbers))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_reset))
+            .on_action(cx.listener(Self::on_about))
+            .on_action(cx.listener(Self::on_minimize))
+            .on_action(cx.listener(Self::on_quit))
+            .on_action(|_: &Hide, _, cx| cx.hide())
+            .on_action(|_: &HideOthers, _, cx| cx.hide_other_apps())
+            .on_action(|_: &ShowAll, _, cx| cx.unhide_other_apps())
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                for p in paths.paths() {
+                    this.open_path(p.clone(), window, cx);
+                }
+            }))
+            .child(self.render_tabs(cx))
+            .children(banner)
+            .child(div().id(("doc", doc.id)).flex_1().min_h_0().child(editor))
+            .child(status)
+    }
+}

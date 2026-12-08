@@ -1,0 +1,12 @@
+[package]
+name = "mojipad-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "UI-independent core of Mojipad: encoding detection, buffers, search"
+
+[dependencies]
+encoding_rs = "0.8"
+chardetng = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,175 @@
+//! UI integration tests: the real Workspace in a headless window, driven
+//! by key presses and clicks.
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::test::TestWindowExt;
+use gpui_kit::{AnyWindowHandle, AppContext, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, px, size};
+use mojipad::workspace::Workspace;
+use mojipad_core::encoding_rs::{GB18030, GBK};
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("mojipad-ui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+async fn open(cx: &mut TestAppContext, data: &Path, files: Vec<PathBuf>) -> (AnyWindowHandle, Entity<Workspace>) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        mojipad::actions::init(cx);
+    });
+    let data = data.to_path_buf();
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(Default::default(), size(px(900.), px(600.))))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| Workspace::new(data, files, window, cx)),
+            )
+        })
+        .await
+        .expect("open window");
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    (handle, view)
+}
+
+#[gpui_kit::test]
+async fn edits_and_saves_gbk_file_byte_exact(cx: &mut TestAppContext) {
+    let dir = scratch("gbk");
+    let file = dir.join("note.txt");
+    let original = GBK.encode("第一行\r\n第二行\r\n").0.into_owned();
+    std::fs::write(&file, &original).unwrap();
+
+    let (handle, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    cx.update(|cx| {
+        let tabs = view.read(cx).tabs(cx);
+        assert_eq!(tabs.len(), 1, "opened file replaces the empty start tab");
+        assert_eq!(tabs[0].encoding.encoding, GBK);
+        assert_eq!(tabs[0].text, "第一行\n第二行\n");
+        assert!(!tabs[0].dirty);
+    });
+
+    cx.update_window(handle, |_, window, cx| window.input("新", cx)).unwrap();
+    cx.update(|cx| assert!(view.read(cx).tabs(cx)[0].dirty, "edited"));
+    cx.update_window(handle, |_, window, cx| window.press("secondary-s", cx)).unwrap();
+
+    cx.update(|cx| assert!(!view.read(cx).tabs(cx)[0].dirty, "saved"));
+    // Still GBK, still CRLF: only the inserted character differs.
+    let mut expected = GBK.encode("新").0.into_owned();
+    expected.extend_from_slice(&original);
+    assert_eq!(std::fs::read(&file).unwrap(), expected);
+}
+
+#[gpui_kit::test]
+async fn refuses_to_drop_characters_gbk_cannot_store(cx: &mut TestAppContext) {
+    let dir = scratch("unmappable");
+    let file = dir.join("note.txt");
+    let original = GBK.encode("你好，世界。今天天气很好。\n").0.into_owned();
+    std::fs::write(&file, &original).unwrap();
+
+    let (handle, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    cx.update_window(handle, |_, window, cx| window.input("😀", cx)).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.press("secondary-s", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Nothing written yet: the user must choose an encoding first.
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    cx.update(|cx| assert!(view.read(cx).tabs(cx)[0].dirty));
+
+    cx.update_window(handle, |_, window, cx| window.click("save-as-alt-0", cx)).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    assert_eq!(GB18030.decode(&bytes).0, "😀你好，世界。今天天气很好。\n");
+    cx.update(|cx| {
+        let t = &view.read(cx).tabs(cx)[0];
+        assert!(!t.dirty);
+        assert_eq!(t.encoding.encoding, GB18030);
+    });
+}
+
+#[gpui_kit::test]
+async fn closing_dirty_tab_asks_first(cx: &mut TestAppContext) {
+    let dir = scratch("close");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, "aaa\n").unwrap();
+    std::fs::write(&b, "bbb\n").unwrap();
+
+    let (handle, view) = open(cx, &dir.join("data"), vec![a.clone(), b.clone()]).await;
+    cx.update(|cx| assert_eq!(view.read(cx).tabs(cx).len(), 2));
+
+    cx.update_window(handle, |_, window, cx| window.input("x", cx)).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.press("secondary-w", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    // The dialog is up; the tab is still open.
+    cx.update(|cx| assert_eq!(view.read(cx).tabs(cx).len(), 2));
+
+    cx.update_window(handle, |_, window, cx| window.click("dont-save", cx)).unwrap();
+    cx.update(|cx| {
+        let tabs = view.read(cx).tabs(cx);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].path.as_deref(), Some(std::fs::canonicalize(&a).unwrap().as_path()));
+    });
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "bbb\n", "not saved");
+
+    // A clean tab closes without asking.
+    cx.update_window(handle, |_, window, cx| window.press("secondary-w", cx)).unwrap();
+    cx.update(|cx| {
+        let tabs = view.read(cx).tabs(cx);
+        assert_eq!(tabs.len(), 1, "an empty tab replaces the last one");
+        assert!(tabs[0].path.is_none());
+    });
+}
+
+#[gpui_kit::test]
+async fn unsaved_text_survives_restart(cx: &mut TestAppContext) {
+    let dir = scratch("hotexit");
+    let data = dir.join("data");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "disk\n").unwrap();
+
+    let (handle, view) = open(cx, &data, vec![file.clone()]).await;
+    cx.update_window(handle, |_, window, cx| window.input("unsaved ", cx)).unwrap();
+    cx.update_window(handle, |_, window, cx| window.press("secondary-n", cx)).unwrap();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    cx.update_window(handle, |_, window, cx| window.input("草稿", cx)).unwrap();
+    cx.update(|cx| view.update(cx, |w, cx| w.persist_now(cx)));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "disk\n", "file untouched");
+
+    // "Restart": a fresh workspace on the same data directory.
+    let (_, restored) = open(cx, &data, vec![]).await;
+    cx.update(|cx| {
+        let tabs = restored.read(cx).tabs(cx);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].text, "unsaved disk\n");
+        assert!(tabs[0].dirty);
+        assert!(tabs[1].path.is_none());
+        assert_eq!(tabs[1].text, "草稿");
+        assert!(tabs[1].dirty);
+    });
+}
+
+#[gpui_kit::test]
+async fn binary_files_open_read_only(cx: &mut TestAppContext) {
+    let dir = scratch("binary");
+    let file = dir.join("blob.bin");
+    let mut bytes = b"\x7fELF\x02\x01\x01\x00".to_vec();
+    bytes.extend((0..=255u8).cycle().take(2000));
+    std::fs::write(&file, &bytes).unwrap();
+
+    let (handle, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    cx.update(|cx| assert!(view.read(cx).tabs(cx)[0].read_only));
+    cx.update_window(handle, |_, window, cx| window.input("x", cx)).unwrap();
+    cx.update_window(handle, |_, window, cx| window.press("secondary-s", cx)).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "binary file untouched");
+}
