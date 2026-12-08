@@ -71,6 +71,12 @@
 | Windows 10/11（x64） | `Mojipad-…-windows-x64-setup.exe` 或 `…-portable.zip` | 安装程序会把 Mojipad 加进常见文本文件的「打开方式」，不需要管理员权限。 |
 | Linux（x64，glibc 2.35+） | `mojipad-…-linux-x64.tar.gz` | 解压后运行 `./install.sh`（装到 `~/.local`）。需要 Vulkan。 |
 
+macOS 也可以用 Homebrew 安装，同时会装上命令行的 `mojipad 文件…`：
+
+```sh
+brew install --cask bjmayor/tap/mojipad
+```
+
 Windows 和 Linux 版由 CI 自动构建，实际使用得比 macOS 版少，遇到问题欢迎
 [反馈](https://github.com/bjmayor/mojipad/issues)。
 

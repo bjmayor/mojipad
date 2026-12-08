@@ -33,6 +33,15 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
+# Command-line launcher (the Homebrew cask links it as `mojipad`): opens the
+# files in the running app and returns, instead of tying up the terminal.
+cat > "$APP/Contents/Resources/mojipad" <<'SH'
+#!/bin/sh
+# Usage: mojipad [FILE...]
+exec open -b io.github.bjmayor.mojipad "$@"
+SH
+chmod +x "$APP/Contents/Resources/mojipad"
+
 # Document types: shows up in Finder's "Open With" for any text file, and
 # (rank Alternate) for files macOS doesn't know are text (.log, .conf …).
 cat > "$APP/Contents/Info.plist" <<PLIST

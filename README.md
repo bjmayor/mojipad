@@ -77,6 +77,12 @@ Download from the [latest release](https://github.com/bjmayor/mojipad/releases/l
 | Windows 10/11 (x64) | `Mojipad-…-windows-x64-setup.exe` or `…-portable.zip` | The installer adds Mojipad to "Open with" for common text files; no admin rights needed. |
 | Linux (x64, glibc 2.35+) | `mojipad-…-linux-x64.tar.gz` | Unpack and run `./install.sh` (installs to `~/.local`). Needs Vulkan. |
 
+On macOS you can also use Homebrew, which adds a `mojipad FILE…` command too:
+
+```sh
+brew install --cask bjmayor/tap/mojipad
+```
+
 Windows and Linux builds are produced by CI and have seen less real-world
 use than the macOS build. Please [report problems](https://github.com/bjmayor/mojipad/issues).
 
