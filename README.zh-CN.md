@@ -1,0 +1,145 @@
+<p align="center"><img src="assets/icon.png" width="128" alt="Mojipad 图标"></p>
+
+<h1 align="center">Mojipad</h1>
+
+<p align="center"><b>双击任何文本文件：秒开、不乱码、不丢内容。</b><br>
+跨平台的记事本 / 文本编辑器替代品，专门把「编码」这件事做对。</p>
+
+<p align="center"><a href="README.md">English</a> ·
+<a href="#安装">安装</a> ·
+<a href="docs/benchmark.md">准确率测试</a></p>
+
+![Mojipad 打开 GBK 编码的《西游记》，旁边是 Rust 代码和日志](docs/images/hero.png)
+
+日志、配置文件、CSV、同事从 Windows 发来的 GBK 文件、几十上百 MB 的大日志
+——双击就开，编码正确，保存时按原样写回。
+
+## 为什么用 Mojipad
+
+**不乱码。**
+- 在大量短小的真实文本上，Mojipad 识别旧编码的准确率约 96%，不受系统语言
+  影响（[测试方法和数据](docs/benchmark.md)）。
+- 同样给出系统语言作为提示，Firefox 的检测器只有 57–83%。在简体中文系统
+  上，它会把 Big5、Shift_JIS、EUC-KR 文件全部当成 GBK。
+- 拿不准的时候，Mojipad 不会默默乱猜。它把各个候选编码的效果并排显示，
+  哪个是正常文字就点哪个，选择会按文件记住。
+
+![编码没把握时，并排显示候选](docs/images/unsure.png)
+
+**能修乱码。** 以前被错误转换过的文字，很多时候一键就能修好（可撤销）：
+- 「鏂囦欢」：UTF-8 被当成 GBK 读过，又被保存了下来。
+- 「cafÃ©」：UTF-8 被当成 Latin-1。
+- 「ÖÐÎÄ」：GBK 被当成 Latin-1。
+
+测试中，正常文字一次也没被误判。被弄乱的文字在没丢字节时，89–100% 能
+一字不差地修回。
+
+「锟斤拷」修不回来，原文早在当初转换时就丢了。遇到这种情况，Mojipad 会
+直接告诉你。
+
+![发现乱码，并预览修复效果](docs/images/mojibake.png)
+
+**原样保存。**
+- 编码、BOM、换行符（LF/CRLF/CR）都保持原样。
+- 输入了当前编码存不下的字（比如在 GBK 文件里输入 emoji）时，会先告诉你，
+  并建议改存 GB18030 或 UTF-8，绝不悄悄写成「?」。
+- 二进制文件和解码出错的文件以只读方式打开，保存时不会把它们弄坏。
+
+**不丢内容。**
+- 退出时不问「要不要保存」。没保存的标签页，包括从没存过盘的新文件，重启、
+  崩溃、关机之后都原样回来。
+- 文件被其他程序修改时，没改过的自动重新载入；你改过的会提醒你。
+
+**快。** 100MB 的日志大约半秒打开，打字、滚动都不卡。
+
+**可信。** 不收集使用数据、不用登录、不联网、没有 AI。macOS 版经过签名和苹果
+公证。MIT 开源。
+
+### 其他功能
+
+多标签 · 查找替换 · 跳转到行 · 约 200 种语言的语法高亮 · 自动换行 · 缩放 ·
+跟随系统的深浅色 · 拖放打开 · 系统「打开方式」集成 · 中英文界面 ·
+识别文件里声明的编码（`<meta charset>`、`# coding:`）。
+
+## 安装
+
+从 [最新版本](https://github.com/bjmayor/mojipad/releases/latest) 下载：
+
+| 平台 | 文件 | 说明 |
+|---|---|---|
+| macOS 11+（Apple 芯片和 Intel） | `Mojipad-…-macos-universal.dmg` | 已签名和公证。拖进「应用程序」，然后在文本文件上右键 →「打开方式」→ Mojipad。 |
+| Windows 10/11（x64） | `Mojipad-…-windows-x64-setup.exe` 或 `…-portable.zip` | 安装程序会把 Mojipad 加进常见文本文件的「打开方式」，不需要管理员权限。 |
+| Linux（x64，glibc 2.35+） | `mojipad-…-linux-x64.tar.gz` | 解压后运行 `./install.sh`（装到 `~/.local`）。需要 Vulkan。 |
+
+Windows 和 Linux 版由 CI 自动构建，实际使用得比 macOS 版少，遇到问题欢迎
+[反馈](https://github.com/bjmayor/mojipad/issues)。
+
+### 从源码构建
+
+需要 Rust 1.100 或更新版本：
+
+```sh
+git clone https://github.com/bjmayor/mojipad && cd mojipad
+cargo run --release -- 某个文件.txt
+```
+
+Linux（Ubuntu/Debian）先装系统库：
+`sudo apt install gcc g++ clang libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libvulkan1`。
+
+## 快捷键
+
+Windows 和 Linux 上用 Ctrl 代替 ⌘。
+
+| | |
+|---|---|
+| 新建 / 打开 / 保存 / 另存为 | ⌘N / ⌘O / ⌘S / ⇧⌘S |
+| 关闭标签 / 下一个 / 上一个 | ⌘W / ⌃Tab / ⌃⇧Tab |
+| 查找 / 替换 | ⌘F / ⇧⌘F |
+| 跳转到行 | ⌘L（Ctrl+G） |
+| 自动换行 | ⌥Z |
+| 放大 / 缩小 / 还原 | ⌘= / ⌘- / ⌘0 |
+
+右下角的编码和换行符都可以点：
+- 换一种编码重新打开
+- 改变保存时用的编码
+- 打开或关闭 BOM
+- 转换换行符
+
+界面语言默认跟随系统，可以用环境变量 `MOJIPAD_LANG=en` 或 `MOJIPAD_LANG=zh`
+指定。
+
+## 进度
+
+0.1 版：日常使用的编辑器已经完成。接下来：
+- **大文件**：超过 1GB 的文件（目前的上限）也能秒开。
+- **查找**：查找替换支持正则表达式。
+- **最近打开的文件。**
+- **1.1 版**：文件对比、在文件夹中查找、把整个文件夹批量转成 UTF-8。
+
+不做：插件、LSP/IDE 功能、AI、Markdown 预览。
+
+## 原理
+
+- **编辑器**：基于 [gpui-kit](https://github.com/longbridge/gpui-component)（Zed
+  编辑器的 UI 框架 GPUI）。
+- **编码识别**（[`crates/mojipad-core`](crates/mojipad-core)）：
+  1. BOM、UTF-16 特征、UTF-8 校验。
+  2. 文件自己声明的编码。
+  3. Firefox 的 [chardetng](https://github.com/hsivonen/chardetng)。
+  4. Mojipad 自己按常用字频率给互相重叠的中日韩编码重新排序，并防止被系统
+     语言带偏。
+- **编解码**：[encoding_rs](https://github.com/hsivonen/encoding_rs)。
+
+字频表和测试工具在 [`tools/`](tools)。
+
+## 致谢
+
+- [gpui-kit / gpui-component](https://github.com/longbridge/gpui-component)（Apache-2.0）。
+- Henri Sivonen 的 [encoding_rs](https://github.com/hsivonen/encoding_rs) 和
+  [chardetng](https://github.com/hsivonen/chardetng)。
+- **字频表**：由 Wikipedia 文本统计而来（CC BY-SA）。
+- **图标**：「字」取自 Noto Sans SC（SIL Open Font License）。
+
+## 许可证
+
+[MIT](LICENSE)

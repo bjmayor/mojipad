@@ -100,6 +100,7 @@
 **准确率基准**（详见 [benchmark.md](benchmark.md)）：15 种语言 17 种编码，5100 个 10–1000 字的真实文本片段；对比 chardetng（Firefox）、chardet、charset-normalizer、uchardet（Notepad++）、jschardet（VS Code）。
 - 不给系统语言：Mojipad 96.4%，和 chardetng 持平；chardet/jschardet 94.6%，uchardet 88.6%，charset-normalizer 71.1%。
 - 在简中/繁中/日文/韩文系统上：Mojipad 96.1%，chardetng 加同样的语言提示只有 57–83%（例如简中系统下 Big5、Shift_JIS、EUC-KR 全错，德语被读成「黚er」）。
+- 乱码修复：5100 段正常文本 0 误报；故意弄乱的文本（UTF-8 当 GBK、UTF-8 当 Latin-1、GBK/Big5/日文/韩文当 Latin-1）在没丢字节时 89–100% 一字不差修回，修错 ≤0.3%。
 - 跑基准时发现并修好两个问题：① ASCII 文本末尾单个 Latin-1 字节（「rediffusé」）被误当成截断的 UTF-8；② 东亚系统下西欧文本被系统语言偏向拉成 GBK，现在 CJK 读法不通顺时改用无偏向的判断。
 
 **测试**：core 47 个单元测试，UI 集成测试 7 个（新增：手动编码被记住、乱码修复和撤销）。

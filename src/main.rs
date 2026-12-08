@@ -7,6 +7,7 @@ use futures::StreamExt;
 use gpui_kit::*;
 
 use mojipad::url::url_to_path;
+use mojipad::instance::{self, Instance};
 use mojipad::{actions, workspace::{self, Workspace}};
 
 fn main() {
@@ -15,15 +16,29 @@ fn main() {
         .map(PathBuf::from)
         .filter(|p| !p.to_string_lossy().starts_with("-psn_"))
         .collect();
-    let (tx, mut rx) = futures::channel::mpsc::unbounded::<PathBuf>();
+    let data_dir = workspace::default_data_dir();
+    // Each message is a batch of files to open; an empty one just shows the
+    // window.
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
+
+    match instance::acquire(&data_dir, &initial) {
+        Ok(Instance::Secondary) => return,
+        Ok(Instance::Primary(p)) => {
+            let tx = tx.clone();
+            p.serve(move |paths| {
+                let _ = tx.unbounded_send(paths);
+            });
+        }
+        // Can't coordinate (e.g. unwritable data dir): run anyway.
+        Err(e) => eprintln!("mojipad: single-instance check failed: {e}"),
+    }
 
     let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
     // Finder "Open With" / double-click, both at launch and while running.
     app.on_open_urls(move |urls| {
-        for u in urls {
-            if let Some(p) = url_to_path(&u) {
-                let _ = tx.unbounded_send(p);
-            }
+        let paths: Vec<PathBuf> = urls.iter().filter_map(|u| url_to_path(u)).collect();
+        if !paths.is_empty() {
+            let _ = tx.unbounded_send(paths);
         }
     });
     app.run(move |cx| {
@@ -38,7 +53,7 @@ fn main() {
             ..Default::default()
         };
         let task = gpui_kit::open_window(options, cx, move |window, cx| {
-            let view = cx.new(|cx| Workspace::new(workspace::default_data_dir(), initial, window, cx));
+            let view = cx.new(|cx| Workspace::new(data_dir, initial, window, cx));
             // Closing the (only) window quits; the session is saved first.
             let weak = view.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
@@ -63,10 +78,14 @@ fn main() {
                 })
                 .detach();
             });
-            while let Some(p) = rx.next().await {
+            while let Some(paths) = rx.next().await {
                 let _ = handle.update(cx, |_, window, cx| {
                     window.activate_window();
-                    view.update(cx, |w, cx| w.open_path(p, window, cx))
+                    view.update(cx, |w, cx| {
+                        for p in paths {
+                            w.open_path(p, window, cx);
+                        }
+                    })
                 });
             }
         })

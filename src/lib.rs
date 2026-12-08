@@ -2,5 +2,6 @@
 
 pub mod actions;
 pub mod i18n;
+pub mod instance;
 pub mod workspace;
 pub mod url;

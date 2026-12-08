@@ -1,0 +1,147 @@
+<p align="center"><img src="assets/icon.png" width="128" alt="Mojipad icon"></p>
+
+<h1 align="center">Mojipad</h1>
+
+<p align="center"><b>Open any text file: instantly, never garbled, never lost.</b><br>
+A fast, cross-platform replacement for Notepad and TextEdit that gets text encodings right.</p>
+
+<p align="center"><a href="README.zh-CN.md">中文说明</a> ·
+<a href="#install">Install</a> ·
+<a href="docs/benchmark.md">Benchmark</a></p>
+
+![Mojipad showing a GBK-encoded Chinese novel next to a Rust file and a log](docs/images/hero-en.png)
+
+Double-click a log, a config file, a CSV, or a file someone sent you from a
+Chinese, Japanese or Korean Windows machine. Mojipad opens it in a blink, in
+the right encoding, and writes it back byte-for-byte the way it came.
+
+## Why Mojipad
+
+**Never garbled.**
+- Mojipad detects the encoding of legacy files correctly about 96% of the
+  time on short real-world text, whatever your system language
+  ([benchmark](docs/benchmark.md)).
+- Firefox's detector, given the same locale hint, scores 57–83%: on a
+  Chinese system it reads every Big5, Shift_JIS and EUC-KR file as GBK.
+- When Mojipad isn't sure, it doesn't guess silently. It shows each
+  candidate encoding side by side, and you click the one that reads right.
+  Your choice is remembered for that file.
+
+![When unsure, Mojipad shows the candidates side by side](docs/images/unsure-en.png)
+
+**Repairs mojibake.** Text that was garbled by an earlier wrong conversion
+can often be fixed in one click (undoable):
+- "鏂囦欢" — UTF-8 read as GBK, then saved like that.
+- "cafÃ©" — UTF-8 read as Latin-1.
+- "ÖÐÎÄ" — GBK read as Latin-1.
+
+In the benchmark, no correct text was ever flagged, and garbled text was
+recovered exactly in 89–100% of cases.
+
+![Mojibake detected, with a preview of the repair](docs/images/mojibake-en.png)
+
+**Saves exactly what it opened.**
+- Encoding, byte-order mark and line endings (LF/CRLF/CR) are kept.
+- If you type a character the file's encoding can't store (say, an emoji
+  in a GBK file), Mojipad says so and offers GB18030 or UTF-8 instead of
+  silently writing `?`.
+- Binary files and files with undecodable bytes open read-only, so saving
+  can't damage them.
+
+**Never loses your work.**
+- Quitting doesn't ask "Save changes?". Unsaved tabs, including ones never
+  saved to a file, come back exactly as you left them after a restart, a
+  crash or a reboot.
+- Files changed by another program reload automatically, or you're told
+  if you have unsaved edits.
+
+**Fast.** A 100 MB log opens in about half a second and stays responsive.
+
+**Trustworthy.** No telemetry, no account, no network access, no AI. Signed
+and notarized on macOS. MIT licensed.
+
+### Also
+
+Tabs · find & replace · go to line · syntax highlighting for ~200 languages ·
+word wrap · zoom · light/dark mode following the system · drag & drop ·
+"Open With" integration · English and Chinese UI · encoding declared in the
+file (`<meta charset>`, `# coding:`) respected.
+
+## Install
+
+Download from the [latest release](https://github.com/bjmayor/mojipad/releases/latest):
+
+| Platform | File | Notes |
+|---|---|---|
+| macOS 11+ (Apple silicon & Intel) | `Mojipad-…-macos-universal.dmg` | Signed and notarized. Drag to Applications, then right-click a text file → Open With → Mojipad. |
+| Windows 10/11 (x64) | `Mojipad-…-windows-x64-setup.exe` or `…-portable.zip` | The installer adds Mojipad to "Open with" for common text files; no admin rights needed. |
+| Linux (x64, glibc 2.35+) | `mojipad-…-linux-x64.tar.gz` | Unpack and run `./install.sh` (installs to `~/.local`). Needs Vulkan. |
+
+Windows and Linux builds are produced by CI and have seen less real-world
+use than the macOS build. Please [report problems](https://github.com/bjmayor/mojipad/issues).
+
+### Build from source
+
+Rust 1.100 or newer:
+
+```sh
+git clone https://github.com/bjmayor/mojipad && cd mojipad
+cargo run --release -- some-file.txt
+```
+
+On Linux, install the system libraries first (Ubuntu/Debian):
+`sudo apt install gcc g++ clang libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libvulkan1`.
+
+## Keyboard shortcuts
+
+Ctrl instead of ⌘ on Windows and Linux.
+
+| | |
+|---|---|
+| New / Open / Save / Save As | ⌘N / ⌘O / ⌘S / ⇧⌘S |
+| Close tab / next / previous | ⌘W / ⌃Tab / ⌃⇧Tab |
+| Find / Replace | ⌘F / ⇧⌘F |
+| Go to line | ⌘L (Ctrl+G) |
+| Word wrap | ⌥Z |
+| Zoom in / out / reset | ⌘= / ⌘- / ⌘0 |
+
+The encoding and line-ending indicators at the bottom right are menus:
+reopen with another encoding, change the encoding used for saving, toggle
+the BOM, convert line endings.
+
+## Status
+
+Version 0.1 — the everyday editor is done. Planned next:
+- **Large files:** files over 1 GB (today's limit) opened instantly.
+- **Search:** regular expressions in find & replace.
+- **Recent files.**
+- **v1.1:** compare files, find in folder, batch-convert a folder to UTF-8.
+
+Not planned: plugins, LSP/IDE features, AI, Markdown preview.
+
+## How it works
+
+- **Editor:** built on [gpui-kit](https://github.com/longbridge/gpui-component)
+  (GPUI, the UI framework behind the Zed editor).
+- **Encoding detection** ([`crates/mojipad-core`](crates/mojipad-core)):
+  1. BOM, UTF-16 patterns, UTF-8 validity.
+  2. The encoding declared in the file.
+  3. Firefox's [chardetng](https://github.com/hsivonen/chardetng).
+  4. Mojipad's own re-ranking of overlapping CJK encodings by character
+     frequency, plus a guard against locale bias.
+- **Decoding and encoding:** [encoding_rs](https://github.com/hsivonen/encoding_rs).
+
+Frequency tables and benchmark tooling are in [`tools/`](tools).
+
+## Credits
+
+- [gpui-kit / gpui-component](https://github.com/longbridge/gpui-component)
+  (Apache-2.0).
+- [encoding_rs](https://github.com/hsivonen/encoding_rs) and
+  [chardetng](https://github.com/hsivonen/chardetng) by Henri Sivonen.
+- **Character frequency tables:** derived from Wikipedia text (CC BY-SA).
+- **Icon:** the 字 glyph is from Noto Sans SC (SIL Open Font License).
+
+## License
+
+[MIT](LICENSE)

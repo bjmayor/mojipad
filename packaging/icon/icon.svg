@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<defs>
+ <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+  <stop offset="0" stop-color="#2dd4bf"/><stop offset=".55" stop-color="#0f9488"/><stop offset="1" stop-color="#0b5e58"/>
+ </linearGradient>
+ <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+  <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#eef3f2"/>
+ </linearGradient>
+ <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+  <stop offset="0" stop-color="#fff" stop-opacity=".30"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/>
+ </linearGradient>
+ <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+  <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#032b28" flood-opacity=".45"/>
+ </filter>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#sheen)"/>
+<g filter="url(#shadow)">
+ <path d="M262 196 H662 L762 296 V828 Q762 848 742 848 H282 Q262 848 262 828 Z" fill="url(#paper)"/>
+ <path d="M662 196 V276 Q662 296 682 296 H762 Z" fill="#c9dcd9"/>
+</g>
+<path transform="translate(341.8 565) scale(0.34 -0.34)" fill="#0f2d2a" d="M435 366V313H63V199H435V50C435 36 429 32 409 32C389 32 313 32 252 34C272 2 296 -52 304 -88C387 -88 451 -86 498 -68C548 -50 563 -17 563 47V199H938V313H563V329C648 378 727 443 786 504L706 566L678 560H234V449H557C519 418 476 387 435 366ZM404 821C418 802 431 778 442 755H67V525H185V642H807V525H931V755H585C571 787 548 827 524 857Z"/>
+<rect x="322" y="640" width="380" height="30" rx="15" fill="#0f9488"/>
+<rect x="322" y="700" width="300" height="30" rx="15" fill="#f59e0b"/>
+<rect x="322" y="760" width="340" height="30" rx="15" fill="#94a3b8"/>
+</svg>

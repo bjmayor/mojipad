@@ -11,12 +11,12 @@
 //! look like after a second wrong conversion — the original text was
 //! already lost.
 
-use encoding_rs::{BIG5, EUC_KR, Encoding, GBK, SHIFT_JIS, UTF_8, WINDOWS_1252};
+use encoding_rs::{BIG5, EUC_JP, EUC_KR, Encoding, GBK, SHIFT_JIS, UTF_8, WINDOWS_1252};
 
 use crate::lang::naturalness;
 
 /// (read as, really was) pairs that occur in the wild.
-const PAIRS: [(&Encoding, &Encoding); 9] = [
+const PAIRS: [(&Encoding, &Encoding); 10] = [
     (GBK, UTF_8),
     (WINDOWS_1252, UTF_8),
     (BIG5, UTF_8),
@@ -25,6 +25,7 @@ const PAIRS: [(&Encoding, &Encoding); 9] = [
     (WINDOWS_1252, GBK),
     (WINDOWS_1252, BIG5),
     (WINDOWS_1252, SHIFT_JIS),
+    (WINDOWS_1252, EUC_JP),
     (WINDOWS_1252, EUC_KR),
 ];
 
@@ -43,9 +44,10 @@ pub struct Repair {
 }
 
 /// Re-encode `s` as `read_as` and decode as `really`. The bytes must decode
-/// cleanly, except that an incomplete character at the very end (its last
-/// byte was lost by the wrong conversion) becomes U+FFFD.
-fn convert(s: &str, read_as: &'static Encoding, really: &'static Encoding) -> Option<String> {
+/// cleanly, except that with `lost_tail` (the garbled text had a U+FFFD
+/// right after `s`: the wrong conversion dropped bytes there) an incomplete
+/// character at the very end becomes U+FFFD.
+fn convert(s: &str, read_as: &'static Encoding, really: &'static Encoding, lost_tail: bool) -> Option<String> {
     let mut encoder = read_as.new_encoder();
     let mut bytes = Vec::with_capacity(s.len() * 2);
     let mut buf = [0u8; 4096];
@@ -63,6 +65,9 @@ fn convert(s: &str, read_as: &'static Encoding, really: &'static Encoding) -> Op
     if let Some(text) = really.decode_without_bom_handling_and_without_replacement(&bytes) {
         return Some(text.into_owned());
     }
+    if !lost_tail {
+        return None;
+    }
     // Drop up to three trailing bytes (a cut-off multi-byte character).
     (1..=3.min(bytes.len())).find_map(|cut| {
         let text = really.decode_without_bom_handling_and_without_replacement(&bytes[..bytes.len() - cut])?;
@@ -70,21 +75,42 @@ fn convert(s: &str, read_as: &'static Encoding, really: &'static Encoding) -> Op
     })
 }
 
+/// How sure a span repair must be.
+#[derive(Clone, Copy, PartialEq)]
+enum Bar {
+    /// Finding out whether the text is garbled: the repair must read
+    /// clearly better.
+    Detect,
+    /// The document is known to be garbled this way: an exact conversion
+    /// that doesn't read as garbage is enough (short Latin-1 garble such as
+    /// "²ö" for 莫 looks like real accented text on its own; correct text
+    /// rarely survives the exact re-encoding at all).
+    Apply,
+}
+
 /// Repair one span if that clearly improves it.
-fn repair_span(s: &str, read_as: &'static Encoding, really: &'static Encoding) -> Option<String> {
-    if s.is_ascii() {
+fn repair_span(s: &str, read_as: &'static Encoding, really: &'static Encoding, lost_tail: bool, bar: Bar) -> Option<String> {
+    // A single character "repairs" by coincidence too often (Korean 첫 is
+    // also valid UTF-8 for ù; 微 re-encodes to the bytes of ڰ).
+    let min = if bar == Bar::Detect { 2 } else { 1 };
+    if s.chars().filter(|c| !c.is_ascii()).count() < min {
         return None;
     }
-    let fixed = convert(s, read_as, really)?;
-    (fixed != s && naturalness(&fixed) >= naturalness(s) + MIN_GAIN).then_some(fixed)
+    let fixed = convert(s, read_as, really, lost_tail)?;
+    let (before, after) = (naturalness(s), naturalness(&fixed));
+    let ok = match bar {
+        Bar::Detect => after >= before + MIN_GAIN,
+        Bar::Apply => after >= before + MIN_GAIN || after >= 0.35,
+    };
+    (fixed != s && ok).then_some(fixed)
 }
 
 /// Repair one line: as a whole, or else piece by piece (pieces being
 /// separated by whitespace or U+FFFD), so lines that are only partly
 /// garbled, or lost bytes in the wrong conversion, still get fixed where
 /// possible.
-fn repair_line(line: &str, read_as: &'static Encoding, really: &'static Encoding) -> Option<String> {
-    if let Some(fixed) = repair_span(line, read_as, really) {
+fn repair_line(line: &str, read_as: &'static Encoding, really: &'static Encoding, bar: Bar) -> Option<String> {
+    if let Some(fixed) = repair_span(line, read_as, really, false, bar) {
         return Some(fixed);
     }
     let mut out = String::with_capacity(line.len());
@@ -94,7 +120,7 @@ fn repair_line(line: &str, read_as: &'static Encoding, really: &'static Encoding
         let end = rest.find(|c: char| c.is_whitespace() || c == '\u{FFFD}').unwrap_or(rest.len());
         let (word, tail) = rest.split_at(end);
         let mut sep = tail.chars().next();
-        match repair_span(word, read_as, really) {
+        match repair_span(word, read_as, really, sep == Some('\u{FFFD}'), bar) {
             Some(fixed) => {
                 // The lost bytes and the U+FFFD that replaced them are the
                 // same character.
@@ -115,8 +141,9 @@ fn repair_line(line: &str, read_as: &'static Encoding, really: &'static Encoding
     changed.then_some(out)
 }
 
-/// Look for a repair in the first 64 KB of `text`. Returns the pair that
-/// fixes the most lines.
+/// Look for a repair in the first 64 KB of `text`. Of the (read as, really)
+/// pairs, picks the one whose repairs read most naturally overall (several
+/// pairs often "fix" the same lines, e.g. Big5 bytes also decode as GBK).
 pub fn find_repair(text: &str) -> Option<Repair> {
     let mut end = text.len().min(64 << 10);
     while !text.is_char_boundary(end) {
@@ -127,20 +154,20 @@ pub fn find_repair(text: &str) -> Option<Repair> {
     if garbled.is_empty() {
         return None;
     }
-    let mut best: Option<(usize, Repair)> = None;
+    let mut best: Option<(f64, Repair)> = None;
     for (read_as, really) in PAIRS {
-        let mut fixed_lines = 0;
+        let mut gain = 0.0;
         let mut example = None;
         for line in &garbled {
-            if let Some(fixed) = repair_line(line, read_as, really) {
-                fixed_lines += 1;
+            if let Some(fixed) = repair_line(line, read_as, really, Bar::Detect) {
+                gain += naturalness(&fixed) - naturalness(line);
                 example.get_or_insert_with(|| (line.to_string(), fixed));
             }
         }
         if let Some((before, after)) = example
-            && best.as_ref().is_none_or(|(n, _)| fixed_lines > *n)
+            && best.as_ref().is_none_or(|(g, _)| gain > *g)
         {
-            best = Some((fixed_lines, Repair { read_as, really, before, after }));
+            best = Some((gain, Repair { read_as, really, before, after }));
         }
     }
     best.map(|(_, r)| r)
@@ -153,7 +180,7 @@ pub fn repair(text: &str, read_as: &'static Encoding, really: &'static Encoding)
     let mut changed = 0;
     for line in text.split_inclusive('\n') {
         let (body, nl) = line.strip_suffix('\n').map_or((line, ""), |b| (b, "\n"));
-        match repair_line(body, read_as, really) {
+        match repair_line(body, read_as, really, Bar::Apply) {
             Some(fixed) => {
                 out.push_str(&fixed);
                 changed += 1;
@@ -251,6 +278,15 @@ mod tests {
             "Привет, мир!\n",
             "plain ascii\n",
         ] {
+            assert_eq!(find_repair(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn classical_chinese_is_not_mojibake() {
+        // "诗曰：" re-encoded as GBK and read as UTF-8 gives "ʫԻ" plus a
+        // broken byte: not a repair.
+        for s in ["诗曰：\n", "雪\n", "微\n", "龜山\n", "그는 첫 데뷔를 했다.\n", "Küçükbirinci (d. 3 Mart 2004)\n", "第一回　灵根育孕源流出　心性修持大道生\n诗曰：\n　　混沌未分天地乱，茫茫渺渺无人见。\n"] {
             assert_eq!(find_repair(s), None, "{s}");
         }
     }

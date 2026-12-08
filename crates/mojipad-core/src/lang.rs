@@ -102,6 +102,25 @@ pub fn score(text: &str, lang: Lang) -> Score {
     Score { value: if letters == 0 { 0.0 } else { sum / letters as f64 }, letters }
 }
 
+/// Letters of the alphabets real text is written in (besides CJK, judged
+/// separately). Anything else — IPA, archaic or rare scripts, unassigned
+/// code points — is what wrongly decoded bytes tend to produce.
+fn is_common_letter(c: char) -> bool {
+    let v = c as u32;
+    let ranged = matches!(v,
+        0x00C0..=0x024F      // Latin-1 letters, Latin Extended-A/B
+        | 0x1E00..=0x1EFF    // Latin Extended Additional (Vietnamese)
+        | 0x0370..=0x03FF    // Greek
+        | 0x0400..=0x045F | 0x0490..=0x04FF   // Cyrillic (no archaic letters)
+        | 0x0590..=0x05FF    // Hebrew
+        | 0x0600..=0x06FF    // Arabic
+        | 0x0900..=0x097F    // Devanagari
+        | 0x0E00..=0x0E7F)   // Thai
+        && v != 0xD7 && v != 0xF7;
+    // Unassigned code points inside those blocks are neither.
+    ranged && (c.is_alphabetic() || matches!(v, 0x0591..=0x05C7 | 0x064B..=0x065F | 0x0E31..=0x0E4E | 0x0900..=0x0903 | 0x093A..=0x094F))
+}
+
 fn is_cjk_letter(c: char) -> bool {
     matches!(c as u32,
         0x3040..=0x30FF | 0x3130..=0x318F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
@@ -125,8 +144,9 @@ fn cp1252_byte(c: char) -> Option<u8> {
 
 /// Marks characters that look like bytes of another encoding read as
 /// Windows-1252: runs that form complete UTF-8 multi-byte sequences ("Ã©",
-/// "æ–‡"), and runs of three or more Latin-1 symbols or accented letters in
-/// a row ("ÖÐÎÄ", GBK read as Latin-1), which real European words don't do.
+/// "æ–‡"), and runs of four or more Latin-1 symbols or accented letters in
+/// a row ("ÖÐÎÄ", GBK read as Latin-1), which real European words don't do
+/// (Turkish "Küçük" has three).
 fn latin1_mojibake(chars: &[char]) -> Vec<bool> {
     let bytes: Vec<Option<u8>> = chars.iter().map(|&c| cp1252_byte(c)).collect();
     let mut bad = vec![false; chars.len()];
@@ -151,7 +171,7 @@ fn latin1_mojibake(chars: &[char]) -> Vec<bool> {
         if j < chars.len() && bytes[j].is_some() {
             continue;
         }
-        if j - start >= 3 {
+        if j - start >= 4 {
             bad[start..j].iter_mut().for_each(|b| *b = true);
         }
         start = j + 1;
@@ -174,7 +194,7 @@ pub fn naturalness(text: &str) -> f64 {
         n += 1;
         if is_cjk_letter(c) {
             cjk.push(c);
-        } else if !bad {
+        } else if !bad && (is_common_letter(c) || cp1252_byte(c).is_some()) {
             other_good += 1;
         }
     }
@@ -226,6 +246,8 @@ mod tests {
         assert!(naturalness("鏂囦欢鍚嶇О") < 0.4);
         assert!(naturalness("æ–‡ä»¶") < 0.3);
         assert!(naturalness("ÖÐÎÄÎÄ¼þ") < 0.3);
+        assert!(naturalness("Küçükbirinci") > 0.9);
+        assert!(naturalness("ѩ΢") < 0.1, "archaic and unassigned");
         assert!(naturalness("Größe, Ærøskøbing, São Paulo, ½ cup") > 0.9);
         assert_eq!(naturalness("plain ascii"), 1.0);
     }

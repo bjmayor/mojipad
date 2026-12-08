@@ -2,7 +2,8 @@
 
 How often does a detector pick an encoding that gives back the original
 text? Mojipad versus the detectors other tools use, on real text in 17
-legacy encodings, from 10 to 1000 characters long.
+legacy encodings, from 10 to 1000 characters long. And how well does
+Mojipad repair text that an earlier wrong conversion garbled?
 
 **Summary (2026-12-08):**
 - No locale hint: Mojipad ties Firefox's chardetng at **96.4%**. Both are
@@ -89,6 +90,19 @@ Code).
 | chardetng, ja-JP system | 14.0 | 52.0 | 97.0 | 96.3 | 0.0 | 88.0 | 33.3 | 89.3 | 28.0 | 63.0 | 45.0 | 51.3 | 75.3 | 50.3 | 93.0 | 80.3 | 58.3 |
 | **Mojipad**, ko-KR system | 99.0 | 93.7 | 96.7 | 95.7 | 99.7 | 96.3 | 97.0 | 95.3 | 100.0 | 97.0 | 100.0 | 91.7 | 91.7 | 91.0 | 98.7 | 93.3 | 96.7 |
 | chardetng, ko-KR system | 1.7 | 90.3 | 60.0 | 67.7 | 99.7 | 90.3 | 91.7 | 91.0 | 94.7 | 93.0 | 99.7 | 78.7 | 89.3 | 90.3 | 93.0 | 91.0 | 81.0 |
+
+## Mojibake repair
+
+False alarms (a repair offered for correct text) on the 5100 clean samples: 0 (0.0%).
+
+Samples of 30+ characters garbled on purpose. "Exact" and "wrong" count only samples whose
+garbling lost no bytes (otherwise the lost characters come back as �):
+
+| Garbled as | Samples | Repair offered (%) | Lossless samples | Recovered exactly (%) | Wrong repair (%) |
+|---|---|---|---|---|---|
+| GBK/Big5/Shift_JIS/EUC-JP/EUC-KR read as Windows-1252 | 1137 | 98.9 | 1137 | 98.6 | 0.3 |
+| UTF-8 read as GBK | 4080 | 92.3 | 2269 | 88.7 | 0.0 |
+| UTF-8 read as Windows-1252 | 4080 | 100.0 | 4080 | 100.0 | 0.0 |
 
 ## Reproduce
 

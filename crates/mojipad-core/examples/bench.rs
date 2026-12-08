@@ -15,6 +15,7 @@ use std::path::Path;
 
 use encoding_rs::Encoding;
 use mojipad_core::encoding::analyze;
+use mojipad_core::mojibake;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -190,5 +191,61 @@ fn main() {
             print!(" {} |", by_group.get(g).copied().unwrap_or_default().pct());
         }
         println!();
+    }
+
+    mojibake_report(&samples, &data);
+}
+
+/// Mojibake repair: false alarms on clean text, and recovery of text garbled
+/// the usual ways.
+fn mojibake_report(samples: &[Sample], data: &[(Vec<u8>, String)]) {
+    use encoding_rs::{BIG5, EUC_JP, EUC_KR, GBK, SHIFT_JIS, UTF_8, WINDOWS_1252};
+    let mut clean_alarm = Tally::default();
+    // label -> (repair offered, recovered exactly when nothing was lost, wrong repair offered)
+    let mut cases: BTreeMap<&str, (Tally, Tally, Tally)> = BTreeMap::new();
+    for (s, (_, truth)) in samples.iter().zip(data) {
+        clean_alarm.add(mojibake::find_repair(truth).is_some());
+        if s.length < 30 {
+            continue;
+        }
+        let legacy = Encoding::for_label(s.encoding.as_bytes()).unwrap();
+        let ways: [(&str, &'static Encoding, &'static Encoding); 3] = [
+            ("UTF-8 read as GBK", UTF_8, GBK),
+            ("UTF-8 read as Windows-1252", UTF_8, WINDOWS_1252),
+            ("GBK/Big5/Shift_JIS/EUC-JP/EUC-KR read as Windows-1252", legacy, WINDOWS_1252),
+        ];
+        for (label, written, read_as) in ways {
+            if written == legacy && ![GBK, BIG5, SHIFT_JIS, EUC_JP, EUC_KR].contains(&legacy) {
+                continue;
+            }
+            let (bytes, _, unmappable) = written.encode(truth);
+            if unmappable {
+                continue;
+            }
+            let garbled = read_as.decode_without_bom_handling(&bytes).0.into_owned();
+            // Did the wrong decoding keep every byte?
+            let lossless = read_as.encode(&garbled).0 == bytes;
+            let fixed = mojibake::find_repair(&garbled).map(|r| mojibake::repair(&garbled, r.read_as, r.really).0);
+            let entry = cases.entry(label).or_default();
+            entry.0.add(fixed.is_some());
+            if lossless {
+                entry.1.add(fixed.as_deref() == Some(truth.as_str()));
+                entry.2.add(fixed.as_deref().is_some_and(|f| f != truth));
+            }
+        }
+    }
+    println!("\n### Mojibake repair\n");
+    println!(
+        "False alarms (a repair offered for correct text) on the {} clean samples: {} ({}%).\n",
+        clean_alarm.n,
+        clean_alarm.ok,
+        clean_alarm.pct()
+    );
+    println!("Samples of 30+ characters garbled on purpose. \"Exact\" and \"wrong\" count only samples whose");
+    println!("garbling lost no bytes (otherwise the lost characters come back as �):\n");
+    println!("| Garbled as | Samples | Repair offered (%) | Lossless samples | Recovered exactly (%) | Wrong repair (%) |");
+    println!("|---|---|---|---|---|---|");
+    for (label, (offered, exact, wrong)) in &cases {
+        println!("| {label} | {} | {} | {} | {} | {} |", offered.n, offered.pct(), exact.n, exact.pct(), wrong.pct());
     }
 }
