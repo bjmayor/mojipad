@@ -125,6 +125,8 @@ pub struct Tag {
     pub range: Range<usize>,
     /// 0-based line of the name.
     pub line: usize,
+    /// 0-based last line of the whole node (a definition's body).
+    pub end_line: usize,
     /// Column of the name in characters, and its length in characters.
     pub col: usize,
     pub len: usize,
@@ -153,6 +155,8 @@ pub fn file_tags(path: &Path, text: &str) -> Option<FileTags> {
     let mut ctx = TagsContext::new();
     let (tags, _) = ctx.generate_tags(config, text.as_bytes(), None).ok()?;
     let mut out = FileTags::default();
+    let line_starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let line_of = |b: usize| line_starts.partition_point(|&s| s <= b).saturating_sub(1);
     for t in tags.flatten() {
         let Some(name) = text.get(t.name_range.clone()) else { continue };
         let line_text = text.get(t.line_range.clone()).unwrap_or("").trim();
@@ -163,6 +167,7 @@ pub fn file_tags(path: &Path, text: &str) -> Option<FileTags> {
             name_range: t.name_range.clone(),
             range: t.range.clone(),
             line: t.span.start.row,
+            end_line: line_of(t.range.end.saturating_sub(1).max(t.range.start)),
             col: text.get(t.line_range.start..t.name_range.start).map_or(0, |s| s.chars().count()),
             len: name.chars().count(),
             text: line_text.chars().take(200).collect(),

@@ -148,6 +148,10 @@ Windows 和 Linux 上用 Ctrl 代替 ⌘。
 
 打开文件夹后，Mojipad 在后台用 tree-sitter 建立索引（200 个文件约 0.2 秒），然后按名字匹配，和 GitHub 的代码导航是同一个思路。
 
+如果装了**语言服务器**（rust-analyzer、gopls、clangd、pyright、typescript-language-server、intelephense、ruby-lsp 等），Mojipad 会自动启动它，改用它给出的精确结果（知道类型，调用关系也是真实的）。没装的话，仍然用内置索引。
+
+不想用语言服务器的话，在 `settings.json` 里设置 `"language_servers": false`。
+
 **文件夹工具**（文件菜单）：
 - **在文件夹中查找**（⇧⌘F）：
   - 搜索文件夹里的所有文本文件，**不管它们是什么编码**，GBK、Shift_JIS 文件和 UTF-8 文件一样能搜到。
@@ -182,7 +186,6 @@ Windows 和 Linux 上用 Ctrl 代替 ⌘。
 0.3 版。接下来：
 - **大文件**：超过 1GB 的文件（目前的上限）也能秒开。
 
-- **语言服务器**：装了 rust-analyzer、pyright、gopls 等的话，用它们给出精确结果。
 
 不做：插件、调试/编译/运行代码、AI、Markdown 预览。
 

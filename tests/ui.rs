@@ -16,6 +16,13 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 async fn open(cx: &mut TestAppContext, data: &Path, files: Vec<PathBuf>) -> (AnyWindowHandle, Entity<Workspace>) {
+    // Tests use the built-in code index, not whatever servers are installed
+    // (unless the test's settings say otherwise).
+    let settings = data.join("settings.json");
+    if !settings.exists() {
+        std::fs::create_dir_all(data).unwrap();
+        std::fs::write(&settings, r#"{"language_servers": false}"#).unwrap();
+    }
     cx.update(|cx| {
         gpui_kit::init(cx);
         mojipad::actions::init(cx);
@@ -320,7 +327,7 @@ async fn open_vim(cx: &mut TestAppContext, name: &str, content: &str) -> (AnyWin
     let dir = scratch(name);
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("settings.json"), r#"{"vim_mode": true}"#).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"vim_mode": true, "language_servers": false}"#).unwrap();
     let file = dir.join("v.txt");
     std::fs::write(&file, content).unwrap();
     let (h, v) = open(cx, &data, vec![file.clone()]).await;
@@ -633,4 +640,60 @@ async fn code_navigation(cx: &mut TestAppContext) {
     })
     .unwrap();
     assert_eq!(active(cx), ("main.rs".into(), "run".into()));
+}
+
+/// With a real rust-analyzer (skipped when none is installed): F12 knows
+/// which of two `run` methods is meant, where name matching can't tell.
+#[gpui_kit::test]
+async fn language_server_definition(cx: &mut TestAppContext) {
+    use mojipad_core::code::Lang;
+    if mojipad_core::lsp::server_for(Lang::Rust).is_none() {
+        return;
+    }
+    let dir = scratch("lsp");
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"t\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    let src = "struct A;\nstruct B;\nimpl A { fn run(&self) {} }\nimpl B { fn run(&self) {} }\nfn main() {\n    let b = B;\n    b.run();\n    A.run();\n}\n";
+    std::fs::write(proj.join("src/main.rs"), src).unwrap();
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"language_servers": true}"#).unwrap();
+    let (h, view) = open(cx, &data, vec![proj.clone(), proj.join("src/main.rs")]).await;
+    let at = src.find("b.run").unwrap() + 3;
+    // Wait for the server to load the crate (it answers once it has).
+    let mut jumped = false;
+    for _ in 0..60 {
+        cx.run_until_parked();
+        cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(at, cx)));
+        cx.update_window(h, |_, window, cx| window.press("f12", cx)).unwrap();
+        cx.run_until_parked();
+        let (line, sel) = cx.update(|cx| {
+            let w = view.read(cx);
+            (w.cursor_line(cx), w.selected_text(cx))
+        });
+        if sel == "run" && line == 3 {
+            jumped = true;
+            break;
+        }
+        // The index's picker opened instead: close it and try again.
+        cx.update_window(h, |_, window, cx| window.press("escape", cx)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    assert!(jumped, "rust-analyzer should jump straight to B::run");
+
+    // Callers of B::run (the caret is on it): main, with only the b.run() call.
+    cx.update_window(h, |_, window, cx| window.press("alt-shift-h", cx)).unwrap();
+    cx.run_until_parked();
+    let callers = cx.update(|cx| view.read(cx).reference_results());
+    assert_eq!(callers.len(), 1, "{callers:?}");
+    assert_eq!(callers[0].1, 7);
+
+    // References of B::run: the definition and that one call.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(proj.join("src/main.rs"), window, cx))).unwrap();
+    cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(at, cx)));
+    cx.update_window(h, |_, window, cx| window.press("shift-f12", cx)).unwrap();
+    cx.run_until_parked();
+    let refs: Vec<usize> = cx.update(|cx| view.read(cx).reference_results()).into_iter().map(|r| r.1).collect();
+    assert_eq!(refs, [4, 7]);
 }

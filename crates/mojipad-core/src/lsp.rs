@@ -1,0 +1,589 @@
+//! A small Language Server Protocol client: start the server installed for
+//! a language, keep it told about open files, and ask it for definitions,
+//! references, callers, symbols and hovers.
+//!
+//! Requests block the calling thread (callers run them in the background)
+//! and time out rather than hang.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::code::Lang;
+use crate::vcs;
+
+/// A language server Mojipad knows how to start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Server {
+    pub name: &'static str,
+    pub exe: PathBuf,
+    pub args: &'static [&'static str],
+}
+
+/// Candidates per language, best first: (executable, arguments).
+fn candidates(lang: Lang) -> &'static [(&'static str, &'static [&'static str])] {
+    match lang {
+        Lang::Rust => &[("rust-analyzer", &[])],
+        Lang::Go => &[("gopls", &[])],
+        Lang::C | Lang::Cpp => &[("clangd", &[])],
+        Lang::Python => &[
+            ("basedpyright-langserver", &["--stdio"]),
+            ("pyright-langserver", &["--stdio"]),
+            ("pylsp", &[]),
+        ],
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => &[("typescript-language-server", &["--stdio"])],
+        Lang::Ruby => &[("ruby-lsp", &[]), ("solargraph", &["stdio"])],
+        Lang::Php => &[("intelephense", &["--stdio"])],
+        Lang::CSharp => &[("csharp-ls", &[])],
+        Lang::Java => &[("jdtls", &[])],
+    }
+}
+
+/// The installed server for `lang`, if any.
+pub fn server_for(lang: Lang) -> Option<Server> {
+    candidates(lang).iter().find_map(|(name, args)| {
+        let exe = vcs::find_tool(name)?;
+        Some(Server { name, exe, args })
+    })
+}
+
+/// LSP `languageId` of a language.
+pub fn language_id(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Rust => "rust",
+        Lang::Python => "python",
+        Lang::JavaScript => "javascript",
+        Lang::TypeScript => "typescript",
+        Lang::Tsx => "typescriptreact",
+        Lang::Go => "go",
+        Lang::C => "c",
+        Lang::Cpp => "cpp",
+        Lang::Java => "java",
+        Lang::CSharp => "csharp",
+        Lang::Ruby => "ruby",
+        Lang::Php => "php",
+    }
+}
+
+/// The project a file belongs to: the nearest folder up with a project
+/// marker, else `fallback` (the open folder) or the file's folder.
+pub fn project_root(file: &Path, lang: Lang, fallback: Option<&Path>) -> PathBuf {
+    let markers: &[&str] = match lang {
+        Lang::Rust => &["Cargo.toml"],
+        Lang::Go => &["go.work", "go.mod"],
+        Lang::Python => &["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt"],
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => &["tsconfig.json", "jsconfig.json", "package.json"],
+        Lang::C | Lang::Cpp => &["compile_commands.json", "CMakeLists.txt", "Makefile"],
+        Lang::Java => &["pom.xml", "build.gradle", "build.gradle.kts"],
+        Lang::CSharp => &[".sln", ".csproj"],
+        Lang::Ruby => &["Gemfile"],
+        Lang::Php => &["composer.json"],
+    };
+    let mut best = None;
+    let mut dir = file.parent();
+    while let Some(d) = dir {
+        // Rust/Go workspaces: keep the outermost marker inside the open folder.
+        if markers.iter().any(|m| d.join(m).exists()) {
+            best = Some(d.to_path_buf());
+            if !matches!(lang, Lang::Rust | Lang::Go) {
+                break;
+            }
+        }
+        if fallback.is_some_and(|f| f == d) || d.join(".git").exists() {
+            break;
+        }
+        dir = d.parent();
+    }
+    best.or_else(|| fallback.filter(|f| file.starts_with(f)).map(Path::to_path_buf))
+        .unwrap_or_else(|| file.parent().unwrap_or(file).to_path_buf())
+}
+
+type Pending = Arc<Mutex<HashMap<i64, mpsc::Sender<Result<Value, String>>>>>;
+
+/// A running language server.
+pub struct Client {
+    pub server: Server,
+    pub root: PathBuf,
+    stdin: Mutex<ChildStdin>,
+    child: Mutex<Child>,
+    next_id: AtomicI64,
+    pending: Pending,
+    alive: Arc<AtomicBool>,
+    /// Work-in-progress the server reports ("Indexing 40%"), if any.
+    progress: Arc<Mutex<HashMap<String, String>>>,
+    pub capabilities: Value,
+}
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+impl Client {
+    /// Start `server` for the project at `root` and do the initialize
+    /// handshake.
+    pub fn start(server: Server, root: &Path) -> Result<Client, String> {
+        let mut cmd = Command::new(&server.exe);
+        cmd.args(server.args).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", server.name))?;
+        let stdin = child.stdin.take().ok_or("no stdin")?;
+        let stdout = child.stdout.take().ok_or("no stdout")?;
+        let pending: Pending = Arc::default();
+        let alive = Arc::new(AtomicBool::new(true));
+        let progress: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+        let stdin = Mutex::new(stdin);
+        let client = Client {
+            server,
+            root: root.to_path_buf(),
+            stdin,
+            child: Mutex::new(child),
+            next_id: AtomicI64::new(1),
+            pending: pending.clone(),
+            alive: alive.clone(),
+            progress: progress.clone(),
+            capabilities: Value::Null,
+        };
+        // The reader thread needs to answer the server's own requests.
+        let (reply_tx, reply_rx) = mpsc::channel::<Value>();
+        std::thread::Builder::new()
+            .name("lsp-reader".into())
+            .spawn(move || read_loop(stdout, pending, alive, progress, reply_tx))
+            .map_err(|e| e.to_string())?;
+        let mut client = client;
+        let root_uri = file_uri(root);
+        let init = json!({
+            "processId": std::process::id(),
+            "clientInfo": { "name": "Mojipad", "version": env!("CARGO_PKG_VERSION") },
+            "rootUri": root_uri,
+            "rootPath": root.to_string_lossy(),
+            "workspaceFolders": [{ "uri": root_uri, "name": root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }],
+            "capabilities": {
+                "general": { "positionEncodings": ["utf-16"] },
+                "window": { "workDoneProgress": true },
+                "workspace": { "workspaceFolders": true, "configuration": true, "symbol": {} },
+                "textDocument": {
+                    "synchronization": { "didSave": true },
+                    "definition": { "linkSupport": true },
+                    "references": {},
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
+                    "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                    "callHierarchy": {}
+                }
+            }
+        });
+        // Answer server→client requests while waiting for initialize.
+        let id = client.send_request("initialize", init)?;
+        let result = client.wait(id, Duration::from_secs(60), Some(&reply_rx))?;
+        client.capabilities = result.get("capabilities").cloned().unwrap_or(Value::Null);
+        client.notify("initialized", json!({}))?;
+        // Keep answering server requests for the client's lifetime.
+        let writer = client.stdin_handle();
+        std::thread::Builder::new()
+            .name("lsp-replies".into())
+            .spawn(move || {
+                for msg in reply_rx {
+                    if writer.lock().map(|mut w| write_msg(&mut *w, &msg)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(client)
+    }
+
+    fn stdin_handle(&self) -> Arc<Mutex<ChildStdin>> {
+        // Duplicate the pipe handle for the replies thread.
+        let w = self.stdin.lock().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsFd, OwnedFd};
+            let fd: OwnedFd = w.as_fd().try_clone_to_owned().expect("dup stdin");
+            Arc::new(Mutex::new(ChildStdin::from(fd)))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsHandle, OwnedHandle};
+            let h: OwnedHandle = w.as_handle().try_clone_to_owned().expect("dup stdin");
+            Arc::new(Mutex::new(ChildStdin::from(h)))
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
+    /// "Indexing (45%)" while the server is busy.
+    pub fn progress(&self) -> Option<String> {
+        self.progress.lock().ok()?.values().next().cloned()
+    }
+
+    fn send_request(&self, method: &str, params: Value) -> Result<i64, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let mut w = self.stdin.lock().map_err(|e| e.to_string())?;
+        write_msg(&mut *w, &msg).map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    fn wait(&self, id: i64, timeout: Duration, replies: Option<&mpsc::Receiver<Value>>) -> Result<Value, String> {
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().map_err(|e| e.to_string())?.insert(id, tx);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            // During the handshake, forward the reader's replies ourselves.
+            if let Some(r) = replies {
+                while let Ok(msg) = r.try_recv() {
+                    let mut w = self.stdin.lock().map_err(|e| e.to_string())?;
+                    let _ = write_msg(&mut *w, &msg);
+                }
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(r) => return r,
+                Err(mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline && self.is_alive() => continue,
+                Err(_) => {
+                    if let Ok(mut p) = self.pending.lock() {
+                        p.remove(&id);
+                    }
+                    return Err(if self.is_alive() { "timed out".into() } else { format!("{} stopped", self.server.name) });
+                }
+            }
+        }
+    }
+
+    /// Send a request and wait for its result.
+    pub fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        if !self.is_alive() {
+            return Err(format!("{} stopped", self.server.name));
+        }
+        let id = self.send_request(method, params)?;
+        self.wait(id, TIMEOUT, None)
+    }
+
+    pub fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        let mut w = self.stdin.lock().map_err(|e| e.to_string())?;
+        write_msg(&mut *w, &msg).map_err(|e| e.to_string())
+    }
+
+    pub fn did_open(&self, path: &Path, lang: Lang, version: i32, text: &str) {
+        let _ = self.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": { "uri": file_uri(path), "languageId": language_id(lang), "version": version, "text": text } }),
+        );
+    }
+
+    pub fn did_change(&self, path: &Path, version: i32, text: &str) {
+        let _ = self.notify(
+            "textDocument/didChange",
+            json!({ "textDocument": { "uri": file_uri(path), "version": version }, "contentChanges": [{ "text": text }] }),
+        );
+    }
+
+    pub fn did_save(&self, path: &Path) {
+        let _ = self.notify("textDocument/didSave", json!({ "textDocument": { "uri": file_uri(path) } }));
+    }
+
+    pub fn did_close(&self, path: &Path) {
+        let _ = self.notify("textDocument/didClose", json!({ "textDocument": { "uri": file_uri(path) } }));
+    }
+
+    /// `{textDocument, position}` for a byte offset into `text`.
+    pub fn position_params(path: &Path, text: &str, offset: usize) -> Value {
+        let (line, character) = utf16_position(text, offset);
+        json!({ "textDocument": { "uri": file_uri(path) }, "position": { "line": line, "character": character } })
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if self.is_alive() {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut w) = self.stdin.lock() {
+                let _ = write_msg(&mut *w, &json!({ "jsonrpc": "2.0", "id": id, "method": "shutdown" }));
+                let _ = write_msg(&mut *w, &json!({ "jsonrpc": "2.0", "method": "exit" }));
+            }
+        }
+        if let Ok(mut c) = self.child.lock() {
+            // Give it a moment to exit by itself.
+            for _ in 0..10 {
+                if matches!(c.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn write_msg(w: &mut impl Write, msg: &Value) -> std::io::Result<()> {
+    let body = serde_json::to_vec(msg)?;
+    write!(w, "Content-Length: {}\r\n\r\n", body.len())?;
+    w.write_all(&body)?;
+    w.flush()
+}
+
+fn read_loop(
+    stdout: impl Read,
+    pending: Pending,
+    alive: Arc<AtomicBool>,
+    progress: Arc<Mutex<HashMap<String, String>>>,
+    replies: mpsc::Sender<Value>,
+) {
+    let mut r = BufReader::new(stdout);
+    loop {
+        let mut len = None;
+        loop {
+            let mut line = String::new();
+            match r.read_line(&mut line) {
+                Ok(0) | Err(_) => return finish(&pending, &alive),
+                Ok(_) => {}
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("Content-Length:") {
+                len = v.trim().parse::<usize>().ok();
+            }
+        }
+        let Some(len) = len else { continue };
+        let mut body = vec![0; len];
+        if r.read_exact(&mut body).is_err() {
+            return finish(&pending, &alive);
+        }
+        let Ok(msg) = serde_json::from_slice::<Value>(&body) else { continue };
+        let method = msg.get("method").and_then(Value::as_str);
+        match (msg.get("id"), method) {
+            // A response to us.
+            (Some(id), None) => {
+                let Some(id) = id.as_i64() else { continue };
+                let result = match msg.get("error") {
+                    Some(e) => Err(e.get("message").and_then(Value::as_str).unwrap_or("error").to_string()),
+                    None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+                };
+                if let Some(tx) = pending.lock().ok().and_then(|mut p| p.remove(&id)) {
+                    let _ = tx.send(result);
+                }
+            }
+            // The server asks us something.
+            (Some(id), Some(m)) => {
+                let result = match m {
+                    "workspace/configuration" => {
+                        let n = msg.pointer("/params/items").and_then(Value::as_array).map_or(0, Vec::len);
+                        Value::Array(vec![Value::Null; n])
+                    }
+                    "workspace/workspaceFolders" => Value::Null,
+                    _ => Value::Null,
+                };
+                let _ = replies.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+            }
+            // Notifications: only progress matters to us.
+            (None, Some("$/progress")) => {
+                let token = msg.pointer("/params/token").map(|t| t.to_string()).unwrap_or_default();
+                let v = msg.pointer("/params/value");
+                let kind = v.and_then(|v| v.get("kind")).and_then(Value::as_str);
+                if let Ok(mut p) = progress.lock() {
+                    match kind {
+                        Some("end") => {
+                            p.remove(&token);
+                        }
+                        Some(_) => {
+                            let title = v.and_then(|v| v.get("title")).and_then(Value::as_str);
+                            let pct = v.and_then(|v| v.get("percentage")).and_then(Value::as_u64);
+                            let prev = p.get(&token).cloned();
+                            let title = title.map(str::to_string).or_else(|| prev.map(|s| s.split(" (").next().unwrap_or("").to_string())).unwrap_or_default();
+                            let text = match pct {
+                                Some(n) => format!("{title} ({n}%)"),
+                                None => title,
+                            };
+                            p.insert(token, text);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn finish(pending: &Pending, alive: &AtomicBool) {
+    alive.store(false, Ordering::Relaxed);
+    if let Ok(mut p) = pending.lock() {
+        for (_, tx) in p.drain() {
+            let _ = tx.send(Err("server stopped".into()));
+        }
+    }
+}
+
+/// `file:///…` for a path (percent-encoded).
+pub fn file_uri(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::from("file://");
+    if !s.starts_with('/') {
+        out.push('/');
+    }
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/:".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The path of a `file://` URI.
+pub fn uri_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let b = rest.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    let s = String::from_utf8(out).ok()?;
+    let s = match s.as_bytes() {
+        [b'/', d, b':', ..] if cfg!(windows) && d.is_ascii_alphabetic() => s[1..].to_string(),
+        _ => s,
+    };
+    Some(PathBuf::from(s))
+}
+
+/// (line, UTF-16 column) of a byte offset.
+pub fn utf16_position(text: &str, offset: usize) -> (u32, u32) {
+    let offset = offset.min(text.len());
+    let line_start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
+    let line = text[..line_start].matches('\n').count();
+    let col: usize = text[line_start..offset].chars().map(char::len_utf16).sum();
+    (line as u32, col as u32)
+}
+
+/// The character column of a UTF-16 column within `line_text`.
+pub fn utf16_to_char_col(line_text: &str, utf16: u32) -> usize {
+    let mut units = 0;
+    for (n, c) in line_text.chars().enumerate() {
+        if units >= utf16 as usize {
+            return n;
+        }
+        units += c.len_utf16();
+    }
+    line_text.chars().count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions() {
+        let t = "ab\n中😀x";
+        assert_eq!(utf16_position(t, 2), (0, 2));
+        assert_eq!(utf16_position(t, t.find('x').unwrap()), (1, 3));
+        assert_eq!(utf16_to_char_col("中😀x", 3), 2);
+        let p = PathBuf::from("/tmp/a b/中.rs");
+        assert_eq!(uri_path(&file_uri(&p)), Some(p));
+    }
+
+    #[test]
+    fn roots() {
+        let d = std::env::temp_dir().join(format!("mojipad-lsproot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("ws/crates/a/src")).unwrap();
+        std::fs::write(d.join("ws/Cargo.toml"), "").unwrap();
+        std::fs::write(d.join("ws/crates/a/Cargo.toml"), "").unwrap();
+        let f = d.join("ws/crates/a/src/lib.rs");
+        assert_eq!(project_root(&f, Lang::Rust, Some(&d)), d.join("ws"), "outermost Cargo.toml");
+        std::fs::create_dir_all(d.join("py/pkg")).unwrap();
+        std::fs::write(d.join("py/pyproject.toml"), "").unwrap();
+        assert_eq!(project_root(&d.join("py/pkg/m.py"), Lang::Python, Some(&d)), d.join("py"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Talks to a real rust-analyzer when one is installed.
+    #[test]
+    fn rust_analyzer_definition() {
+        let Some(server) = server_for(Lang::Rust) else { return };
+        let d = std::env::temp_dir().join(format!("mojipad-ra-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("Cargo.toml"), "[package]\nname = \"t\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        let src = "fn helper() -> i32 { 1 }\nfn main() { let _ = helper(); }\n";
+        let main = d.join("src/main.rs");
+        std::fs::write(&main, src).unwrap();
+        let Ok(c) = Client::start(server, &d) else { return };
+        c.did_open(&main, Lang::Rust, 1, src);
+        let at = src.rfind("helper").unwrap() + 1;
+        // rust-analyzer answers once it has loaded the crate.
+        let mut found = None;
+        for _ in 0..40 {
+            if let Ok(v) = c.request("textDocument/definition", Client::position_params(&main, src, at))
+                && !v.is_null()
+                && v.as_array().is_none_or(|a| !a.is_empty())
+            {
+                found = Some(v);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let v = found.expect("definition");
+        let first = if v.is_array() { v[0].clone() } else { v };
+        let line = first.pointer("/targetSelectionRange/start/line").or_else(|| first.pointer("/range/start/line"));
+        assert_eq!(line.and_then(Value::as_u64), Some(0));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+#[cfg(test)]
+mod probe {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn probe_servers() {
+        for (lang, ext, src, word) in [
+            (Lang::Rust, "src/main.rs", "fn helper() -> i32 { 1 }\nfn main() { let _ = helper(); }\n", "helper()"),
+            (Lang::C, "a.c", "int helper(void) { return 1; }\nint main(void) { return helper(); }\n", "helper()"),
+            (Lang::Go, "main.go", "package main\nfunc helper() int { return 1 }\nfunc main() { _ = helper() }\n", "helper()"),
+        ] {
+            let Some(server) = server_for(lang) else { println!("{lang:?}: none"); continue };
+            let d = std::env::temp_dir().join(format!("mojipad-probe-{lang:?}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(d.join("src")).unwrap();
+            std::fs::write(d.join("Cargo.toml"), "[package]\nname = \"t\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+            std::fs::write(d.join("go.mod"), "module t\n\ngo 1.21\n").unwrap();
+            let f = d.join(ext);
+            std::fs::write(&f, src).unwrap();
+            let t = std::time::Instant::now();
+            let c = match Client::start(server.clone(), &d) { Ok(c) => c, Err(e) => { println!("{lang:?}: start failed {e}"); continue } };
+            c.did_open(&f, lang, 1, src);
+            let at = src.rfind(word).unwrap() + 1;
+            let mut ok = false;
+            for _ in 0..40 {
+                if let Ok(v) = c.request("textDocument/definition", Client::position_params(&f, src, at)) && !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()) { ok = true; println!("{lang:?} {}: {} in {:?}", server.name, v, t.elapsed()); break; }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            if !ok { println!("{lang:?}: no answer"); }
+            let calls = c.request("textDocument/prepareCallHierarchy", Client::position_params(&f, src, src.find(word).unwrap()));
+            println!("  prepareCallHierarchy: {:?}", calls.map(|v| v.to_string().chars().take(120).collect::<String>()));
+        }
+    }
+}

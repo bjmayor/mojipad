@@ -196,3 +196,21 @@ Vim 模式在「显示」菜单打开，默认关闭。
   - **索引的生命周期**：打开或恢复文件夹时建立，窗口切回前台时增量刷新，保存文件时更新这个文件。
 
 下一步：LSP 客户端。检测已安装的语言服务器（rust-analyzer、pyright、gopls、typescript-language-server、clangd 等），用 JSON-RPC 通信，同一套界面优先用 LSP 的结果，没有服务器时回到内置索引。
+
+第三步（LSP 客户端）已完成：
+- **核心代码**：`mojipad-core/src/lsp.rs`，自己写的精简客户端，没有用框架。
+  - 与服务器通信：Content-Length 分帧的 JSON-RPC；读线程负责分发响应，服务器发来的请求（workspace/configuration 等）也回答。
+  - $/progress 记成进度文字，显示在状态栏。
+  - 请求是阻塞的，在后台线程里发，超时 20 秒；initialize 最多等 60 秒。
+  - 位置用 UTF-16，在客户端和 UTF-8 之间互相转换。
+  - **找服务器**：rust-analyzer、gopls、clangd、basedpyright/pyright/pylsp、typescript-language-server、ruby-lsp/solargraph、intelephense、csharp-ls、jdtls。也会去 ~/.cargo/bin、~/go/bin、~/.local/bin 和 npm 的全局目录里找。
+  - **项目根目录**：从文件往上找项目标志文件（Rust/Go 取最外层的那个）。
+- **界面**：`src/workspace/lsp.rs`。
+  - 每个（服务器，项目根）启动一个实例，在后台启动；启动期间打开的文档先排队，启动好后一起发 didOpen。
+  - **同步**：编辑停下 300ms 后发 didChange（全量文本，内容哈希变了才发）。保存发 didSave，关闭发 didClose。
+  - **导航优先问服务器**：F12、⌘ 点击、悬停、引用、调用者（prepareCallHierarchy 加 incomingCalls）、⌘R（documentSymbol）都先问服务器。没有服务器、出错或答案为空时，回到内置索引。⌘T 仍然只用索引。
+  - **补充信息**：服务器返回的位置，再从内置索引补上种类（函数、类……）和「在哪个函数里」。为此索引的 Tag 新增了 end_line。
+  - 设置 `language_servers`（默认开）。UI 测试里关掉，只有专门的测试会打开它，用真实的 rust-analyzer。
+- **测试**：
+  - 核心测试实测了 rust-analyzer、clangd、gopls 三个服务器。
+  - UI 测试：B::run 和 A::run 同名时，F12 直接跳到正确的那个；调用者只列出真实的那一次调用。

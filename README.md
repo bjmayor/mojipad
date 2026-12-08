@@ -149,7 +149,12 @@ C, C++, Java, C#, Ruby and PHP, nothing to install:
 - *Hover* a name to see its definition line and doc comment.
 
 It indexes the open folder in the background with tree-sitter (about 0.2 s
-for 200 files) and matches by name, like GitHub's code navigation.
+for 200 files) and matches by name, like GitHub's code navigation. When a
+**language server** is installed (rust-analyzer, gopls, clangd, pyright,
+typescript-language-server, intelephense, ruby-lsp …), Mojipad starts it and
+uses its exact answers (types, real call hierarchy) instead, falling back to
+the index otherwise. Turn this off with `"language_servers": false` in
+`settings.json`.
 
 **Folder tools** (File menu):
 - *Find in Folder* (⇧⌘F) searches every text file in a folder **whatever its
@@ -174,7 +179,6 @@ the BOM, convert line endings.
 Version 0.3. Planned next:
 - **Large files:** files over 1 GB (today's limit) opened instantly.
 
-- **Language servers:** exact results from rust-analyzer, pyright, gopls … when installed.
 
 Not planned: plugins, debugging/building/running code, AI, Markdown preview.
 

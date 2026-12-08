@@ -1,17 +1,17 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
-### What's new in 0.3 / 新功能
+### What's new in 0.4 / 新功能 — a code reader
 
-- **Open a folder** (⇧⌘O, drag a folder in, `mojipad .`, or "Open With" on a folder): a file tree in a resizable sidebar, `.gitignore`d files dimmed, restored after a restart.
-  打开文件夹：左侧显示文件树，`.gitignore` 忽略的文件显示为灰色，重启后会恢复。
-- **⌘P Go to File**: fuzzy-match any file in the folder by a few letters of its name.
-  ⌘P 转到文件：输入文件名的几个字母就能跳过去。
-- Find in Folder and Convert to UTF-8 now default to the open folder.
-  「在文件夹中查找」和「转 UTF-8」默认使用打开的文件夹。
+- **Go to Definition** (F12 or ⌘-click) with **Back / Forward** (⌃- / ⌃⇧-), **Find References** (⇧F12) and **Show Callers** (⌥⇧H), each result labelled with the function it sits in.
+  转到定义（F12 / ⌘+点击）、后退 / 前进、查找引用、查看调用者，每条结果都标出所在函数。
+- **Outline** (⌘R) and **Go to Symbol in Folder** (⌘T); hover a name to see its signature and doc comment.
+  文件大纲（⌘R）、文件夹内符号搜索（⌘T）；鼠标悬停显示签名和文档注释。
+- Works out of the box for Rust, Python, JS/TS, Go, C/C++, Java, C#, Ruby and PHP via a built-in index. If a language server is installed (rust-analyzer, gopls, clangd, pyright, typescript-language-server, …) Mojipad uses it automatically for exact, type-aware answers.
+  内置索引开箱即用，支持 11 种语言；装了语言服务器（rust-analyzer、gopls、clangd、pyright 等）会自动使用，结果按类型精确匹配。
 
-Also in 0.2: regex find & replace, Find in Folder in any encoding, Convert a folder to UTF-8, side-by-side compare, Git/SVN change marks, Vim mode.
-0.2 已有：正则查找替换、跨编码的文件夹查找、文件夹批量转 UTF-8、并排文件对比、Git/SVN 改动标记、Vim 模式。
+Also: open a folder with a file tree and ⌘P (0.3); regex find & replace, Find in Folder in any encoding, Convert to UTF-8, compare, Git/SVN marks, Vim mode (0.2).
+此前已有：文件夹与文件树、⌘P（0.3）；正则查找替换、跨编码文件夹查找、批量转 UTF-8、文件对比、Git/SVN 标记、Vim 模式（0.2）。
 
 ### Downloads
 

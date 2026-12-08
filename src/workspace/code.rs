@@ -21,6 +21,9 @@ use gpui_kit::*;
 use mojipad_core::code::{self, Index, Location, Tag};
 
 use super::folder::Panel;
+use super::lsp::{self as wlsp, Lines, LspDocRef};
+use mojipad_core::lsp::Client;
+use serde_json::{Value, json};
 use super::sidebar::QuickTarget;
 use super::{DocInit, ReadOnly, Workspace};
 use crate::i18n::tr;
@@ -90,6 +93,35 @@ fn lookup(index: &SharedIndex, path: Option<&Path>, text: &str, offset: usize) -
     Some(Lookup { name, word, defs, on_definition })
 }
 
+/// A language server's answer, with what it was asked about.
+struct Answer {
+    value: Value,
+    path: PathBuf,
+    text: String,
+    offset: usize,
+}
+
+/// documentSymbol results (nested DocumentSymbol or flat SymbolInformation)
+/// as Quick Open entries, nested ones indented.
+fn flatten_symbols(v: &Value, lines: &[&str], depth: usize, out: &mut Vec<(String, String, QuickTarget)>) {
+    for s in v.as_array().into_iter().flatten() {
+        let name = s.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let kind = wlsp::symbol_kind(s.get("kind").and_then(Value::as_u64).unwrap_or(0));
+        let range = s.get("selectionRange").or_else(|| s.pointer("/location/range"));
+        if let Some(r) = range {
+            let line = r.pointer("/start/line").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let c0 = r.pointer("/start/character").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let text = lines.get(line).copied().unwrap_or("");
+            let col = mojipad_core::lsp::utf16_to_char_col(text, c0);
+            let detail = format!("{}{kind} · {} {}", "  ".repeat(depth), tr("第", "line"), line + 1);
+            out.push((name.clone(), detail, QuickTarget::Here { line, col, len: name.chars().count() }));
+        }
+        if let Some(children) = s.get("children") {
+            flatten_symbols(children, lines, depth + 1, out);
+        }
+    }
+}
+
 fn rel(root: Option<&Path>, p: &Path) -> String {
     root.and_then(|r| p.strip_prefix(r).ok()).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
@@ -102,25 +134,40 @@ fn lsp_pos(line: usize, col: usize) -> lsp_types::Position {
 struct DefNav {
     index: SharedIndex,
     path: PathBuf,
+    lsp: LspDocRef,
+}
+
+fn links(defs: &[Location], origin: lsp_types::Range) -> Vec<lsp_types::LocationLink> {
+    defs.iter()
+        .filter_map(|d| {
+            let uri: lsp_types::Uri = path_to_url(&d.path).parse().ok()?;
+            let r = lsp_types::Range { start: lsp_pos(d.tag.line, d.tag.col), end: lsp_pos(d.tag.line, d.tag.col + d.tag.len) };
+            Some(lsp_types::LocationLink { origin_selection_range: Some(origin), target_uri: uri, target_range: r, target_selection_range: r })
+        })
+        .collect()
 }
 
 impl DefinitionProvider for DefNav {
-    fn definitions(&self, text: &Rope, offset: usize, _: &mut Window, _: &mut App) -> Task<anyhow::Result<Vec<lsp_types::LocationLink>>> {
+    fn definitions(&self, text: &Rope, offset: usize, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<lsp_types::LocationLink>>> {
         let s = text.to_string();
         let Some(l) = lookup(&self.index, Some(&self.path), &s, offset) else { return Task::ready(Ok(Vec::new())) };
         let a = text.offset_to_position(l.word.start);
         let b = text.offset_to_position(l.word.end);
         let origin = lsp_types::Range { start: lsp_pos(a.line as usize, a.character as usize), end: lsp_pos(b.line as usize, b.character as usize) };
-        let links = l
-            .defs
-            .iter()
-            .filter_map(|d| {
-                let uri: lsp_types::Uri = path_to_url(&d.path).parse().ok()?;
-                let r = lsp_types::Range { start: lsp_pos(d.tag.line, d.tag.col), end: lsp_pos(d.tag.line, d.tag.col + d.tag.len) };
-                Some(lsp_types::LocationLink { origin_selection_range: Some(origin), target_uri: uri, target_range: r, target_selection_range: r })
-            })
-            .collect();
-        Task::ready(Ok(links))
+        let fallback = links(&l.defs, origin);
+        // Ask the language server when there is one; the index otherwise.
+        let Some((client, path)) = wlsp::client_for(&self.lsp, &s) else { return Task::ready(Ok(fallback)) };
+        let params = Client::position_params(&path, &s, offset);
+        cx.background_executor().spawn(async move {
+            let found = client
+                .request("textDocument/definition", params)
+                .ok()
+                .map(|v| wlsp::locations(&v, &mut Lines::with(&path, &s)))
+                .unwrap_or_default();
+            // Pointing at the definition itself isn't a jump.
+            let found: Vec<Location> = found.into_iter().filter(|d| !(d.path == path && d.tag.line == a.line as usize && d.tag.col <= a.character as usize && a.character as usize <= d.tag.col + d.tag.len)).collect();
+            Ok(if found.is_empty() { fallback } else { links(&found, origin) })
+        })
     }
 }
 
@@ -128,12 +175,31 @@ impl DefinitionProvider for DefNav {
 struct HoverNav {
     index: SharedIndex,
     path: PathBuf,
+    lsp: LspDocRef,
 }
 
 impl HoverProvider for HoverNav {
-    fn hover(&self, text: &Rope, offset: usize, _: &mut Window, _: &mut App) -> Task<anyhow::Result<Option<lsp_types::Hover>>> {
+    fn hover(&self, text: &Rope, offset: usize, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<Option<lsp_types::Hover>>> {
         let s = text.to_string();
-        let found = lookup(&self.index, Some(&self.path), &s, offset).and_then(|l| {
+        if let Some((client, path)) = wlsp::client_for(&self.lsp, &s) {
+            let params = Client::position_params(&path, &s, offset);
+            let fallback = self.index_hover(&s, offset);
+            return cx.background_executor().spawn(async move {
+                let hover = client
+                    .request("textDocument/hover", params)
+                    .ok()
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| serde_json::from_value::<lsp_types::Hover>(v).ok());
+                Ok(hover.or(fallback))
+            });
+        }
+        Task::ready(Ok(self.index_hover(&s, offset)))
+    }
+}
+
+impl HoverNav {
+    fn index_hover(&self, s: &str, offset: usize) -> Option<lsp_types::Hover> {
+        lookup(&self.index, Some(&self.path), s, offset).and_then(|l| {
             let d = l.defs.into_iter().next()?;
             let mut md = format!("```\n{}\n```", d.tag.text);
             if let Some(doc) = &d.tag.docs {
@@ -145,8 +211,7 @@ impl HoverProvider for HoverNav {
                 contents: lsp_types::HoverContents::Markup(lsp_types::MarkupContent { kind: lsp_types::MarkupKind::Markdown, value: md }),
                 range: None,
             })
-        });
-        Task::ready(Ok(found))
+        })
     }
 }
 
@@ -157,10 +222,11 @@ impl Workspace {
         let Some(path) = doc.path.clone().filter(|p| code::Lang::for_path(p).is_some()) else { return };
         let index = self.code.index.clone();
         let ws = cx.weak_entity();
+        let doc_lsp = doc.lsp.clone();
         doc.editor.update(cx, |e, _| {
             let lsp = e.lsp_mut();
-            lsp.definition_provider = Some(Rc::new(DefNav { index: index.clone(), path: path.clone() }));
-            lsp.hover_provider = Some(Rc::new(HoverNav { index, path }));
+            lsp.definition_provider = Some(Rc::new(DefNav { index: index.clone(), path: path.clone(), lsp: doc_lsp.clone() }));
+            lsp.hover_provider = Some(Rc::new(HoverNav { index, path, lsp: doc_lsp }));
             lsp.show_document = Some(Rc::new(move |params: &lsp_types::ShowDocumentParams, window: &mut Window, cx: &mut App| {
                 let Some(path) = url_to_path(params.uri.as_str()) else { return false };
                 let (line, col, len) = params.selection.map_or((0, 0, 0), |r| {
@@ -334,9 +400,57 @@ impl Workspace {
         lookup(&self.code.index, doc.path.as_deref(), &text, ed.selected_range().start)
     }
 
+    /// Ask the active document's language server in the background; `done`
+    /// gets the answer, or `None` (no server, error, empty) to fall back.
+    fn ask_server(
+        &mut self,
+        work: impl FnOnce(&Client, &Path, &str, usize) -> Option<Value> + Send + 'static,
+        done: impl FnOnce(&mut Self, Option<Answer>, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.docs.get(self.active) else { return };
+        let ed = doc.editor.read(cx);
+        let text = ed.text().to_string();
+        let offset = ed.selected_range().start;
+        let Some((client, path)) = wlsp::client_for(&doc.lsp, &text) else { return done(self, None, window, cx) };
+        let bg = cx.background_executor().spawn(async move {
+            let v = work(&client, &path, &text, offset).filter(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()));
+            v.map(|value| Answer { value, path, text, offset })
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let a = bg.await;
+            let _ = this.update_in(cx, |this, window, cx| done(this, a, window, cx));
+        })
+        .detach();
+    }
+
     /// F12: jump to the definition; several candidates → pick one.
     pub fn go_to_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(l) = self.lookup_at_cursor(cx) else { return };
+        self.ask_server(
+            |c, path, text, offset| c.request("textDocument/definition", Client::position_params(path, text, offset)).ok(),
+            |this, a, window, cx| {
+                let Some(mut l) = this.lookup_at_cursor(cx) else { return };
+                if let Some(a) = a {
+                    let (line, col) = mojipad_core::lsp::utf16_position(&a.text, a.offset);
+                    let mut lines = Lines::with(&a.path, &a.text);
+                    let found = wlsp::locations(&a.value, &mut lines);
+                    let here = |d: &Location| d.path == a.path && d.tag.line == line as usize && (d.tag.col..=d.tag.col + d.tag.len).contains(&(col as usize));
+                    if !found.is_empty() {
+                        l.on_definition = found.iter().all(here);
+                        l.defs = found.into_iter().filter(|d| !here(d)).collect();
+                        let idx = this.code.index.clone();
+                        wlsp::add_kinds(&idx, &mut l.defs);
+                    }
+                }
+                this.show_definitions(l, window, cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn show_definitions(&mut self, l: Lookup, window: &mut Window, cx: &mut Context<Self>) {
         match l.defs.len() {
             0 if l.on_definition => self.find_references(window, cx),
             0 => {
@@ -364,8 +478,25 @@ impl Workspace {
         }
     }
 
-    /// ⌘R: the symbols of the current file.
+    /// ⌘R: the symbols of the current file (from the server if there is one).
     pub fn outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_server(
+            |c, path, _, _| c.request("textDocument/documentSymbol", json!({ "textDocument": { "uri": mojipad_core::lsp::file_uri(path) } })).ok(),
+            |this, a, window, cx| match a {
+                Some(a) => {
+                    let lines: Vec<&str> = a.text.split('\n').collect();
+                    let mut items = Vec::new();
+                    flatten_symbols(&a.value, &lines, 0, &mut items);
+                    this.open_quick_list(tr("转到当前文件里的符号", "Go to symbol in file"), items, window, cx);
+                }
+                None => this.outline_index(window, cx),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn outline_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.docs.get(self.active) else { return };
         let text = doc.editor.read(cx).text().to_string();
         let Some(tags) = doc.path.as_deref().and_then(|p| code::file_tags(p, &text)) else {
@@ -431,6 +562,58 @@ impl Workspace {
 
     /// ⇧F12: where the name under the caret is used (and defined).
     pub fn find_references(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_server(
+            |c, path, text, offset| {
+                let mut p = Client::position_params(path, text, offset);
+                p["context"] = json!({ "includeDeclaration": true });
+                c.request("textDocument/references", p).ok()
+            },
+            |this, a, window, cx| match a {
+                Some(a) => {
+                    let name = code::word_at(&a.text, a.offset).map(|w| w.1.to_string()).unwrap_or_default();
+                    let mut locs = wlsp::locations(&a.value, &mut Lines::with(&a.path, &a.text));
+                    let idx = this.code.index.clone();
+                    wlsp::add_containers(&idx, &mut locs);
+                    let defs = wlsp::definition_flags(&idx, &locs);
+                    let notes = locs
+                        .iter()
+                        .zip(defs)
+                        .map(|(l, def)| {
+                            if def {
+                                tr("定义", "definition").to_string()
+                            } else {
+                                l.tag.container.clone().map(|c| format!("{} {c}", tr("在", "in"))).unwrap_or_default()
+                            }
+                        })
+                        .collect();
+                    this.show_reference_rows(&name, locs, notes, window, cx);
+                }
+                None => this.find_references_index(window, cx),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn show_reference_rows(&mut self, name: &str, locs: Vec<Location>, notes: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.sidebar.root.clone();
+        let mut all: Vec<(Location, String)> = locs.into_iter().zip(notes).collect();
+        all.sort_by(|a, b| a.0.path.cmp(&b.0.path).then(a.0.tag.line.cmp(&b.0.tag.line)));
+        let n = all.len();
+        let mut rows = Vec::new();
+        let mut last: Option<PathBuf> = None;
+        for (loc, note) in all {
+            if last.as_ref() != Some(&loc.path) {
+                rows.push(RefRow::Header(rel(root.as_deref(), &loc.path)));
+                last = Some(loc.path.clone());
+            }
+            rows.push(RefRow::Item { path: loc.path, tag: Box::new(loc.tag), note });
+        }
+        let summary = format!("「{name}」{} {n} {}", tr("共", ":"), tr("处", "places"));
+        self.open_refs_tab(format!("{}{name}", tr("引用：", "References: ")), RefsPanel { rows, summary }, window, cx);
+    }
+
+    fn find_references_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(l) = self.lookup_at_cursor(cx) else { return };
         let root = self.sidebar.root.clone();
         let mut rows = Vec::new();
@@ -464,8 +647,62 @@ impl Workspace {
         self.open_refs_tab(format!("{}{}", tr("引用：", "References: "), l.name), RefsPanel { rows, summary }, window, cx);
     }
 
-    /// ⌥⇧H: the functions that call the function under (or around) the caret.
+    /// ⌥⇧H: the functions that call the function under (or around) the
+    /// caret: the server's call hierarchy, or the index.
     pub fn show_callers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Ask about the function's name: under the caret, or the one around it.
+        let target = self.docs.get(self.active).and_then(|doc| {
+            let ed = doc.editor.read(cx);
+            let text = ed.text().to_string();
+            let offset = ed.selected_range().start;
+            let tags = doc.path.as_deref().and_then(|p| code::file_tags(p, &text))?;
+            let on_name = tags.defs.iter().chain(tags.refs.iter()).any(|t| t.name_range.contains(&offset));
+            if on_name {
+                return Some(offset);
+            }
+            let is_fn = |k: &str| matches!(k, "function" | "method" | "macro");
+            tags.defs.iter().filter(|d| is_fn(&d.kind) && d.range.contains(&offset)).min_by_key(|d| d.range.len()).map(|d| d.name_range.start)
+        });
+        self.ask_server(
+            move |c, path, text, offset| {
+                let at = target.unwrap_or(offset);
+                let items = c.request("textDocument/prepareCallHierarchy", Client::position_params(path, text, at)).ok()?;
+                let item = items.as_array()?.first()?.clone();
+                let calls = c.request("callHierarchy/incomingCalls", json!({ "item": item })).ok()?;
+                Some(json!({ "name": item.get("name").cloned().unwrap_or(Value::Null), "calls": calls }))
+            },
+            |this, a, window, cx| match a {
+                Some(a) => this.show_server_callers(a, window, cx),
+                None => this.show_callers_index(window, cx),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn show_server_callers(&mut self, a: Answer, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.sidebar.root.clone();
+        let name = a.value.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let mut lines = Lines::with(&a.path, &a.text);
+        let mut rows = Vec::new();
+        let calls = a.value.get("calls").and_then(Value::as_array).cloned().unwrap_or_default();
+        for call in &calls {
+            let Some(from) = call.get("from") else { continue };
+            let Some(path) = from.get("uri").and_then(Value::as_str).and_then(mojipad_core::lsp::uri_path) else { continue };
+            let caller = from.get("name").and_then(Value::as_str).unwrap_or("?");
+            rows.push(RefRow::Header(format!("{caller} — {}", rel(root.as_deref(), &std::fs::canonicalize(&path).unwrap_or(path.clone())))));
+            for r in call.get("fromRanges").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(l) = wlsp::location(&mut lines, path.clone(), r, "call") {
+                    rows.push(RefRow::Item { path: l.path, tag: Box::new(l.tag), note: String::new() });
+                }
+            }
+        }
+        let n = calls.len();
+        let summary = format!("{} {n} {}「{name}」", tr("有", ""), tr("个函数调用了", if n == 1 { "function calls" } else { "functions call" }));
+        self.open_refs_tab(format!("{}{name}", tr("调用者：", "Callers: ")), RefsPanel { rows, summary }, window, cx);
+    }
+
+    fn show_callers_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.docs.get(self.active) else { return };
         let ed = doc.editor.read(cx);
         let text = ed.text().to_string();

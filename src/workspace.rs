@@ -31,6 +31,7 @@ mod code;
 mod compare;
 mod find;
 mod folder;
+mod lsp;
 mod sidebar;
 mod vcs;
 mod vim;
@@ -51,11 +52,13 @@ struct Settings {
     line_numbers: bool,
     font_size: f32,
     vim_mode: bool,
+    /// Use installed language servers for code navigation.
+    language_servers: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { soft_wrap: false, line_numbers: true, font_size: DEFAULT_FONT_SIZE, vim_mode: false }
+        Self { soft_wrap: false, line_numbers: true, font_size: DEFAULT_FONT_SIZE, vim_mode: false, language_servers: true }
     }
 }
 
@@ -137,6 +140,9 @@ struct Doc {
     vcs: Option<vcs::VcsInfo>,
     vcs_marks: Option<gpui_kit::component::input::GutterDecorationCollection>,
     vcs_task: Option<Task<()>>,
+    /// Link to the language server, shared with the editor's providers.
+    lsp: lsp::LspDocRef,
+    lsp_task: Option<Task<()>>,
     /// Vim block cursor.
     vim_block: Option<gpui_kit::component::input::RangeDecorationCollection>,
     vim_block_at: Option<std::ops::Range<usize>>,
@@ -242,6 +248,7 @@ pub struct Workspace {
     cmdline_open: bool,
     sidebar: sidebar::Sidebar,
     code: code::CodeNav,
+    lsp: lsp::LspState,
     quick: sidebar::QuickOpen,
     /// The pointer is over a Quick Open result (don't close on blur).
     quick_hovered: bool,
@@ -392,6 +399,7 @@ impl Workspace {
             cmdline_open: false,
             sidebar: Default::default(),
             code: Default::default(),
+            lsp: Default::default(),
             quick,
             quick_hovered: false,
             persist_task: None,
@@ -483,6 +491,11 @@ impl Workspace {
         }
     }
 
+    /// 0-based line of the caret in the active tab.
+    pub fn cursor_line(&self, cx: &App) -> usize {
+        self.docs.get(self.active).map_or(0, |d| d.editor.read(cx).cursor_position().line as usize)
+    }
+
     /// The selected text in the active tab.
     pub fn selected_text(&self, cx: &App) -> String {
         self.docs.get(self.active).map(|d| d.editor.read(cx).selected_text().to_string()).unwrap_or_default()
@@ -539,6 +552,7 @@ impl Workspace {
                     this.find_doc_changed(cx);
                 }
                 this.schedule_vcs_marks(id, cx);
+                this.schedule_lsp_sync(id, cx);
             }
             cx.notify();
         });
@@ -568,12 +582,15 @@ impl Workspace {
             vcs: None,
             vcs_marks: None,
             vcs_task: None,
+            lsp: Default::default(),
+            lsp_task: None,
             vim_block: None,
             vim_block_at: None,
             _sub: sub,
         });
         let ix = self.docs.len() - 1;
         self.install_code_nav(ix, cx);
+        self.lsp_attach(id, cx);
         ix
     }
 
@@ -710,6 +727,7 @@ impl Workspace {
 
     fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.doc_ix(id) else { return };
+        self.lsp_closed(ix);
         self.docs.remove(ix);
         if self.docs.is_empty() {
             self.new_file(window, cx);
@@ -800,10 +818,12 @@ impl Workspace {
                     if let Some(ix) = self.doc_ix(id) {
                         self.install_code_nav(ix, cx);
                     }
+                    self.lsp_attach(id, cx);
                 }
                 if let Some(p) = self.doc_ix(id).and_then(|ix| self.docs[ix].path.clone()) {
                     self.index_saved(&p, &text);
                 }
+                self.lsp_saved(id);
                 if close_after {
                     self.remove_tab(id, window, cx);
                 } else {
@@ -1681,7 +1701,7 @@ impl Workspace {
                 }
             });
 
-        let index_label = self.index_status().map(|m| div().text_xs().text_color(cx.theme().muted_foreground).child(m));
+        let index_label = self.index_status().or_else(|| self.lsp_status()).map(|m| div().text_xs().text_color(cx.theme().muted_foreground).child(m));
         let vim_label = self.vim_status().map(|m| {
             div().px_1().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().primary).child(m)
         });

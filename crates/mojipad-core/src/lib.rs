@@ -7,6 +7,7 @@ pub mod find;
 pub mod folder;
 pub mod fuzzy;
 pub mod lang;
+pub mod lsp;
 mod lang_data;
 pub mod memory;
 pub mod mojibake;

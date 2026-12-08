@@ -201,7 +201,7 @@ pub fn tool(name: &str) -> Option<PathBuf> {
     cell.get_or_init(|| find_tool(name)).clone()
 }
 
-fn find_tool(name: &str) -> Option<PathBuf> {
+pub fn find_tool(name: &str) -> Option<PathBuf> {
     let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     if cfg!(windows) {
@@ -213,7 +213,17 @@ fn find_tool(name: &str) -> Option<PathBuf> {
             dirs.push(d.into());
         }
     }
-    dirs.into_iter().map(|d| d.join(&exe)).find(|p| p.is_file() && usable(p))
+    // Per-user tool folders (language servers live here).
+    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from) {
+        for d in [".cargo/bin", "go/bin", ".local/bin", ".npm-global/bin", ".bun/bin", ".deno/bin"] {
+            dirs.push(home.join(d));
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        dirs.push(appdata.join("npm"));
+    }
+    let cmd = if cfg!(windows) { format!("{name}.cmd") } else { exe.clone() };
+    dirs.into_iter().flat_map(|d| [d.join(&exe), d.join(&cmd)]).find(|p| p.is_file() && usable(p))
 }
 
 /// macOS's /usr/bin/git is a stub that pops up an "install developer tools"
