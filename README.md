@@ -62,7 +62,8 @@ and notarized on macOS. MIT licensed.
 
 ### Also
 
-Tabs · find & replace · go to line · syntax highlighting for ~200 languages ·
+Tabs · find & replace with regular expressions (`$1` groups), every match
+highlighted · column selection and multiple cursors · recent files · go to line · syntax highlighting for ~200 languages ·
 word wrap · zoom · light/dark mode following the system · drag & drop ·
 "Open With" integration · English and Chinese UI · encoding declared in the
 file (`<meta charset>`, `# coding:`) respected.
@@ -108,7 +109,10 @@ Ctrl instead of ⌘ on Windows and Linux.
 |---|---|
 | New / Open / Save / Save As | ⌘N / ⌘O / ⌘S / ⇧⌘S |
 | Close tab / next / previous | ⌘W / ⌃Tab / ⌃⇧Tab |
-| Find / Replace | ⌘F / ⇧⌘F |
+| Find / Replace | ⌘F / ⇧⌘F (Ctrl+F / Ctrl+H) |
+| Find next / previous | ⌘G / ⇧⌘G, Enter / ⇧Enter in the find bar (F3 / ⇧F3) |
+| Match case / whole word / regex | ⌥⌘C / ⌥⌘W / ⌥⌘R in the find bar |
+| Column selection | ⌥⇧ + drag; ⌥-click adds a cursor; ⌘⌥↑ / ⌘⌥↓ add cursors above / below |
 | Go to line | ⌘L (Ctrl+G) |
 | Word wrap | ⌥Z |
 | Zoom in / out / reset | ⌘= / ⌘- / ⌘0 |
@@ -121,8 +125,6 @@ the BOM, convert line endings.
 
 Version 0.1 — the everyday editor is done. Planned next:
 - **Large files:** files over 1 GB (today's limit) opened instantly.
-- **Search:** regular expressions in find & replace.
-- **Recent files.**
 - **v1.1:** compare files, find in folder, batch-convert a folder to UTF-8.
 
 Not planned: plugins, LSP/IDE features, AI, Markdown preview.

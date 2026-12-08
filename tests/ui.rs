@@ -220,3 +220,94 @@ async fn garbled_file_can_be_repaired_and_undone(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| window.press("secondary-z", cx)).unwrap();
     cx.update(|cx| assert_eq!(view.read(cx).tabs(cx)[0].text, garbled, "undo restores"));
 }
+
+#[gpui_kit::test]
+async fn find_and_replace_with_regex(cx: &mut TestAppContext) {
+    let dir = scratch("find");
+    let file = dir.join("ids.txt");
+    std::fs::write(&file, "id=12 name=a\nID=7 name=b\nid=x\n").unwrap();
+    let (handle, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    let text = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).tabs(cx)[0].text.clone());
+    let selected = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).selected_text(cx));
+
+    // Plain search, case-insensitive by default; typing jumps to the first match.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("secondary-f", cx);
+        window.input("name=", cx);
+    })
+    .unwrap();
+    assert_eq!(selected(cx), "name=");
+    // Enter goes to the next match, then wraps around.
+    cx.update_window(handle, |_, window, cx| window.press("enter", cx)).unwrap();
+    cx.update_window(handle, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert_eq!(selected(cx), "name=");
+
+    // Regex with a capture group; case-sensitive.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("secondary-a", cx);
+        window.input(r"id=(\d+)", cx);
+        window.click("find-regex", cx);
+        window.click("find-case", cx);
+    })
+    .unwrap();
+    assert_eq!(selected(cx), "id=12");
+    cx.update_window(handle, |_, window, cx| {
+        window.press("secondary-shift-f", cx);
+        window.input("[$1]", cx);
+        window.render_frame(cx);
+        window.click("replace-all", cx);
+    })
+    .unwrap();
+    assert_eq!(text(cx), "[12] name=a\nID=7 name=b\nid=x\n", "ID=7 kept: case-sensitive");
+
+    // One undo restores everything; Escape closes the bar first.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("escape", cx);
+        window.press("secondary-z", cx);
+    })
+    .unwrap();
+    assert_eq!(text(cx), "id=12 name=a\nID=7 name=b\nid=x\n");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "id=12 name=a\nID=7 name=b\nid=x\n", "not saved");
+}
+
+#[gpui_kit::test]
+async fn replace_one_at_a_time(cx: &mut TestAppContext) {
+    let dir = scratch("replace-one");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "cat cat concat cat\n").unwrap();
+    let (handle, view) = open(cx, &dir.join("data"), vec![file]).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.press("secondary-f", cx);
+        window.input("cat", cx);
+        window.click("find-word", cx);
+        window.press("secondary-shift-f", cx);
+        window.input("dog", cx);
+        window.press("enter", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.update(|cx| assert_eq!(view.read(cx).tabs(cx)[0].text, "dog dog concat cat\n"));
+}
+
+#[gpui_kit::test]
+async fn recent_files_menu(cx: &mut TestAppContext) {
+    let dir = scratch("recent");
+    let data = dir.join("data");
+    let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&a, "a").unwrap();
+    std::fs::write(&b, "b").unwrap();
+    let (a, b) = (a.canonicalize().unwrap(), b.canonicalize().unwrap());
+    let (handle, view) = open(cx, &data, vec![a.clone(), b.clone()]).await;
+    cx.update(|cx| assert_eq!(view.read(cx).recent_files(), vec![b.clone(), a.clone()]));
+
+    // Remembered across restarts; a vanished file is dropped when picked.
+    std::fs::remove_file(&a).unwrap();
+    let (handle2, again) = open(cx, &data, vec![]).await;
+    cx.update(|cx| assert_eq!(again.read(cx).recent_files(), vec![b.clone(), a.clone()]));
+    cx.update_window(handle2, |_, window, cx| {
+        window.dispatch_action(Box::new(mojipad::actions::OpenRecent { path: a.clone() }), cx)
+    })
+    .unwrap();
+    cx.update(|cx| assert_eq!(again.read(cx).recent_files(), vec![b.clone()]));
+    let _ = handle;
+}

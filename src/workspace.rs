@@ -7,7 +7,7 @@ use gpui_kit::component::{
     ActiveTheme, IconName, Sizable, Theme, WindowExt,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Editor, EditorState, Input, InputEvent, InputState, Position, TabSize},
+    input::{Editor, EditorState, Escape, Input, InputEvent, InputState, Position, Replace, Search, TabSize},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
     status_bar::StatusBar,
@@ -19,12 +19,16 @@ use gpui_kit::*;
 use mojipad_core::encoding_rs;
 use mojipad_core::encoding::{self, Confidence, Detection, Evidence, LineEnding, TextEncoding};
 use mojipad_core::memory::EncodingMemory;
+use mojipad_core::recent::RecentFiles;
 use mojipad_core::mojibake::{self, Repair};
 use mojipad_core::file::{self, DiskStamp};
 use mojipad_core::session::{Session, SessionStore, SessionTab};
 use serde::{Deserialize, Serialize};
 
 use crate::actions::*;
+
+mod find;
+use find::{FindBar, FindOption, Marks};
 use crate::i18n::{LOCALE, tr};
 
 /// Files above this size open without syntax highlighting.
@@ -109,6 +113,8 @@ struct Doc {
     repair: Option<Repair>,
     /// The text contains "锟斤拷"-style remains of an earlier lossy conversion.
     lost_text: bool,
+    /// Search highlights, created when first searched.
+    find_marks: Option<Marks>,
     _sub: Subscription,
 }
 
@@ -199,6 +205,8 @@ pub struct Workspace {
     store: SessionStore,
     /// Encodings the user picked by hand, per file.
     memory: EncodingMemory,
+    recent: RecentFiles,
+    find: FindBar,
     persist_task: Option<Task<()>>,
     go_to_line: Entity<InputState>,
     focus: FocusHandle,
@@ -316,6 +324,9 @@ impl Workspace {
         ];
 
         let memory_file = dir.join("encodings.json");
+        let recent = RecentFiles::load(dir.join("recent.json"));
+        crate::actions::set_menus(cx, recent.paths());
+        let find = FindBar::new(window, cx);
         let mut this = Self {
             docs: Vec::new(),
             active: 0,
@@ -325,6 +336,8 @@ impl Workspace {
             data_dir: dir,
             store,
             memory: EncodingMemory::load(memory_file),
+            recent,
+            find,
             persist_task: None,
             go_to_line,
             focus,
@@ -338,6 +351,12 @@ impl Workspace {
             this.new_file(window, cx);
         }
         this.after_tab_change(window, cx);
+        // Screenshots: open the find bar with a query (debug builds only;
+        // "re:" prefix = regex, "|" separates the replacement).
+        #[cfg(debug_assertions)]
+        if let Ok(q) = std::env::var("MOJIPAD_DEBUG_FIND") {
+            cx.defer_in(window, move |this, window, cx| this.debug_find(&q, window, cx));
+        }
         this
     }
 
@@ -359,6 +378,11 @@ impl Workspace {
                 detection: d.detection.clone(),
             })
             .collect()
+    }
+
+    /// The selected text in the active tab.
+    pub fn selected_text(&self, cx: &App) -> String {
+        self.docs.get(self.active).map(|d| d.editor.read(cx).selected_text().to_string()).unwrap_or_default()
     }
 
     pub fn active_index(&self) -> usize {
@@ -385,7 +409,8 @@ impl Workspace {
                 .line_number(s.line_numbers)
                 .soft_wrap(s.soft_wrap)
                 .tab_size(TabSize { tab_size: 4, hard_tabs: false })
-                .searchable(true);
+                // ⌘F opens our find bar (regex support) instead.
+                .searchable(false);
             st.set_value(text, window, cx);
             if let Some(lang) = &language {
                 st.set_highlighter(lang.clone(), cx);
@@ -402,6 +427,9 @@ impl Workspace {
                 d.dirty = true;
                 d.version += 1;
                 this.schedule_persist(cx);
+                if this.docs.get(this.active).is_some_and(|d| d.id == id) {
+                    this.find_doc_changed(cx);
+                }
             }
             cx.notify();
         });
@@ -424,6 +452,7 @@ impl Workspace {
             encoding_settled: di.encoding_settled,
             repair: di.repair,
             lost_text: di.lost_text,
+            find_marks: None,
             _sub: sub,
         });
         self.docs.len() - 1
@@ -455,6 +484,7 @@ impl Workspace {
         }
         match file::load_preferring(&path, tld(), self.memory.get(&path)) {
             Ok(l) => {
+                self.add_recent(&path, cx);
                 // Replace the pristine empty tab the app starts with.
                 let replace = self.docs.len() == 1 && {
                     let d = &self.docs[0];
@@ -493,8 +523,22 @@ impl Workspace {
         let title = format!("{} — Mojipad", doc.title());
         window.set_window_title(&title);
         let focus = doc.editor.focus_handle(cx);
-        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        if !self.find.open {
+            window.defer(cx, move |window, cx| focus.focus(window, cx));
+        }
+        self.find_doc_changed(cx);
         cx.notify();
+    }
+
+    fn add_recent(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.recent.add(path) {
+            crate::actions::set_menus(cx, self.recent.paths());
+        }
+    }
+
+    /// Recently opened files, most recent first.
+    pub fn recent_files(&self) -> Vec<PathBuf> {
+        self.recent.paths().to_vec()
     }
 
     fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -608,6 +652,7 @@ impl Workspace {
         }
         match file::write(&path, &out.bytes) {
             Ok(st) => {
+                self.add_recent(&path, cx);
                 let doc = &mut self.docs[ix];
                 let path_changed = doc.path.as_ref() != Some(&path);
                 doc.path = Some(path);
@@ -1089,6 +1134,46 @@ impl Workspace {
         self.repair_mojibake(window, cx);
     }
 
+    fn on_search(&mut self, _: &Search, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(false, window, cx);
+    }
+
+    fn on_replace(&mut self, _: &Replace, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(true, window, cx);
+    }
+
+    fn on_find_next(&mut self, _: &FindNext, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_step(true, window, cx);
+    }
+
+    fn on_find_previous(&mut self, _: &FindPrevious, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_step(false, window, cx);
+    }
+
+    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.open {
+            self.close_find(window, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn on_open_recent(&mut self, a: &OpenRecent, window: &mut Window, cx: &mut Context<Self>) {
+        if a.path.exists() {
+            self.open_path(a.path.clone(), window, cx);
+        } else {
+            self.recent.remove(&a.path);
+            crate::actions::set_menus(cx, self.recent.paths());
+            let msg = format!("{}{}", tr("文件已不存在：", "The file no longer exists: "), a.path.display());
+            self.notify_error(msg, window, cx);
+        }
+    }
+
+    fn on_clear_recent(&mut self, _: &ClearRecent, _: &mut Window, cx: &mut Context<Self>) {
+        self.recent.clear();
+        crate::actions::set_menus(cx, &[]);
+    }
+
     fn on_go_to_line(&mut self, _: &GoToLine, window: &mut Window, cx: &mut Context<Self>) {
         self.open_go_to_line(window, cx);
     }
@@ -1482,6 +1567,7 @@ impl Render for Workspace {
         let mono = cx.theme().mono_font_family.clone();
         let doc = &self.docs[active];
         let banner = self.render_banner(doc, cx);
+        let find_bar = self.render_find_bar(cx);
         let status = self.render_status(doc, window, cx);
         let editor = Editor::new(&doc.editor)
             .bordered(false)
@@ -1508,6 +1594,16 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_reload))
             .on_action(cx.listener(Self::on_go_to_line))
             .on_action(cx.listener(Self::on_repair))
+            .on_action(cx.listener(Self::on_search))
+            .on_action(cx.listener(Self::on_replace))
+            .on_action(cx.listener(Self::on_find_next))
+            .on_action(cx.listener(Self::on_find_previous))
+            .on_action(cx.listener(Self::on_escape))
+            .on_action(cx.listener(|this, _: &ToggleFindCase, w, cx| this.toggle_find_option(FindOption::CaseSensitive, w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleFindWord, w, cx| this.toggle_find_option(FindOption::WholeWord, w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleFindRegex, w, cx| this.toggle_find_option(FindOption::Regex, w, cx)))
+            .on_action(cx.listener(Self::on_open_recent))
+            .on_action(cx.listener(Self::on_clear_recent))
             .on_action(cx.listener(Self::on_toggle_wrap))
             .on_action(cx.listener(Self::on_toggle_line_numbers))
             .on_action(cx.listener(Self::on_zoom_in))
@@ -1526,6 +1622,7 @@ impl Render for Workspace {
             }))
             .child(self.render_tabs(cx))
             .children(banner)
+            .children(find_bar)
             .child(div().id(("doc", doc.id)).flex_1().min_h_0().child(editor))
             .child(status)
     }

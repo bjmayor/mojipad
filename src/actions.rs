@@ -1,7 +1,9 @@
 //! Actions, key bindings and the native menu bar.
 
+use std::path::{Path, PathBuf};
+
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, Replace, Search, SelectAll, Undo};
-use gpui_kit::{App, KeyBinding, Menu, MenuItem, OsAction, actions};
+use gpui_kit::{Action, App, KeyBinding, Menu, MenuItem, OsAction, actions};
 
 use crate::i18n::tr;
 
@@ -23,6 +25,12 @@ actions!(
         ZoomReset,
         ReloadFromDisk,
         RepairMojibake,
+        FindNext,
+        FindPrevious,
+        ToggleFindCase,
+        ToggleFindWord,
+        ToggleFindRegex,
+        ClearRecent,
         About,
         Hide,
         HideOthers,
@@ -31,6 +39,13 @@ actions!(
         Quit,
     ]
 );
+
+/// File → Open Recent → a file.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = mojipad, no_json)]
+pub struct OpenRecent {
+    pub path: PathBuf,
+}
 
 /// Cmd on macOS, Ctrl elsewhere.
 macro_rules! k {
@@ -56,6 +71,21 @@ pub fn init(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-g", GoToLine, None),
         KeyBinding::new("alt-z", ToggleSoftWrap, None),
+        // Find bar (the editor's own bindings only work while it has focus).
+        KeyBinding::new(k!("f"), Search, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-f", Replace, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-h", Replace, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-g", FindNext, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-g", FindPrevious, None),
+        KeyBinding::new("f3", FindNext, None),
+        KeyBinding::new("shift-f3", FindPrevious, None),
+        KeyBinding::new(k!("alt-c"), ToggleFindCase, Some("FindBar")),
+        KeyBinding::new(k!("alt-w"), ToggleFindWord, Some("FindBar")),
+        KeyBinding::new(k!("alt-r"), ToggleFindRegex, Some("FindBar")),
         KeyBinding::new(k!("="), ZoomIn, None),
         KeyBinding::new(k!("+"), ZoomIn, None),
         KeyBinding::new(k!("-"), ZoomOut, None),
@@ -71,10 +101,23 @@ pub fn init(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
-    set_menus(cx);
+    set_menus(cx, &[]);
 }
 
-fn set_menus(cx: &mut App) {
+/// "name — ~/parent/dir" for the Open Recent menu.
+fn recent_label(p: &Path) -> String {
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+    let Some(dir) = p.parent() else { return name };
+    let dir = match dirs::home_dir().and_then(|h| dir.strip_prefix(&h).ok().map(Path::to_path_buf)) {
+        Some(rel) if rel.as_os_str().is_empty() => "~".to_string(),
+        Some(rel) => format!("~{}{}", std::path::MAIN_SEPARATOR, rel.display()),
+        None => dir.display().to_string(),
+    };
+    format!("{name} — {dir}")
+}
+
+/// Build the menu bar; `recent` fills File → Open Recent.
+pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
     let mut menus = Vec::new();
     #[cfg(target_os = "macos")]
     menus.push(Menu::new("Mojipad").items([
@@ -89,6 +132,17 @@ fn set_menus(cx: &mut App) {
     let mut file = vec![
         MenuItem::action(tr("新建", "New"), NewFile),
         MenuItem::action(tr("打开…", "Open…"), OpenFile),
+        MenuItem::submenu(Menu::new(tr("打开最近", "Open Recent")).items({
+            let mut items: Vec<MenuItem> = recent
+                .iter()
+                .map(|p| MenuItem::action(recent_label(p), OpenRecent { path: p.clone() }))
+                .collect();
+            if !items.is_empty() {
+                items.push(MenuItem::separator());
+            }
+            items.push(MenuItem::action(tr("清除列表", "Clear Menu"), ClearRecent));
+            items
+        })),
         MenuItem::separator(),
         MenuItem::action(tr("保存", "Save"), SaveFile),
         MenuItem::action(tr("另存为…", "Save As…"), SaveFileAs),
@@ -112,6 +166,8 @@ fn set_menus(cx: &mut App) {
         MenuItem::separator(),
         MenuItem::action(tr("查找…", "Find…"), Search),
         MenuItem::action(tr("替换…", "Replace…"), Replace),
+        MenuItem::action(tr("查找下一个", "Find Next"), FindNext),
+        MenuItem::action(tr("查找上一个", "Find Previous"), FindPrevious),
         MenuItem::action(tr("跳转到行…", "Go to Line…"), GoToLine),
         MenuItem::separator(),
         MenuItem::action(tr("修复乱码", "Repair Garbled Text"), RepairMojibake),
