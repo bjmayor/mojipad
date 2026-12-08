@@ -157,3 +157,21 @@ Vim 模式在「显示」菜单打开，默认关闭。
   - 转换时跳过已打开且有未保存修改的文件。已打开但没修改的文件，转换后按 UTF-8 重新载入，并清掉为它记住的编码。
 - **快捷键调整**：⇧⌘F 改为「在文件夹中查找」，和 VS Code、Sublime 一致；替换改为 ⌥⌘F。Windows 上是 Ctrl+Shift+F 和 Ctrl+H。
 - **截图注意**：窗口在后台被遮住时，macOS 上的 gpui 不重绘。所以截图用的调试钩子要同步准备好数据。
+
+## 打开文件夹（2026-12-09）
+
+- **打开方式**：「文件 → 打开文件夹」（⇧⌘O），或者把文件夹拖进窗口，或者运行 `mojipad .`，或者在 Finder 里用「打开方式」。
+  - Finder：Info.plist 声明了 public.folder（Viewer，Alternate）。
+  - Windows：注册表 Directory\shell 和 Directory\Background\shell。
+  - Linux：.desktop 文件声明了 inode/directory。
+  - 实现上，`open_path` 遇到目录时就打开文件夹。
+- **侧边栏文件树**：自己用 uniform_list 实现。gpui-kit 自带的 Tree 要一次给出整棵树，而且没有子项的目录会被当成文件。
+  - 每个目录展开时才读取，列目录在 `mojipad-core/src/tree.rs`。
+  - .gitignore 忽略的文件变灰：用 `ignore` 的 max_depth(1) 遍历一次，不在结果里的就是被忽略的。
+  - 排序：目录在前，名字按自然顺序。
+  - 窗口重新激活、保存为新路径时刷新。宽度可以拖动调整（gpui-kit 的 resizable）。
+- **⌘P 快速打开**：模糊匹配算法在 `mojipad-core/src/fuzzy.rs`，文件名里的匹配、词首、连续字符加分。
+  - 有文件夹时，候选是文件夹里的全部文件（遵守 .gitignore，最多 10 万个）；没有文件夹时，候选是打开的标签页和最近打开的文件。
+  - 上下键由 app 层的按键拦截处理。
+- **会话**：Session 新增 folder、expanded、sidebar_hidden 三项，都设了 serde 默认值，旧的会话文件照样能读。
+- 「在文件夹中查找」和「转 UTF-8」默认使用打开的文件夹。

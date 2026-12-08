@@ -10,6 +10,6 @@ Exec=mojipad %F
 Icon=mojipad
 Terminal=false
 Categories=Utility;TextEditor;Development;
-MimeType=text/plain;text/x-log;text/csv;text/markdown;text/html;text/xml;application/xml;application/json;application/x-shellscript;text/x-csrc;text/x-chdr;text/x-c++src;text/x-python;text/x-java;text/x-rust;text/x-go;text/javascript;text/css;text/x-ini;application/toml;application/x-yaml;
+MimeType=text/plain;text/x-log;text/csv;text/markdown;text/html;text/xml;application/xml;application/json;application/x-shellscript;text/x-csrc;text/x-chdr;text/x-c++src;text/x-python;text/x-java;text/x-rust;text/x-go;text/javascript;text/css;text/x-ini;application/toml;application/x-yaml;inode/directory;
 StartupNotify=true
 StartupWMClass=mojipad

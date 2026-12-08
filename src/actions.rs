@@ -34,6 +34,10 @@ actions!(
         ToggleVimMode,
         CompareWith,
         FindInFolder,
+        OpenFolder,
+        CloseFolder,
+        ToggleSidebar,
+        QuickOpen,
         ConvertFolder,
         BlameLine,
         About,
@@ -64,6 +68,9 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(k!("n"), NewFile, None),
         KeyBinding::new(k!("o"), OpenFile, None),
+        KeyBinding::new(k!("shift-o"), OpenFolder, None),
+        KeyBinding::new(k!("p"), QuickOpen, None),
+        KeyBinding::new(k!("b"), ToggleSidebar, None),
         KeyBinding::new(k!("s"), SaveFile, None),
         KeyBinding::new(k!("shift-s"), SaveFileAs, None),
         KeyBinding::new(k!("w"), CloseTab, None),
@@ -143,6 +150,7 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
     let mut file = vec![
         MenuItem::action(tr("新建", "New"), NewFile),
         MenuItem::action(tr("打开…", "Open…"), OpenFile),
+        MenuItem::action(tr("打开文件夹…", "Open Folder…"), OpenFolder),
         MenuItem::submenu(Menu::new(tr("打开最近", "Open Recent")).items({
             let mut items: Vec<MenuItem> = recent
                 .iter()
@@ -164,6 +172,7 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
         MenuItem::action(tr("把文件夹转为 UTF-8…", "Convert Folder to UTF-8…"), ConvertFolder),
         MenuItem::separator(),
         MenuItem::action(tr("关闭标签页", "Close Tab"), CloseTab),
+        MenuItem::action(tr("关闭文件夹", "Close Folder"), CloseFolder),
     ];
     if !cfg!(target_os = "macos") {
         file.push(MenuItem::separator());
@@ -184,10 +193,12 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
         MenuItem::action(tr("查找下一个", "Find Next"), FindNext),
         MenuItem::action(tr("查找上一个", "Find Previous"), FindPrevious),
         MenuItem::action(tr("跳转到行…", "Go to Line…"), GoToLine),
+        MenuItem::action(tr("转到文件…", "Go to File…"), QuickOpen),
         MenuItem::separator(),
         MenuItem::action(tr("修复乱码", "Repair Garbled Text"), RepairMojibake),
     ]));
     menus.push(Menu::new(tr("显示", "View")).items([
+        MenuItem::action(tr("侧边栏", "Sidebar"), ToggleSidebar),
         MenuItem::action(tr("自动换行", "Word Wrap"), ToggleSoftWrap),
         MenuItem::action(tr("行号", "Line Numbers"), ToggleLineNumbers),
         MenuItem::action(tr("Vim 模式", "Vim Mode"), ToggleVimMode),

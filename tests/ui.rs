@@ -520,3 +520,50 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+#[gpui_kit::test]
+async fn open_folder_tree_and_quick_open(cx: &mut TestAppContext) {
+    let dir = scratch("folder");
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(proj.join("src/util")).unwrap();
+    std::fs::create_dir_all(proj.join("target/debug")).unwrap();
+    std::fs::write(proj.join(".gitignore"), "target/\n").unwrap();
+    std::fs::write(proj.join("README.md"), "# hi\n").unwrap();
+    std::fs::write(proj.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(proj.join("src/util/strings.rs"), "// strings\n").unwrap();
+    let data = dir.join("data");
+
+    // A folder passed like a file (command line, Finder, drag & drop) opens in the sidebar.
+    let (h, view) = open(cx, &data, vec![proj.clone()]).await;
+    let proj = proj.canonicalize().unwrap();
+    cx.update(|cx| {
+        let w = view.read(cx);
+        assert_eq!(w.folder(), Some(proj.clone()));
+        assert_eq!(w.tree_rows(), ["src/", "target/", ".gitignore", "README.md"]);
+        assert_eq!(w.tabs(cx).len(), 1, "the empty start tab stays");
+    });
+    cx.update(|cx| view.update(cx, |w, cx| w.toggle_tree_dir(&proj.join("src"), cx)));
+    cx.update(|cx| assert_eq!(view.read(cx).tree_rows(), ["src/", "  util/", "  main.rs", "target/", ".gitignore", "README.md"]));
+
+    // ⌘P, fuzzy name, Enter.
+    cx.update_window(h, |_, window, cx| window.press("secondary-p", cx)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(h, |_, window, cx| {
+        window.input("strs", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let w = view.read(cx);
+        assert_eq!(w.tabs(cx)[w.active_index()].title, "strings.rs");
+    });
+
+    // The folder and its expanded subfolders come back after a restart.
+    cx.update(|cx| view.update(cx, |w, cx| w.persist_now(cx)));
+    let (_, again) = open(cx, &data, vec![]).await;
+    cx.update(|cx| {
+        let w = again.read(cx);
+        assert_eq!(w.folder(), Some(proj.clone()));
+        assert_eq!(w.tree_rows().len(), 6);
+    });
+}

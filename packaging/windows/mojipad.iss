@@ -56,6 +56,13 @@ Root: HKA; Subkey: "Software\Classes\Applications\mojipad.exe\shell\open\command
 Root: HKA; Subkey: "Software\Classes\Mojipad.Text"; ValueType: string; ValueData: "Text Document"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\Mojipad.Text\DefaultIcon"; ValueType: string; ValueData: "{app}\mojipad.exe,0"
 Root: HKA; Subkey: "Software\Classes\Mojipad.Text\shell\open\command"; ValueType: string; ValueData: """{app}\mojipad.exe"" ""%1"""
+; Folders: right-click a folder, or inside one, → "Open with Mojipad".
+Root: HKA; Subkey: "Software\Classes\Directory\shell\Mojipad"; ValueType: string; ValueData: "Open with Mojipad"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Directory\shell\Mojipad"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\mojipad.exe,0"
+Root: HKA; Subkey: "Software\Classes\Directory\shell\Mojipad\command"; ValueType: string; ValueData: """{app}\mojipad.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Mojipad"; ValueType: string; ValueData: "Open with Mojipad"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Mojipad"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\mojipad.exe,0"
+Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Mojipad\command"; ValueType: string; ValueData: """{app}\mojipad.exe"" ""%V"""
 ; Offer it in "Open with" for these extensions (doesn't change the default).
 #define Ext(E) 'Root: HKA; Subkey: "Software\Classes\.' + E + '\OpenWithProgids"; ValueType: string; ValueName: "Mojipad.Text"; ValueData: ""; Flags: uninsdeletevalue'
 #emit Ext("txt")

@@ -99,8 +99,11 @@ fn rel(root: Option<&Path>, p: &Path) -> String {
 }
 
 impl Workspace {
-    /// Where folder tools start: the active file's folder.
+    /// Where folder tools start: the open folder, or the active file's.
     fn default_root(&self) -> Option<PathBuf> {
+        if let Some(r) = &self.sidebar.root {
+            return Some(r.clone());
+        }
         self.docs.get(self.active)?.path.as_ref()?.parent().map(Path::to_path_buf)
     }
 

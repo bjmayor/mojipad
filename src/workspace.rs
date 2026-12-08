@@ -30,6 +30,7 @@ use crate::actions::*;
 mod compare;
 mod find;
 mod folder;
+mod sidebar;
 mod vcs;
 mod vim;
 pub use compare::CompareTarget;
@@ -238,6 +239,10 @@ pub struct Workspace {
     vim_doc: u64,
     cmdline: Entity<InputState>,
     cmdline_open: bool,
+    sidebar: sidebar::Sidebar,
+    quick: sidebar::QuickOpen,
+    /// The pointer is over a Quick Open result (don't close on blur).
+    quick_hovered: bool,
     persist_task: Option<Task<()>>,
     go_to_line: Entity<InputState>,
     focus: FocusHandle,
@@ -359,9 +364,14 @@ impl Workspace {
         crate::actions::set_menus(cx, recent.paths());
         let find = FindBar::new(window, cx);
         let (cmdline, cmdline_sub) = Self::new_cmdline(window, cx);
+        let quick = sidebar::QuickOpen::new(window, cx);
         let weak = cx.weak_entity();
         let intercept = cx.intercept_keystrokes(move |ev, window, cx| {
-            let _ = weak.update(cx, |this, cx| this.vim_intercept(ev, window, cx));
+            let _ = weak.update(cx, |this, cx| {
+                if !this.quick_intercept(ev, cx) {
+                    this.vim_intercept(ev, window, cx)
+                }
+            });
         });
         let mut this = Self {
             docs: Vec::new(),
@@ -378,6 +388,9 @@ impl Workspace {
             vim_doc: 0,
             cmdline,
             cmdline_open: false,
+            sidebar: Default::default(),
+            quick,
+            quick_hovered: false,
             persist_task: None,
             go_to_line,
             focus,
@@ -398,6 +411,10 @@ impl Workspace {
         #[cfg(debug_assertions)]
         if let Ok(q) = std::env::var("MOJIPAD_DEBUG_FIND") {
             cx.defer_in(window, move |this, window, cx| this.debug_find(&q, window, cx));
+        }
+        #[cfg(debug_assertions)]
+        if let Ok(q) = std::env::var("MOJIPAD_DEBUG_QUICK") {
+            cx.defer_in(window, move |this, window, cx| this.debug_quick_open(&q, window, cx));
         }
         #[cfg(debug_assertions)]
         if let Ok(q) = std::env::var("MOJIPAD_DEBUG_FOLDER") {
@@ -551,7 +568,7 @@ impl Workspace {
             return;
         }
         if path.is_dir() {
-            self.notify_error(tr("不能打开文件夹。", "Folders can't be opened."), window, cx);
+            self.open_folder(path, window, cx);
             return;
         }
         if let Ok(m) = std::fs::metadata(&path)
@@ -604,7 +621,10 @@ impl Workspace {
 
     fn after_tab_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.docs.get(self.active) else { return };
-        let title = format!("{} — Mojipad", doc.title());
+        let title = match self.sidebar.root.as_ref().and_then(|r| r.file_name()) {
+            Some(f) => format!("{} — {} — Mojipad", doc.title(), f.to_string_lossy()),
+            None => format!("{} — Mojipad", doc.title()),
+        };
         window.set_window_title(&title);
         let focus = doc.editor.focus_handle(cx);
         if !self.find.open && doc.panel.is_none() {
@@ -755,6 +775,9 @@ impl Workspace {
                     doc.editor.update(cx, |e, cx| e.set_highlighter(lang, cx));
                 }
                 self.refresh_vcs(id, cx);
+                if path_changed {
+                    self.refresh_tree(cx);
+                }
                 if close_after {
                     self.remove_tab(id, window, cx);
                 } else {
@@ -947,6 +970,8 @@ impl Workspace {
     // Disk changes
 
     fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Files may have been added or removed elsewhere.
+        self.refresh_tree(cx);
         // Commits happen elsewhere: refresh the change marks too.
         let ids: Vec<u64> = self.docs.iter().filter(|d| d.path.is_some()).map(|d| d.id).collect();
         for id in ids {
@@ -1003,6 +1028,9 @@ impl Workspace {
 
     fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.store.load() else { return };
+        if let Some(root) = session.folder.clone() {
+            self.restore_folder(root, session.expanded.clone(), session.sidebar_hidden);
+        }
         for t in &session.tabs {
             self.next_id = self.next_id.max(t.id + 1);
         }
@@ -1066,7 +1094,14 @@ impl Workspace {
                 disk_mtime_ms: d.stamp.as_ref().and_then(mtime_ms),
             });
         }
-        (Session { tabs, active: self.active }, buffers)
+        let session = Session {
+            tabs,
+            active: self.active,
+            folder: self.sidebar.root.clone(),
+            expanded: self.sidebar.expanded.iter().cloned().collect(),
+            sidebar_hidden: self.sidebar.hidden,
+        };
+        (session, buffers)
     }
 
     fn schedule_persist(&mut self, cx: &mut Context<Self>) {
@@ -1198,6 +1233,18 @@ impl Workspace {
         .detach();
     }
 
+    fn on_open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = rx.await
+                && let Some(p) = paths.pop()
+            {
+                let _ = this.update_in(cx, |this, window, cx| this.open_folder(p, window, cx));
+            }
+        })
+        .detach();
+    }
+
     fn on_save(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.docs.get(self.active).map(|d| d.id) {
             self.save(id, false, false, window, cx);
@@ -1255,7 +1302,9 @@ impl Workspace {
     }
 
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cmdline_open {
+        if self.quick.open {
+            self.close_quick_open(window, cx);
+        } else if self.cmdline_open {
             self.close_cmdline(window, cx);
         } else if self.find.open {
             self.close_find(window, cx);
@@ -1743,6 +1792,28 @@ impl Render for Workspace {
             editor
         };
 
+        let tabs = self.render_tabs(cx);
+        let column = v_flex()
+            .size_full()
+            .child(tabs)
+            .children(banner)
+            .children(find_bar)
+            .child(div().id(("doc", doc_id)).flex_1().min_h_0().child(body))
+            .children(cmdline);
+        let quick = self.render_quick_open(cx);
+        let main_area = match self.render_sidebar(cx) {
+            Some(side) => gpui_kit::component::resizable::h_resizable("main")
+                .child(
+                    gpui_kit::component::resizable::resizable_panel()
+                        .size(px(240.))
+                        .size_range(px(140.)..px(640.))
+                        .child(side),
+                )
+                .child(gpui_kit::component::resizable::resizable_panel().child(column))
+                .into_any_element(),
+            None => column.into_any_element(),
+        };
+
         v_flex()
             .id("workspace")
             .key_context("Workspace")
@@ -1771,6 +1842,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleVimMode, w, cx| this.toggle_vim(w, cx)))
             .on_action(cx.listener(|this, _: &CompareWith, w, cx| this.open_compare_picker(w, cx)))
             .on_action(cx.listener(|this, _: &FindInFolder, w, cx| this.open_find_in_folder(w, cx)))
+            .on_action(cx.listener(Self::on_open_folder))
+            .on_action(cx.listener(|this, _: &CloseFolder, w, cx| this.close_folder(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &QuickOpen, w, cx| this.open_quick_open(w, cx)))
             .on_action(cx.listener(|this, _: &ConvertFolder, w, cx| this.open_convert_folder(w, cx)))
             .on_action(cx.listener(|this, _: &BlameLine, w, cx| this.blame_current_line(w, cx)))
             .on_action(cx.listener(Self::on_open_recent))
@@ -1791,11 +1866,9 @@ impl Render for Workspace {
                     this.open_path(p.clone(), window, cx);
                 }
             }))
-            .child(self.render_tabs(cx))
-            .children(banner)
-            .children(find_bar)
-            .child(div().id(("doc", doc_id)).flex_1().min_h_0().child(body))
-            .children(cmdline)
+            .relative()
+            .child(div().flex_1().min_h_0().child(main_area))
             .child(status)
+            .children(quick)
     }
 }

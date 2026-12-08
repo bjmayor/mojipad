@@ -1,0 +1,482 @@
+//! Open Folder: a file tree in a sidebar, and Quick Open (⌘P) over the
+//! folder's files.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use gpui_kit::component::{
+    ActiveTheme, IconName, Sizable,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use mojipad_core::tree::{self, DirEntry};
+use mojipad_core::{folder, fuzzy};
+
+use super::Workspace;
+use crate::i18n::tr;
+
+#[derive(Default)]
+pub(super) struct Sidebar {
+    pub(super) root: Option<PathBuf>,
+    pub(super) expanded: BTreeSet<PathBuf>,
+    pub(super) hidden: bool,
+    cache: HashMap<PathBuf, Vec<DirEntry>>,
+    rows: Vec<Row>,
+}
+
+#[derive(Clone)]
+struct Row {
+    entry: DirEntry,
+    depth: usize,
+    open: bool,
+}
+
+pub(super) struct QuickOpen {
+    pub(super) open: bool,
+    input: Entity<InputState>,
+    files: Vec<PathBuf>,
+    labels: Vec<String>,
+    results: Vec<(usize, Vec<usize>)>,
+    selected: usize,
+    loading: bool,
+    _task: Option<Task<()>>,
+    _sub: Subscription,
+}
+
+/// Quick Open shows this many matches.
+const QUICK_LIMIT: usize = 60;
+/// …from at most this many files.
+const QUICK_MAX_FILES: usize = 100_000;
+
+impl QuickOpen {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("输入文件名查找…", "Type a file name…")));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Change => this.quick_filter(cx),
+            InputEvent::PressEnter { .. } => this.quick_accept(window, cx),
+            InputEvent::Blur => {
+                // Clicking elsewhere dismisses it (unless on a result).
+                if this.quick.open && !this.quick_hovered {
+                    this.close_quick_open(window, cx);
+                }
+            }
+            _ => {}
+        });
+        Self {
+            open: false,
+            input,
+            files: Vec::new(),
+            labels: Vec::new(),
+            results: Vec::new(),
+            selected: 0,
+            loading: false,
+            _task: None,
+            _sub: sub,
+        }
+    }
+}
+
+fn label(root: Option<&Path>, p: &Path) -> String {
+    let rel = root.and_then(|r| p.strip_prefix(r).ok()).unwrap_or(p);
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+impl Workspace {
+    // ---------------------------------------------------------------------
+    // Folder
+
+    /// Show `dir` in the sidebar.
+    pub fn open_folder(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        if self.sidebar.root.as_ref() != Some(&dir) {
+            self.sidebar = Sidebar { root: Some(dir.clone()), ..Default::default() };
+        }
+        self.sidebar.hidden = false;
+        self.add_recent(&dir, cx);
+        self.rebuild_tree();
+        self.after_tab_change(window, cx);
+        self.schedule_persist(cx);
+    }
+
+    pub(super) fn close_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar = Sidebar::default();
+        self.after_tab_change(window, cx);
+        self.schedule_persist(cx);
+    }
+
+    pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar.root.is_some() {
+            self.sidebar.hidden = !self.sidebar.hidden;
+            self.schedule_persist(cx);
+            cx.notify();
+        }
+    }
+
+    /// Restore the folder from the session.
+    pub(super) fn restore_folder(&mut self, root: PathBuf, expanded: Vec<PathBuf>, hidden: bool) {
+        if !root.is_dir() {
+            return;
+        }
+        self.sidebar = Sidebar {
+            expanded: expanded.into_iter().filter(|p| p.starts_with(&root) && p.is_dir()).collect(),
+            root: Some(root),
+            hidden,
+            ..Default::default()
+        };
+        self.rebuild_tree();
+    }
+
+    /// The folder open in the sidebar.
+    pub fn folder(&self) -> Option<PathBuf> {
+        self.sidebar.root.clone()
+    }
+
+    /// The visible tree rows, indented two spaces per level ("dir/" for folders).
+    pub fn tree_rows(&self) -> Vec<String> {
+        self.sidebar
+            .rows
+            .iter()
+            .map(|r| format!("{}{}{}", "  ".repeat(r.depth), r.entry.name, if r.entry.is_dir { "/" } else { "" }))
+            .collect()
+    }
+
+    /// Expand or collapse a folder in the tree.
+    pub fn toggle_tree_dir(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        if !self.sidebar.expanded.remove(dir) {
+            self.sidebar.expanded.insert(dir.to_path_buf());
+        }
+        self.rebuild_tree();
+        self.schedule_persist(cx);
+        cx.notify();
+    }
+
+    fn rebuild_tree(&mut self) {
+        let Some(root) = self.sidebar.root.clone() else { return };
+        let mut rows = Vec::new();
+        self.walk_tree(&root, 0, &mut rows);
+        self.sidebar.rows = rows;
+    }
+
+    fn walk_tree(&mut self, dir: &Path, depth: usize, rows: &mut Vec<Row>) {
+        let entries = match self.sidebar.cache.get(dir) {
+            Some(e) => e.clone(),
+            None => {
+                let e = tree::list_dir(dir).unwrap_or_default();
+                self.sidebar.cache.insert(dir.to_path_buf(), e.clone());
+                e
+            }
+        };
+        for e in entries {
+            let open = e.is_dir && self.sidebar.expanded.contains(&e.path);
+            let path = e.path.clone();
+            rows.push(Row { entry: e, depth, open });
+            if open {
+                self.walk_tree(&path, depth + 1, rows);
+            }
+        }
+    }
+
+    /// Re-read the folders shown (files may have changed elsewhere).
+    pub(super) fn refresh_tree(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar.root.is_some() {
+            self.sidebar.cache.clear();
+            self.sidebar.expanded.retain(|p| p.is_dir());
+            self.rebuild_tree();
+            cx.notify();
+        }
+    }
+
+    fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.expanded.clear();
+        self.rebuild_tree();
+        self.schedule_persist(cx);
+        cx.notify();
+    }
+
+    fn click_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = self.sidebar.rows.get(ix) else { return };
+        let (path, is_dir) = (r.entry.path.clone(), r.entry.is_dir);
+        if is_dir {
+            self.toggle_tree_dir(&path, cx);
+        } else {
+            self.open_path(path, window, cx);
+        }
+    }
+
+    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let root = self.sidebar.root.as_ref()?;
+        if self.sidebar.hidden {
+            return None;
+        }
+        let name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let header = h_flex()
+            .h(px(30.))
+            .pl_3()
+            .pr_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name.to_uppercase()),
+            )
+            .child(
+                Button::new("tree-refresh")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Redo)
+                    .tooltip(tr("刷新", "Refresh"))
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_tree(cx))),
+            )
+            .child(
+                Button::new("tree-collapse")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronUp)
+                    .tooltip(tr("全部折叠", "Collapse All"))
+                    .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
+            );
+        let active = self.docs.get(self.active).and_then(|d| d.path.clone());
+        let list = uniform_list(
+            "tree",
+            self.sidebar.rows.len(),
+            cx.processor(move |this: &mut Workspace, range: std::ops::Range<usize>, _window, cx| {
+                let (muted, sel, hover) = (cx.theme().muted_foreground, cx.theme().list_active, cx.theme().list_hover);
+                range
+                    .filter_map(|i| this.sidebar.rows.get(i).map(|r| (i, r.clone())))
+                    .map(|(i, r)| {
+                        let is_active = active.as_ref() == Some(&r.entry.path);
+                        let chevron = if !r.entry.is_dir {
+                            div().w(px(14.)).into_any_element()
+                        } else {
+                            gpui_kit::component::Icon::new(if r.open { IconName::ChevronDown } else { IconName::ChevronRight })
+                                .xsmall()
+                                .text_color(muted)
+                                .into_any_element()
+                        };
+                        h_flex()
+                            .id(("tree-row", i))
+                            .w_full()
+                            .h(px(24.))
+                            .pl(px(8. + 14. * r.depth as f32))
+                            .pr_2()
+                            .gap_1()
+                            .text_sm()
+                            .when(is_active, |d| d.bg(sel))
+                            .hover(|s| s.bg(hover))
+                            .when(r.entry.ignored, |d| d.text_color(muted))
+                            .child(chevron)
+                            .child(
+                                gpui_kit::component::Icon::new(if r.entry.is_dir { IconName::Folder } else { IconName::File })
+                                    .xsmall()
+                                    .text_color(muted),
+                            )
+                            .child(div().overflow_hidden().whitespace_nowrap().child(r.entry.name.clone()))
+                            .on_click(cx.listener(move |this, _, window, cx| this.click_row(i, window, cx)))
+                            .into_any_element()
+                    })
+                    .collect()
+            }),
+        )
+        .flex_1();
+        Some(
+            v_flex()
+                .size_full()
+                .bg(cx.theme().sidebar)
+                .border_r_1()
+                .border_color(cx.theme().border)
+                .child(header)
+                .child(list)
+                .into_any_element(),
+        )
+    }
+
+    // ---------------------------------------------------------------------
+    // Quick Open
+
+    /// ⌘P: files of the open folder (or the open tabs and recent files).
+    pub fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.sidebar.root.clone();
+        self.quick.open = true;
+        self.quick.selected = 0;
+        let input = self.quick.input.clone();
+        input.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+            i.focus(window, cx);
+        });
+        match root {
+            Some(root) => {
+                self.quick.loading = true;
+                let r = root.clone();
+                let task = cx.background_executor().spawn(async move {
+                    let mut files = folder::walk(&r, "", &AtomicBool::new(false)).unwrap_or_default();
+                    files.truncate(QUICK_MAX_FILES);
+                    files
+                });
+                self.quick._task = Some(cx.spawn(async move |this, cx| {
+                    let files = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.quick.labels = files.iter().map(|p| label(Some(&root), p)).collect();
+                        this.quick.files = files;
+                        this.quick.loading = false;
+                        this.quick_filter(cx);
+                    });
+                }));
+            }
+            None => {
+                let mut files: Vec<PathBuf> = self.docs.iter().filter_map(|d| d.path.clone()).collect();
+                for p in self.recent.paths() {
+                    if p.is_file() && !files.contains(p) {
+                        files.push(p.clone());
+                    }
+                }
+                self.quick.labels = files.iter().map(|p| label(None, p)).collect();
+                self.quick.files = files;
+                self.quick_filter(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Screenshots: Quick Open with `q` typed, files listed synchronously.
+    #[cfg(debug_assertions)]
+    pub(super) fn debug_quick_open(&mut self, q: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.sidebar.root.clone() else { return };
+        self.open_quick_open(window, cx);
+        let files = folder::walk(&root, "", &AtomicBool::new(false)).unwrap_or_default();
+        self.quick.labels = files.iter().map(|p| label(Some(&root), p)).collect();
+        self.quick.files = files;
+        self.quick.loading = false;
+        self.quick._task = None;
+        let input = self.quick.input.clone();
+        input.update(cx, |i, cx| i.set_value(q.to_string(), window, cx));
+        self.quick_filter(cx);
+    }
+
+    pub(super) fn close_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick.open = false;
+        self.quick._task = None;
+        self.quick_hovered = false;
+        if let Some(doc) = self.docs.get(self.active) {
+            let f = doc.editor.focus_handle(cx);
+            f.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn quick_filter(&mut self, cx: &mut Context<Self>) {
+        let q = self.quick.input.read(cx).value().to_string();
+        self.quick.results = if q.trim().is_empty() {
+            (0..self.quick.files.len().min(QUICK_LIMIT)).map(|i| (i, Vec::new())).collect()
+        } else {
+            fuzzy::rank(&q, self.quick.labels.iter().map(String::as_str), QUICK_LIMIT)
+        };
+        self.quick.selected = 0;
+        cx.notify();
+    }
+
+    fn quick_accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pick = self.quick.results.get(self.quick.selected).and_then(|(i, _)| self.quick.files.get(*i)).cloned();
+        self.close_quick_open(window, cx);
+        if let Some(p) = pick {
+            self.open_path(p, window, cx);
+        }
+    }
+
+    /// Up/Down move through the results (before the input sees them).
+    pub(super) fn quick_intercept(&mut self, ev: &KeystrokeEvent, cx: &mut Context<Self>) -> bool {
+        if !self.quick.open {
+            return false;
+        }
+        let n = self.quick.results.len();
+        let k = &ev.keystroke;
+        let down = k.key == "down" || (k.modifiers.control && k.key == "n");
+        let up = k.key == "up" || (k.modifiers.control && k.key == "p");
+        if n == 0 || !(up || down) {
+            return false;
+        }
+        self.quick.selected = if down { (self.quick.selected + 1) % n } else { (self.quick.selected + n - 1) % n };
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    pub(super) fn render_quick_open(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.quick.open {
+            return None;
+        }
+        let q = &self.quick;
+        let (muted, sel, hl) = (cx.theme().muted_foreground, cx.theme().list_active, cx.theme().primary);
+        let mut list = v_flex().py_1();
+        if q.loading {
+            list = list.child(div().px_3().py_1().text_sm().text_color(muted).child(tr("正在列出文件…", "Listing files…")));
+        } else if q.results.is_empty() {
+            list = list.child(div().px_3().py_1().text_sm().text_color(muted).child(tr("没有匹配的文件", "No matching files")));
+        }
+        for (row, (i, idx)) in q.results.iter().enumerate().take(14) {
+            let label = &q.labels[*i];
+            let name_at = label.rfind('/').map_or(0, |p| p + 1);
+            // Matched characters in bold.
+            let mut runs: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+            let offsets: Vec<usize> = label.char_indices().map(|(b, _)| b).collect();
+            for &ci in idx {
+                if let Some(&b) = offsets.get(ci) {
+                    let len = label[b..].chars().next().map_or(1, char::len_utf8);
+                    runs.push((b..b + len, HighlightStyle { color: Some(hl), font_weight: Some(FontWeight::BOLD), ..Default::default() }));
+                }
+            }
+            let (name_runs, dir_runs): (Vec<_>, Vec<_>) = runs.into_iter().partition(|(r, _)| r.start >= name_at);
+            let name_runs: Vec<_> = name_runs.into_iter().map(|(r, s)| (r.start - name_at..r.end - name_at, s)).collect();
+            let dir = label[..name_at].trim_end_matches('/').to_string();
+            list = list.child(
+                h_flex()
+                    .id(("quick-row", row))
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .text_sm()
+                    .when(row == q.selected, |d| d.bg(sel))
+                    .child(StyledText::new(label[name_at..].to_string()).with_highlights(name_runs))
+                    .child(div().text_xs().text_color(muted).overflow_hidden().whitespace_nowrap().child(StyledText::new(dir).with_highlights(dir_runs)))
+                    .on_hover(cx.listener(|this, h: &bool, _, _| this.quick_hovered = *h))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.quick.selected = row;
+                        this.quick_accept(window, cx);
+                    })),
+            );
+        }
+        Some(
+            div()
+                .absolute()
+                .top(px(48.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    v_flex()
+                        .w(px(620.))
+                        .max_w(relative(0.9))
+                        .bg(cx.theme().popover)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded_md()
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .child(div().p_2().child(Input::new(&q.input)))
+                        .child(list),
+                )
+                .into_any_element(),
+        )
+    }
+}

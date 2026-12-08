@@ -62,7 +62,7 @@ and notarized on macOS. MIT licensed.
 
 ### Also
 
-Tabs · find & replace with regular expressions (`$1` groups), every match
+Tabs · open a folder (file tree, ⌘P) · find & replace with regular expressions (`$1` groups), every match
 highlighted · column selection and multiple cursors · Vim mode · compare files ·
 Git/SVN change marks · find in folder · convert a folder to UTF-8 · recent files · go to line · syntax highlighting for ~200 languages ·
 word wrap · zoom · light/dark mode following the system · drag & drop ·
@@ -109,6 +109,7 @@ Ctrl instead of ⌘ on Windows and Linux.
 | | |
 |---|---|
 | New / Open / Save / Save As | ⌘N / ⌘O / ⌘S / ⇧⌘S |
+| Open folder / Go to file / Sidebar | ⇧⌘O / ⌘P / ⌘B |
 | Close tab / next / previous | ⌘W / ⌃Tab / ⌃⇧Tab |
 | Find / Replace | ⌘F / ⌥⌘F (Ctrl+F / Ctrl+H) |
 | Find in folder | ⇧⌘F (Ctrl+Shift+F) |
@@ -130,6 +131,11 @@ branch, and its menu compares with the last commit or tells who last changed
 the current line. Uses the `git` / `svn` you have installed; Mojipad never
 commits or changes your repository.
 
+**Open a folder** (File → Open Folder, drag a folder onto the window,
+`mojipad .`, or "Open With" on a folder): a file tree in a resizable sidebar,
+`.gitignore`d files dimmed, ⌘P to jump to any file by a few letters of its
+name. The folder comes back after a restart.
+
 **Folder tools** (File menu):
 - *Find in Folder* (⇧⌘F) searches every text file in a folder **whatever its
   encoding**: a GBK or Shift_JIS file is found just like a UTF-8 one. Plain
@@ -150,7 +156,7 @@ the BOM, convert line endings.
 
 ## Status
 
-Version 0.2. Planned next:
+Version 0.3. Planned next:
 - **Large files:** files over 1 GB (today's limit) opened instantly.
 
 Not planned: plugins, LSP/IDE features, AI, Markdown preview.

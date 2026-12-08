@@ -17,6 +17,14 @@ use crate::encoding::{LineEnding, TextEncoding};
 pub struct Session {
     pub tabs: Vec<SessionTab>,
     pub active: usize,
+    /// The folder open in the sidebar.
+    #[serde(default)]
+    pub folder: Option<PathBuf>,
+    /// Its expanded subfolders.
+    #[serde(default)]
+    pub expanded: Vec<PathBuf>,
+    #[serde(default)]
+    pub sidebar_hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -143,7 +151,7 @@ mod tests {
 
         store.save_buffer(1, "未保存的内容").unwrap();
         store.save_buffer(2, "stale").unwrap();
-        let s = Session { tabs: vec![tab(1, true), tab(3, false)], active: 1 };
+        let s = Session { tabs: vec![tab(1, true), tab(3, false)], active: 1, ..Default::default() };
         store.save_index(&s).unwrap();
 
         assert_eq!(store.load().unwrap(), s);
