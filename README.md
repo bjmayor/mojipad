@@ -150,7 +150,7 @@ the BOM, convert line endings.
 
 ## Status
 
-Version 0.1 — the everyday editor is done. Planned next:
+Version 0.2. Planned next:
 - **Large files:** files over 1 GB (today's limit) opened instantly.
 
 Not planned: plugins, LSP/IDE features, AI, Markdown preview.
