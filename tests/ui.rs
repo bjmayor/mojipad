@@ -311,3 +311,125 @@ async fn recent_files_menu(cx: &mut TestAppContext) {
     cx.update(|cx| assert_eq!(again.read(cx).recent_files(), vec![b.clone()]));
     let _ = handle;
 }
+
+async fn open_vim(cx: &mut TestAppContext, name: &str, content: &str) -> (AnyWindowHandle, Entity<Workspace>, PathBuf) {
+    let dir = scratch(name);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"vim_mode": true}"#).unwrap();
+    let file = dir.join("v.txt");
+    std::fs::write(&file, content).unwrap();
+    let (h, v) = open(cx, &data, vec![file.clone()]).await;
+    (h, v, file)
+}
+
+fn keys(cx: &mut TestAppContext, h: AnyWindowHandle, keys: &[&str]) {
+    cx.update_window(h, |_, window, cx| {
+        for k in keys {
+            window.press(k, cx);
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn vim_normal_mode_edits(cx: &mut TestAppContext) {
+    let (h, view, file) = open_vim(cx, "vim", "first line\nsecond line\nthird\n").await;
+    let text = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).tabs(cx)[0].text.clone());
+
+    // Letters are commands, not text.
+    keys(cx, h, &["j", "d", "d"]);
+    assert_eq!(text(cx), "first line\nthird\n");
+    keys(cx, h, &["u"]);
+    assert_eq!(text(cx), "first line\nsecond line\nthird\n", "undo");
+
+    // ciw + typing + Esc, then . repeats on the next word.
+    keys(cx, h, &["g", "g", "c", "i", "w", "o", "n", "e", "escape", "w", "."]);
+    assert_eq!(text(cx), "one one\nsecond line\nthird\n");
+
+    // Visual line + yank + put.
+    keys(cx, h, &["shift-v", "y", "shift-g", "p"]);
+    assert_eq!(text(cx), "one one\nsecond line\nthird\n\none one");
+
+    // :%s with a Vim regex, then :w saves.
+    keys(cx, h, &[":"]);
+    cx.update_window(h, |_, window, cx| {
+        window.input(r"%s/\(one\) one/\1/", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    assert_eq!(text(cx), "one\nsecond line\nthird\n\none");
+    keys(cx, h, &[":"]);
+    cx.update_window(h, |_, window, cx| {
+        window.input("w", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\nsecond line\nthird\n\none");
+}
+
+#[gpui_kit::test]
+async fn vim_insert_mode_types_and_esc_returns(cx: &mut TestAppContext) {
+    let (h, view, _) = open_vim(cx, "vim-insert", "ab\n").await;
+    keys(cx, h, &["shift-a"]);
+    cx.update_window(h, |_, window, cx| window.input("cd", cx)).unwrap();
+    keys(cx, h, &["escape", "x", "o"]);
+    cx.update_window(h, |_, window, cx| window.input("中文", cx)).unwrap();
+    keys(cx, h, &["escape"]);
+    cx.update(|cx| assert_eq!(view.read(cx).tabs(cx)[0].text, "abc\n中文\n"));
+}
+
+#[gpui_kit::test]
+async fn compare_two_tabs(cx: &mut TestAppContext) {
+    let dir = scratch("compare");
+    let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&a, "one\ntwo\nthree\nfour\n").unwrap();
+    std::fs::write(&b, "one\nTWO\nthree\nfour\nfive\n").unwrap();
+    let data = dir.join("data");
+    let (h, view) = open(cx, &data, vec![a.clone(), b.clone()]).await;
+    cx.update_window(h, |_, window, cx| {
+        view.update(cx, |w, cx| w.compare_with(mojipad::workspace::CompareTarget::Tab(0), window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let w = view.read(cx);
+        assert_eq!(w.compare_changes(), Some(2));
+        let tabs = w.tabs(cx);
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs[2].title, "b.txt ↔ a.txt");
+        assert!(tabs[2].read_only);
+    });
+    // Not saved, not restored.
+    cx.update_window(h, |_, window, cx| window.press("secondary-s", cx)).unwrap();
+    cx.update(|cx| view.update(cx, |w, cx| w.persist_now(cx)));
+    let (_, again) = open(cx, &data, vec![]).await;
+    cx.update(|cx| assert_eq!(again.read(cx).tabs(cx).len(), 2));
+}
+
+#[gpui_kit::test]
+async fn git_branch_and_compare_with_last_commit(cx: &mut TestAppContext) {
+    let Some(git) = mojipad_core::vcs::tool("git") else { return };
+    let dir = scratch("git");
+    let run = |args: &[&str]| {
+        let ok = std::process::Command::new(&git).args(args).current_dir(&dir).output().unwrap().status.success();
+        assert!(ok, "git {args:?}");
+    };
+    run(&["init", "-q", "-b", "trunk"]);
+    run(&["config", "user.name", "T"]);
+    run(&["config", "user.email", "t@example.com"]);
+    let file = dir.join("code.txt");
+    std::fs::write(&file, "alpha\nbeta\n").unwrap();
+    run(&["add", "code.txt"]);
+    run(&["commit", "-q", "-m", "init"]);
+    std::fs::write(&file, "alpha\nBETA\ngamma\n").unwrap();
+
+    let (h, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(view.read(cx).vcs_branch().as_deref(), Some("trunk")));
+    cx.update_window(h, |_, window, cx| {
+        view.update(cx, |w, cx| w.compare_with(mojipad::workspace::CompareTarget::LastCommit, window, cx));
+    })
+    .unwrap();
+    cx.update(|cx| assert_eq!(view.read(cx).compare_changes(), Some(1)));
+}

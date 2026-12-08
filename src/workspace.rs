@@ -27,7 +27,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::*;
 
+mod compare;
 mod find;
+mod vcs;
+mod vim;
+pub use compare::CompareTarget;
 use find::{FindBar, FindOption, Marks};
 use crate::i18n::{LOCALE, tr};
 
@@ -43,11 +47,12 @@ struct Settings {
     soft_wrap: bool,
     line_numbers: bool,
     font_size: f32,
+    vim_mode: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { soft_wrap: false, line_numbers: true, font_size: DEFAULT_FONT_SIZE }
+        Self { soft_wrap: false, line_numbers: true, font_size: DEFAULT_FONT_SIZE, vim_mode: false }
     }
 }
 
@@ -56,6 +61,8 @@ impl Default for Settings {
 enum ReadOnly {
     Binary,
     DecodeErrors,
+    /// A compare tab.
+    Compare,
 }
 
 impl ReadOnly {
@@ -69,6 +76,7 @@ impl ReadOnly {
                 "有些字节不符合当前编码，已以只读方式打开，避免保存时丢失数据。可在右下角换一种编码重新打开。",
                 "Some bytes are invalid in this encoding. Opened read-only so no data is lost on save. Try reopening with another encoding (bottom right).",
             ),
+            ReadOnly::Compare => tr("对比视图不能编辑或保存。", "A comparison can't be edited or saved."),
         }
     }
 }
@@ -115,11 +123,23 @@ struct Doc {
     lost_text: bool,
     /// Search highlights, created when first searched.
     find_marks: Option<Marks>,
+    /// Tab title instead of the file name (compare tabs).
+    custom_title: Option<String>,
+    compare: Option<compare::Compare>,
+    vcs: Option<vcs::VcsInfo>,
+    vcs_marks: Option<gpui_kit::component::input::GutterDecorationCollection>,
+    vcs_task: Option<Task<()>>,
+    /// Vim block cursor.
+    vim_block: Option<gpui_kit::component::input::RangeDecorationCollection>,
+    vim_block_at: Option<std::ops::Range<usize>>,
     _sub: Subscription,
 }
 
 impl Doc {
     fn title(&self) -> String {
+        if let Some(t) = &self.custom_title {
+            return t.clone();
+        }
         match &self.path {
             Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             None => format!("{} {}", tr("未命名", "Untitled"), self.untitled_no),
@@ -207,6 +227,11 @@ pub struct Workspace {
     memory: EncodingMemory,
     recent: RecentFiles,
     find: FindBar,
+    vim: mojipad_core::vim::Vim,
+    /// The document vim state belongs to (reset on tab switch).
+    vim_doc: u64,
+    cmdline: Entity<InputState>,
+    cmdline_open: bool,
     persist_task: Option<Task<()>>,
     go_to_line: Entity<InputState>,
     focus: FocusHandle,
@@ -327,6 +352,11 @@ impl Workspace {
         let recent = RecentFiles::load(dir.join("recent.json"));
         crate::actions::set_menus(cx, recent.paths());
         let find = FindBar::new(window, cx);
+        let (cmdline, cmdline_sub) = Self::new_cmdline(window, cx);
+        let weak = cx.weak_entity();
+        let intercept = cx.intercept_keystrokes(move |ev, window, cx| {
+            let _ = weak.update(cx, |this, cx| this.vim_intercept(ev, window, cx));
+        });
         let mut this = Self {
             docs: Vec::new(),
             active: 0,
@@ -338,11 +368,17 @@ impl Workspace {
             memory: EncodingMemory::load(memory_file),
             recent,
             find,
+            vim: mojipad_core::vim::Vim::new(),
+            vim_doc: 0,
+            cmdline,
+            cmdline_open: false,
             persist_task: None,
             go_to_line,
             focus,
             _subs: subs,
         };
+        this._subs.push(cmdline_sub);
+        this._subs.push(intercept);
         this.restore_session(window, cx);
         for p in initial {
             this.open_path(p, window, cx);
@@ -356,6 +392,15 @@ impl Workspace {
         #[cfg(debug_assertions)]
         if let Ok(q) = std::env::var("MOJIPAD_DEBUG_FIND") {
             cx.defer_in(window, move |this, window, cx| this.debug_find(&q, window, cx));
+        }
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MOJIPAD_DEBUG_COMPARE").is_some()
+            && let Some(doc) = this.docs.get_mut(this.active)
+            && let Some(st) = doc.path.as_deref().and_then(mojipad_core::vcs::status)
+        {
+            let base = st.base.map(|b| mojipad_core::diff::normalize_newlines(&String::from_utf8_lossy(&b)));
+            doc.vcs = Some(vcs::VcsInfo { kind: st.kind, branch: st.branch, base });
+            cx.defer_in(window, |this, window, cx| this.compare_with(CompareTarget::LastCommit, window, cx));
         }
         this
     }
@@ -383,6 +428,11 @@ impl Workspace {
     /// The selected text in the active tab.
     pub fn selected_text(&self, cx: &App) -> String {
         self.docs.get(self.active).map(|d| d.editor.read(cx).selected_text().to_string()).unwrap_or_default()
+    }
+
+    /// Branch of the active document's Git/SVN working copy, once known.
+    pub fn vcs_branch(&self) -> Option<String> {
+        self.docs.get(self.active)?.vcs.as_ref()?.branch.clone()
     }
 
     pub fn active_index(&self) -> usize {
@@ -430,6 +480,7 @@ impl Workspace {
                 if this.docs.get(this.active).is_some_and(|d| d.id == id) {
                     this.find_doc_changed(cx);
                 }
+                this.schedule_vcs_marks(id, cx);
             }
             cx.notify();
         });
@@ -453,6 +504,13 @@ impl Workspace {
             repair: di.repair,
             lost_text: di.lost_text,
             find_marks: None,
+            custom_title: None,
+            compare: None,
+            vcs: None,
+            vcs_marks: None,
+            vcs_task: None,
+            vim_block: None,
+            vim_block_at: None,
             _sub: sub,
         });
         self.docs.len() - 1
@@ -491,6 +549,8 @@ impl Workspace {
                     d.path.is_none() && !d.dirty && d.editor.read(cx).text().len() == 0
                 };
                 let ix = self.add_doc(DocInit::from_loaded(path, l), window, cx);
+                let id = self.docs[ix].id;
+                self.refresh_vcs(id, cx);
                 if replace {
                     self.docs.remove(0);
                     self.active = ix - 1;
@@ -525,6 +585,10 @@ impl Workspace {
         let focus = doc.editor.focus_handle(cx);
         if !self.find.open {
             window.defer(cx, move |window, cx| focus.focus(window, cx));
+        }
+        if doc.id != self.vim_doc {
+            self.vim_doc = doc.id;
+            self.vim.reset();
         }
         self.find_doc_changed(cx);
         cx.notify();
@@ -601,6 +665,9 @@ impl Workspace {
         let doc = &self.docs[ix];
         // Writing back a binary file or one with undecodable bytes would
         // corrupt it; only after "Edit Anyway" is that the user's call.
+        if doc.readonly == Some(ReadOnly::Compare) {
+            return self.notify_error(ReadOnly::Compare.message(), window, cx);
+        }
         if doc.readonly.is_some() {
             self.notify_error(
                 tr(
@@ -663,6 +730,7 @@ impl Workspace {
                 if path_changed && let Some(lang) = language_for(doc.path.as_deref(), text.len()) {
                     doc.editor.update(cx, |e, cx| e.set_highlighter(lang, cx));
                 }
+                self.refresh_vcs(id, cx);
                 if close_after {
                     self.remove_tab(id, window, cx);
                 } else {
@@ -855,6 +923,11 @@ impl Workspace {
     // Disk changes
 
     fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Commits happen elsewhere: refresh the change marks too.
+        let ids: Vec<u64> = self.docs.iter().filter(|d| d.path.is_some()).map(|d| d.id).collect();
+        for id in ids {
+            self.refresh_vcs(id, cx);
+        }
         for ix in 0..self.docs.len() {
             let doc = &self.docs[ix];
             let (Some(path), Some(old)) = (doc.path.clone(), doc.stamp) else { continue };
@@ -896,6 +969,8 @@ impl Workspace {
             e.set_value(text, window, cx);
             e.set_cursor_position(cursor, window, cx);
         });
+        let id = doc.id;
+        self.schedule_vcs_marks(id, cx);
         self.schedule_persist(cx);
     }
 
@@ -947,7 +1022,7 @@ impl Workspace {
         let mut buffers = Vec::new();
         for d in &mut self.docs {
             let ed = d.editor.read(cx);
-            if d.path.is_none() && !d.dirty && ed.text().len() == 0 {
+            if d.compare.is_some() || (d.path.is_none() && !d.dirty && ed.text().len() == 0) {
                 continue;
             }
             if d.dirty && d.persisted != d.version {
@@ -1015,10 +1090,15 @@ impl Workspace {
     fn update_all_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.settings.clone();
         for d in &self.docs {
+            // A comparison stays unwrapped so its lines line up.
+            let wrap = s.soft_wrap && d.compare.is_none();
             d.editor.update(cx, |e, cx| {
-                e.set_soft_wrap(s.soft_wrap, window, cx);
+                e.set_soft_wrap(wrap, window, cx);
                 e.set_line_number(s.line_numbers, window, cx);
             });
+            if let Some(c) = &d.compare {
+                c.left.update(cx, |e, cx| e.set_line_number(s.line_numbers, window, cx));
+            }
         }
         cx.notify();
     }
@@ -1151,7 +1231,9 @@ impl Workspace {
     }
 
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find.open {
+        if self.cmdline_open {
+            self.close_cmdline(window, cx);
+        } else if self.find.open {
             self.close_find(window, cx);
         } else {
             cx.propagate();
@@ -1317,6 +1399,9 @@ impl Workspace {
     }
 
     fn render_banner(&self, doc: &Doc, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if doc.compare.is_some() {
+            return None;
+        }
         let (msg, button): (&str, Option<(&str, u8)>) = if let Some(r) = doc.readonly {
             (r.message(), Some((tr("仍要编辑", "Edit Anyway"), 0)))
         } else if doc.changed_on_disk {
@@ -1401,7 +1486,10 @@ impl Workspace {
             .path
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| tr("未保存的新文件", "New file").to_string());
+            .unwrap_or_else(|| {
+                if doc.compare.is_some() { tr("比较（只读）", "Comparison (read-only)") } else { tr("未保存的新文件", "New file") }
+                    .to_string()
+            });
         let lang = ed.language_name();
         let _ = window;
 
@@ -1485,7 +1573,39 @@ impl Workspace {
                 }
             });
 
+        let vim_label = self.vim_status().map(|m| {
+            div().px_1().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().primary).child(m)
+        });
+        let vcs_btn = doc.vcs.as_ref().map(|v| {
+            let view = view.clone();
+            let committed = v.base.is_some();
+            let base = v.base_label();
+            let kind = v.kind.name();
+            Button::new("vcs")
+                .ghost()
+                .xsmall()
+                .label(v.label())
+                .tooltip(format!("{kind}{}", tr("：查看改动", ": changes")))
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu: PopupMenu, window, _| {
+                    let mut menu = menu;
+                    if committed {
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("{}（{base}）", tr("与上次提交比较", "Compare with Last Commit")))
+                                .on_click(window.listener_for(&view, |this, _, window, cx| {
+                                    this.compare_with(CompareTarget::LastCommit, window, cx)
+                                })),
+                        );
+                    } else {
+                        menu = menu.label(tr("这个文件还没有提交过", "Not committed yet"));
+                    }
+                    menu.item(
+                        PopupMenuItem::new(tr("这一行最后是谁改的", "Who Changed This Line"))
+                            .on_click(window.listener_for(&view, |this, _, window, cx| this.blame_current_line(window, cx))),
+                    )
+                })
+        });
         StatusBar::new()
+            .when_some(vim_label, |bar, l| bar.left(l))
             .left(div().text_xs().text_color(cx.theme().muted_foreground).child(path_label))
             .right(
                 Button::new("cursor")
@@ -1501,6 +1621,7 @@ impl Workspace {
                     language_label(&lang)
                 },
             ))
+            .when_some(vcs_btn, |bar, b| bar.right(b))
             .right(eol_btn)
             .right(encoding_btn)
             .into_any_element()
@@ -1562,20 +1683,30 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_vim_cursor(cx);
+        self.sync_compare_scroll(cx);
         let active = self.active.min(self.docs.len().saturating_sub(1));
         let font_size = px(self.settings.font_size);
         let mono = cx.theme().mono_font_family.clone();
         let doc = &self.docs[active];
         let banner = self.render_banner(doc, cx);
         let find_bar = self.render_find_bar(cx);
+        let cmdline = self.render_cmdline(cx);
         let status = self.render_status(doc, window, cx);
         let editor = Editor::new(&doc.editor)
             .bordered(false)
             .p_0()
             .h(relative(1.))
             .readonly(doc.readonly.is_some())
-            .font_family(mono)
-            .text_size(font_size);
+            .font_family(mono.clone())
+            .text_size(font_size)
+            .into_any_element();
+        let doc_id = doc.id;
+        let body = if doc.compare.is_some() {
+            self.render_compare(editor, (mono, font_size), cx).unwrap_or_else(|| div().into_any_element())
+        } else {
+            editor
+        };
 
         v_flex()
             .id("workspace")
@@ -1602,6 +1733,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleFindCase, w, cx| this.toggle_find_option(FindOption::CaseSensitive, w, cx)))
             .on_action(cx.listener(|this, _: &ToggleFindWord, w, cx| this.toggle_find_option(FindOption::WholeWord, w, cx)))
             .on_action(cx.listener(|this, _: &ToggleFindRegex, w, cx| this.toggle_find_option(FindOption::Regex, w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleVimMode, w, cx| this.toggle_vim(w, cx)))
+            .on_action(cx.listener(|this, _: &CompareWith, w, cx| this.open_compare_picker(w, cx)))
+            .on_action(cx.listener(|this, _: &BlameLine, w, cx| this.blame_current_line(w, cx)))
             .on_action(cx.listener(Self::on_open_recent))
             .on_action(cx.listener(Self::on_clear_recent))
             .on_action(cx.listener(Self::on_toggle_wrap))
@@ -1623,7 +1757,8 @@ impl Render for Workspace {
             .child(self.render_tabs(cx))
             .children(banner)
             .children(find_bar)
-            .child(div().id(("doc", doc.id)).flex_1().min_h_0().child(editor))
+            .child(div().id(("doc", doc_id)).flex_1().min_h_0().child(body))
+            .children(cmdline)
             .child(status)
     }
 }

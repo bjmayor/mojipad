@@ -46,7 +46,7 @@ pub(super) struct FindBar {
     replace: bool,
     query: Entity<InputState>,
     replacement: Entity<InputState>,
-    regex: bool,
+    pub(super) regex: bool,
     case_sensitive: bool,
     whole_word: bool,
     finder: Option<Finder>,
@@ -146,6 +146,15 @@ impl Workspace {
         self.find.query.update(cx, |i, cx| i.set_value(q.to_string(), window, cx));
         self.find.replacement.update(cx, |i, cx| i.set_value(rep.to_string(), window, cx));
         self.refresh_find(true, window, cx);
+    }
+
+    /// Vim `*` / `#`: search for a whole word, case-sensitively.
+    pub(super) fn search_word(&mut self, word: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.regex = false;
+        self.find.whole_word = true;
+        self.find.case_sensitive = true;
+        self.find.query.update(cx, |q, cx| q.set_value(word.to_string(), window, cx));
+        self.refresh_find(false, window, cx);
     }
 
     pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {

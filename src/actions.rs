@@ -31,6 +31,9 @@ actions!(
         ToggleFindWord,
         ToggleFindRegex,
         ClearRecent,
+        ToggleVimMode,
+        CompareWith,
+        BlameLine,
         About,
         Hide,
         HideOthers,
@@ -147,6 +150,7 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
         MenuItem::action(tr("保存", "Save"), SaveFile),
         MenuItem::action(tr("另存为…", "Save As…"), SaveFileAs),
         MenuItem::action(tr("从磁盘重新载入", "Reload from Disk"), ReloadFromDisk),
+        MenuItem::action(tr("比较…", "Compare With…"), CompareWith),
         MenuItem::separator(),
         MenuItem::action(tr("关闭标签页", "Close Tab"), CloseTab),
     ];
@@ -175,6 +179,7 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
     menus.push(Menu::new(tr("显示", "View")).items([
         MenuItem::action(tr("自动换行", "Word Wrap"), ToggleSoftWrap),
         MenuItem::action(tr("行号", "Line Numbers"), ToggleLineNumbers),
+        MenuItem::action(tr("Vim 模式", "Vim Mode"), ToggleVimMode),
         MenuItem::separator(),
         MenuItem::action(tr("放大", "Zoom In"), ZoomIn),
         MenuItem::action(tr("缩小", "Zoom Out"), ZoomOut),

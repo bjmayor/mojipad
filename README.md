@@ -63,7 +63,8 @@ and notarized on macOS. MIT licensed.
 ### Also
 
 Tabs · find & replace with regular expressions (`$1` groups), every match
-highlighted · column selection and multiple cursors · recent files · go to line · syntax highlighting for ~200 languages ·
+highlighted · column selection and multiple cursors · Vim mode · compare files ·
+Git/SVN change marks · recent files · go to line · syntax highlighting for ~200 languages ·
 word wrap · zoom · light/dark mode following the system · drag & drop ·
 "Open With" integration · English and Chinese UI · encoding declared in the
 file (`<meta charset>`, `# coding:`) respected.
@@ -117,6 +118,23 @@ Ctrl instead of ⌘ on Windows and Linux.
 | Word wrap | ⌥Z |
 | Zoom in / out / reset | ⌘= / ⌘- / ⌘0 |
 
+**Compare files** (File → Compare With…): the current tab against the version
+saved on disk, the last Git/SVN commit, the clipboard, another tab or any file.
+Side by side, lines aligned, changed words highlighted, ↑/↓ to step through
+differences.
+
+**Git and SVN (read-only):** in a working copy, the gutter marks added,
+changed and deleted lines against the last commit, the status bar shows the
+branch, and its menu compares with the last commit or tells who last changed
+the current line. Uses the `git` / `svn` you have installed; Mojipad never
+commits or changes your repository.
+
+**Vim mode** (View → Vim Mode, off by default): normal, insert, visual and
+visual-line modes; motions (`hjkl w b e 0 ^ $ gg G f t % { }` …) with counts;
+operators `d c y > < gu gU` with text objects (`iw a" i( i{ ip` …); `x r J ~ p P
+u Ctrl-R .`; `/ ? n N * #`; `:w :q :wq :42 :%s/\(a\)/\1/g`. Yanks go to the
+system clipboard. Switch the input method to English in normal mode.
+
 The encoding and line-ending indicators at the bottom right are menus:
 reopen with another encoding, change the encoding used for saving, toggle
 the BOM, convert line endings.
@@ -125,7 +143,7 @@ the BOM, convert line endings.
 
 Version 0.1 — the everyday editor is done. Planned next:
 - **Large files:** files over 1 GB (today's limit) opened instantly.
-- **v1.1:** compare files, find in folder, batch-convert a folder to UTF-8.
+- **Next:** find in folder, batch-convert a folder to UTF-8.
 
 Not planned: plugins, LSP/IDE features, AI, Markdown preview.
 
