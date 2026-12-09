@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "mojipad"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 description = "Open any text file: instantly, never garbled, never lost"
@@ -27,6 +27,7 @@ anyhow = "1.0.105"
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", features = ["syntect", "test-support"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
 opt-level = 3

@@ -31,9 +31,11 @@ mod ai;
 mod appearance;
 mod code;
 mod compare;
+mod drawing;
 mod find;
 mod folder;
 mod lsp;
+mod preview;
 mod scm;
 mod sidebar;
 mod vcs;
@@ -170,6 +172,16 @@ struct Doc {
     vim_block_at: Option<std::ops::Range<usize>>,
     /// Merge conflict blocks in the text.
     conflicts: scm::DocConflicts,
+    /// Markdown, HTML, JSON … (from the file name).
+    kind: preview::Kind,
+    /// Text, preview or both.
+    view: preview::View,
+    scene: preview::SceneCache,
+    /// Zoom and pan of a drawing or mind map.
+    viewport: drawing::Viewport,
+    /// The matching tags at the caret.
+    tag_marks: Option<gpui_kit::component::input::RangeDecorationCollection>,
+    tag_at: Option<(u64, usize)>,
     _sub: Subscription,
 }
 
@@ -281,6 +293,8 @@ pub struct Workspace {
     lsp: lsp::LspState,
     scm: scm::Scm,
     ai: ai::Ai,
+    /// Archify is rendering.
+    archify_busy: bool,
     quick: sidebar::QuickOpen,
     /// The pointer is over a Quick Open result (don't close on blur).
     quick_hovered: bool,
@@ -413,7 +427,7 @@ impl Workspace {
         let weak = cx.weak_entity();
         let intercept = cx.intercept_keystrokes(move |ev, window, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if !this.quick_intercept(ev, cx) {
+                if !this.quick_intercept(ev, cx) && !this.markdown_intercept(ev, window, cx) {
                     this.vim_intercept(ev, window, cx)
                 }
             });
@@ -441,6 +455,7 @@ impl Workspace {
             lsp: Default::default(),
             scm,
             ai,
+            archify_busy: false,
             quick,
             quick_hovered: false,
             persist_task: None,
@@ -464,6 +479,10 @@ impl Workspace {
         // Screenshots: open the find bar with a query (debug builds only;
         // "re:" prefix = regex, "|" separates the replacement).
         // Screenshots: "scm", "history", "file-history" or "blame".
+        #[cfg(debug_assertions)]
+        if let Ok(what) = std::env::var("MOJIPAD_DEBUG_VIEW") {
+            cx.defer_in(window, move |this, _, cx| this.debug_view(&what, cx));
+        }
         #[cfg(debug_assertions)]
         if let Ok(what) = std::env::var("MOJIPAD_DEBUG_AI") {
             cx.defer_in(window, move |this, window, cx| this.ai_debug(&what, window, cx));
@@ -598,6 +617,7 @@ impl Workspace {
             0
         };
         let language = language_for(di.path.as_deref(), di.text.len());
+        let kind = preview::Kind::of(di.path.as_deref());
         let s = self.settings.clone();
         let text = di.text;
         let editor = cx.new(|cx| {
@@ -664,6 +684,12 @@ impl Workspace {
             vim_block: None,
             vim_block_at: None,
             conflicts: Default::default(),
+            kind: kind.clone(),
+            view: preview::View::initial(&kind),
+            scene: None,
+            viewport: Default::default(),
+            tag_marks: None,
+            tag_at: None,
             _sub: sub,
         });
         let ix = self.docs.len() - 1;
@@ -684,6 +710,14 @@ impl Workspace {
         }
         if path.is_dir() {
             self.open_folder(path, window, cx);
+            return;
+        }
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmind")) {
+            if let Some(ix) = self.docs.iter().position(|d| matches!(&d.panel, Some(folder::Panel::MindMap(m)) if m.path == path)) {
+                self.activate(ix, window, cx);
+            } else {
+                self.open_xmind(path, window, cx);
+            }
             return;
         }
         if let Ok(m) = std::fs::metadata(&path)
@@ -888,6 +922,9 @@ impl Workspace {
                 doc.dirty = false;
                 doc.changed_on_disk = false;
                 doc.mixed_eol = false;
+                if path_changed {
+                    doc.kind = preview::Kind::of(doc.path.as_deref());
+                }
                 if path_changed && let Some(lang) = language_for(doc.path.as_deref(), text.len()) {
                     doc.editor.update(cx, |e, cx| e.set_highlighter(lang, cx));
                 }
@@ -1906,7 +1943,10 @@ fn editor_menu(menu: gpui_kit::component::native_menu::NativeMenu, state: &Entit
         .separator()
         .menu(tr("解释", "Explain"), Box::new(AiExplain))
         .menu(tr("总结", "Summarize"), Box::new(AiSummarize));
-    menu.separator().submenu("AI", ai)
+    menu.separator()
+        .menu_with_disabled(tr("格式化文档", "Format Document"), !editable, Box::new(FormatDocument))
+        .separator()
+        .submenu("AI", ai)
 }
 
 impl Focusable for Workspace {
@@ -1923,7 +1963,10 @@ impl Render for Workspace {
             cx.defer_in(window, |this, window, cx| this.update_all_editors(window, cx));
         }
         self.sync_vim_cursor(cx);
+        self.sync_tag_match(cx);
         self.sync_compare_scroll(cx);
+        let preview_pane = self.render_preview(cx);
+        let doc_bar = self.render_doc_bar(cx);
         let active = self.active.min(self.docs.len().saturating_sub(1));
         let font_size = px(self.settings.font_size);
         let mono = cx.theme().mono_font_family.clone();
@@ -1950,6 +1993,15 @@ impl Render for Workspace {
             self.render_panel(cx).unwrap_or_else(|| div().into_any_element())
         } else if doc.compare.is_some() {
             self.render_compare(editor, (mono, font_size), cx).unwrap_or_else(|| div().into_any_element())
+        } else if let Some(p) = preview_pane {
+            if doc.view == preview::View::Split {
+                gpui_kit::component::resizable::h_resizable(("split", doc_id))
+                    .child(gpui_kit::component::resizable::resizable_panel().child(editor))
+                    .child(gpui_kit::component::resizable::resizable_panel().child(div().size_full().border_l_1().border_color(cx.theme().border).child(p)))
+                    .into_any_element()
+            } else {
+                p
+            }
         } else {
             editor
         };
@@ -1959,6 +2011,7 @@ impl Render for Workspace {
             .size_full()
             .child(tabs)
             .children(banner)
+            .children(doc_bar)
             .children(find_bar)
             .children(conflict_bar)
             .child(div().id(("doc", doc_id)).flex_1().min_h_0().child(body))
@@ -2041,6 +2094,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &AiSummarize, w, cx| this.ai_start(mojipad_core::ai::Task::Summarize, String::new(), w, cx)))
             .on_action(cx.listener(|this, _: &AiCommitMessage, w, cx| this.scm_ai_message(w, cx)))
             .on_action(cx.listener(|this, _: &AiSettings, w, cx| this.open_ai_settings(w, cx)))
+            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
+            .on_action(cx.listener(|this, _: &FormatDocument, w, cx| this.format_document(false, w, cx)))
+            .on_action(cx.listener(|this, _: &MinifyJson, w, cx| this.format_document(true, w, cx)))
+            .on_action(cx.listener(|this, _: &OpenInBrowser, w, cx| this.open_in_browser(w, cx)))
+            .on_action(cx.listener(|this, a: &OpenLink, w, cx| this.open_link(&a.url, w, cx)))
+            .on_action(cx.listener(|this, a: &ToggleTask, w, cx| this.toggle_task(a, w, cx)))
             .on_action(cx.listener(Self::on_open_recent))
             .on_action(cx.listener(Self::on_clear_recent))
             .on_action(cx.listener(Self::on_toggle_wrap))

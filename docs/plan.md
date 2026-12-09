@@ -259,3 +259,16 @@ Vim 模式在「显示」菜单打开，默认关闭。
 - 调试钩子 `MOJIPAD_DEBUG_AI=bar|diff|answer|settings`。
 - 右键菜单：`Editor::context_menu` 构建器（系统原生菜单），默认的剪切/拷贝/粘贴/全选 + 「AI」子菜单（只读文件里改写类禁用）。顺带 `gpui_kit::component::set_locale` 跟随界面语言，组件自带文字（剪切、搜索…）不再固定英文。
 - 未做：侧边栏对话、边打字边补全。
+
+## 预览、格式化和图（2026-12-10）
+
+用户要 Markdown 预览/编辑、JSON 美化、HTML 预览、标签配对、Excalidraw、XMind、Archify；图类选了只读预览，Archify 选了调用户自己装的 CLI。
+- `mojipad-core::format`：JSON 按 token 格式化（保持键序、数字原样、注释位置、最多保留一个空行，支持尾逗号），严格校验给出行列；压缩（有注释时拒绝）。HTML/XML 标签扫描（跳过注释、CDATA、`<?`、script/style 内容，HTML 空元素），`matching_tag`。Markdown：`markdown_enter`（列表/任务/引用续行，空项结束列表），`markdown_tables`（按显示宽度对齐，跳过代码块）。
+- `mojipad-core::diagram`：Excalidraw 场景解析（矩形/椭圆/菱形/线/箭头/手绘/文字/图片占位/框架，旋转、虚线、箭头样式）；XMind 读取（zip，content.json 或 XMind 8 的 content.xml），`layout` 左右平衡的脑图布局，`outline`；Archify：`archify_home`（ARCHIFY_HOME 或 ~/.agents|.claude|.codex|.cursor|.gemini/skills/archify）、类型来自 schemas/、`<名字>.<类型>.json` 识别、`node bin/archify.mjs render` 渲染到临时目录，错误只保留 Node 的 Error 消息。
+- 界面：`src/workspace/preview.rs`（Kind/View、文档上方的条：编辑/并排/预览、在浏览器打开、Archify 渲染；gpui-component TextView 渲染 Markdown/HTML，图片按文件目录解析，链接/任务勾选通过 action 回到工作区；格式化 ⇧⌥F、压缩 JSON；标签配对用 range decoration；Markdown 回车拦截，代码块内不拦）。`src/workspace/drawing.rs`（canvas + PathBuilder 画 Excalidraw 和脑图，拖动平移、⌘/Ctrl+滚轮缩放、适应窗口；XMind 标签页：画布切换、大纲、复制为 Markdown）。右键菜单加「格式化文档」。
+- 测试：核心 format 7 个、diagram 6 个（+ ignored `live_archify` 实测用户装的 Archify）；UI 测试 `previews_and_formatting`。截图检查了 Markdown 并排、HTML 并排、Excalidraw、XMind。
+- 未做：XML/HTML 美化（空白敏感，风险高）、Excalidraw 手绘风格和图片、XMind 编辑、Mermaid、预览和编辑器滚动同步、XMind 标签页不进会话恢复。
+
+## 替代 VS Code（用户 2026-12-10：VS Code 主要用 AI，偶尔看代码；三种 AI 都用）
+
+下一步路线（待用户确认顺序）：内置终端（跑 Claude Code / Codex CLI，外部改动的文件实时刷新）→ AI 对话侧栏（读项目、按确认改多个文件）→ 代码补全（FIM）→ 命令面板 ⇧⌘P、分屏。

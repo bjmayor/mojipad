@@ -1,6 +1,6 @@
 [package]
 name = "mojipad-core"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 description = "UI-independent core of Mojipad: encoding detection, buffers, search"
@@ -29,6 +29,8 @@ tree-sitter-java = "0.23.5"
 tree-sitter-c-sharp = "0.24.0"
 tree-sitter-ruby = "0.23.1"
 tree-sitter-php = "0.25.2"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+roxmltree = "0.21.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["apple-native"] }

@@ -1,6 +1,19 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.8 / 新功能 — previews, formatting and diagrams
+
+- **Markdown and HTML preview** (⇧⌘V): Edit, Split or Preview above the text. Tables, code blocks and local images render; ticking a task box in the preview updates the source. In Markdown, Enter continues a list and ends it on an empty item.
+  Markdown / HTML 预览（⇧⌘V）：编辑、并排、预览三种视图。表格、代码块、本地图片都能显示；在预览里勾选任务框会同步改原文。Markdown 里回车自动续写列表，空项回车结束列表。
+- **Format Document** (⇧⌥F, also in the right-click menu) for JSON: keeps key order, numbers and comments; errors point to the line and column. Plus Minify JSON.
+  格式化文档（⇧⌥F，右键菜单里也有）：JSON 美化，保留键顺序、数字原样和注释；出错时指出行列。另有压缩 JSON。
+- **Matching tags** highlighted in HTML and XML. **Open in Browser** for HTML.
+  HTML / XML 里高亮光标所在标签和它的配对标签；HTML 可在浏览器打开。
+- **Excalidraw and XMind viewers** (read-only): drag to pan, ⌘-scroll to zoom. XMind (new and XMind 8) opens as a mind map with sheets, an outline and Copy as Markdown.
+  Excalidraw 和 XMind 只读查看：拖动平移、⌘ + 滚轮缩放。XMind（新版和 XMind 8）显示为左右展开的思维导图，支持多画布、大纲视图、复制为 Markdown。
+- **Archify**: files named `name.<type>.json` get a Render button that runs your installed Archify and opens the result.
+  Archify：`名字.<类型>.json` 文件可一键调用你本机安装的 Archify 渲染并在浏览器打开。
+
 ### What's new in 0.7 / 新功能 — AI, with your own key
 
 - **AI on the selection** (⌘K, right-click → AI, or the AI menu): improve writing, fix spelling & grammar, make shorter, translate Chinese ⇄ English, explain, summarize, or type any instruction. The reply streams in under the editor; edits show what changed word by word, then Replace (undoable), Insert Below or Copy.

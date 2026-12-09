@@ -65,7 +65,7 @@ server). Signed and notarized on macOS. MIT licensed.
 
 Tabs · open a folder (file tree, ⌘P) · find & replace with regular expressions (`$1` groups), every match
 highlighted · column selection and multiple cursors · Vim mode · compare files ·
-Git/SVN source control · AI with your own key (DeepSeek, MiniMax, Claude …) · find in folder · convert a folder to UTF-8 · recent files · go to line · syntax highlighting for ~200 languages ·
+Markdown and HTML preview side by side · format JSON (comments kept) and Markdown tables · matching HTML/XML tags highlighted · Excalidraw and XMind viewer · Archify diagrams · Git/SVN source control · AI with your own key (DeepSeek, MiniMax, Claude …) · find in folder · convert a folder to UTF-8 · recent files · go to line · syntax highlighting for ~200 languages ·
 word wrap · zoom · light/dark mode following the system · drag & drop ·
 "Open With" integration · English and Chinese UI · encoding declared in the
 file (`<meta charset>`, `# coding:`) respected.
@@ -113,6 +113,8 @@ Ctrl instead of ⌘ on Windows and Linux.
 | Open folder / Go to file / Sidebar | ⇧⌘O / ⌘P / ⌘B |
 | Source Control / commit from the message box | ⌃⇧G / ⌘↩ |
 | Ask AI (on the selection) / accept the result | ⌘K / ⌘↩ |
+| Markdown / HTML preview beside the text | ⇧⌘V |
+| Format document (JSON, Markdown tables) | ⇧⌥F |
 | Definition / references / callers | F12 or ⌘-click / ⇧F12 / ⌥⇧H |
 | Symbol in file / in folder | ⌘R / ⌘T |
 | Back / forward | ⌃- / ⌃⇧- (Alt+← / Alt+→) |
@@ -164,6 +166,20 @@ installed):
   (or read from `DEEPSEEK_API_KEY`, `MINIMAX_API_KEY`, `ANTHROPIC_API_KEY`).
   Only the selection (or the document, or the diff) is sent, and only when
   you ask.
+
+**Previews and formats**:
+- *Markdown* and *HTML*: Edit / Split / Preview above the text (⇧⌘V);
+  tables, task lists (click to check them), code blocks, images next to the
+  file. Enter continues a list; Format Document aligns tables.
+- *JSON*: Format Document (⇧⌥F) keeps key order, numbers and comments
+  (JSONC), and points at the line of an error; Edit → Minify JSON.
+- *HTML/XML*: the tag at the caret and its partner are highlighted; Open in
+  Browser.
+- *Excalidraw* (`.excalidraw`) drawings and *XMind* (`.xmind`) mind maps
+  open as pictures you can pan and zoom; XMind also as an outline, copyable
+  as Markdown.
+- *Archify* diagrams (`name.workflow.json`, `.architecture.json` …): Render
+  and Open in Browser, with the Archify you installed.
 
 **Open a folder** (File → Open Folder, drag a folder onto the window,
 `mojipad .`, or "Open With" on a folder): a file tree in a resizable sidebar,
@@ -245,11 +261,13 @@ the BOM, convert line endings.
 
 ## Status
 
-Version 0.7. Planned next:
+Version 0.8. Planned next:
+- **Terminal:** a built-in terminal for CLI agents (Claude Code, Codex …), with
+  open files reloading as agents change them.
 - **Large files:** files over 1 GB (today's limit) opened instantly.
 
 
-Not planned: plugins, debugging/building/running code, Markdown preview.
+Not planned: plugins, debugging/building/running code.
 
 ## How it works
 

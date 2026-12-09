@@ -69,6 +69,10 @@ actions!(
         AiSummarize,
         AiCommitMessage,
         AiSettings,
+        TogglePreview,
+        FormatDocument,
+        MinifyJson,
+        OpenInBrowser,
         About,
         Hide,
         HideOthers,
@@ -83,6 +87,23 @@ actions!(
 #[action(namespace = mojipad, no_json)]
 pub struct OpenRecent {
     pub path: PathBuf,
+}
+
+/// Open a link clicked in a preview.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = mojipad, no_json)]
+pub struct OpenLink {
+    pub url: String,
+}
+
+/// Check or uncheck a Markdown task clicked in the preview (the `[ ]`
+/// marker's byte range in the source).
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = mojipad, no_json)]
+pub struct ToggleTask {
+    pub checked: bool,
+    pub start: usize,
+    pub end: usize,
 }
 
 /// Cmd on macOS, Ctrl elsewhere.
@@ -107,6 +128,10 @@ pub fn init(cx: &mut App) {
         // Also in the editor, over its own Ctrl+K (delete to line end).
         KeyBinding::new(k!("k"), AiAsk, None),
         KeyBinding::new(k!("k"), AiAsk, Some("Input")),
+        KeyBinding::new(k!("shift-v"), TogglePreview, None),
+        KeyBinding::new(k!("shift-v"), TogglePreview, Some("Input")),
+        KeyBinding::new("alt-shift-f", FormatDocument, None),
+        KeyBinding::new("alt-shift-f", FormatDocument, Some("Input")),
         // Code navigation.
         KeyBinding::new("f12", GoToDef, None),
         KeyBinding::new("shift-f12", FindReferences, None),
@@ -248,6 +273,9 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
         MenuItem::action(tr("查找上一个", "Find Previous"), FindPrevious),
         MenuItem::action(tr("跳转到行…", "Go to Line…"), GoToLine),
         MenuItem::separator(),
+        MenuItem::action(tr("格式化文档", "Format Document"), FormatDocument),
+        MenuItem::action(tr("压缩 JSON", "Minify JSON"), MinifyJson),
+        MenuItem::separator(),
         MenuItem::action(tr("修复乱码", "Repair Garbled Text"), RepairMojibake),
     ]));
     menus.push(Menu::new(tr("转到", "Go")).items([
@@ -298,6 +326,8 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
     ]));
     menus.push(Menu::new(tr("显示", "View")).items([
         MenuItem::action(tr("侧边栏", "Sidebar"), ToggleSidebar),
+        MenuItem::action(tr("预览（Markdown / HTML）", "Preview (Markdown / HTML)"), TogglePreview),
+        MenuItem::action(tr("在浏览器中打开", "Open in Browser"), OpenInBrowser),
         MenuItem::action(tr("自动换行", "Word Wrap"), ToggleSoftWrap),
         MenuItem::action(tr("行号", "Line Numbers"), ToggleLineNumbers),
         MenuItem::action(tr("Vim 模式", "Vim Mode"), ToggleVimMode),

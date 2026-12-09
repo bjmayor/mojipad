@@ -1113,3 +1113,60 @@ async fn ai_assist(cx: &mut TestAppContext) {
     let settings = std::fs::read_to_string(base_dir.join("data").join("settings.json")).unwrap_or_default();
     assert!(!settings.contains("good"));
 }
+
+#[gpui_kit::test]
+async fn previews_and_formatting(cx: &mut TestAppContext) {
+    let dir = scratch("preview");
+    let json = dir.join("a.json");
+    std::fs::write(&json, "{\"b\":1,\"a\":[1,2], \"s\": \"x\"}").unwrap();
+    let md = dir.join("n.md");
+    std::fs::write(&md, "- one").unwrap();
+    let xmind = dir.join("m.xmind");
+    {
+        use std::io::Write as _;
+        let f = std::fs::File::create(&xmind).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        z.start_file("content.json", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(br#"[{"title":"S","rootTopic":{"title":"Root","children":{"attached":[{"title":"Kid"}]}}}]"#).unwrap();
+        z.finish().unwrap();
+    }
+    let (h, view) = open(cx, &dir.join("data"), vec![json.clone()]).await;
+    let text = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).tabs(cx)[view.read(cx).active_index()].text.clone());
+
+    // Format Document (⇧⌥F), then minify.
+    cx.update_window(h, |_, window, cx| window.press("alt-shift-f", cx)).unwrap();
+    assert_eq!(text(cx), "{\n  \"b\": 1,\n  \"a\": [\n    1,\n    2\n  ],\n  \"s\": \"x\"\n}\n");
+    cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(mojipad::actions::MinifyJson), cx)).unwrap();
+    assert_eq!(text(cx), r#"{"b":1,"a":[1,2],"s":"x"}"#);
+    // Undo brings the formatted text back.
+    cx.update_window(h, |_, window, cx| window.press("secondary-z", cx)).unwrap();
+    assert!(text(cx).starts_with("{\n  \"b\""));
+
+    // Markdown: Enter continues the list, Enter on an empty item ends it.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(md.clone(), window, cx))).unwrap();
+    cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(5, cx)));
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert_eq!(text(cx), "- one\n- ");
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert_eq!(text(cx), "- one\n");
+    // A task checked in the preview.
+    cx.update_window(h, |_, window, cx| {
+        view.update(cx, |w, cx| w.set_cursor_offset(0, cx));
+        window.dispatch_action(Box::new(mojipad::actions::ToggleTask { checked: true, start: 0, end: 1 }), cx);
+    })
+    .unwrap();
+    assert_eq!(text(cx), "- one\n", "not a task marker: unchanged");
+    // ⇧⌘V shows the preview beside the text.
+    assert_eq!(cx.update(|cx| view.read(cx).active_view()), "edit");
+    cx.update_window(h, |_, window, cx| window.press("secondary-shift-v", cx)).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).active_view()), "split");
+    cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap();
+
+    // XMind opens as a mind map.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(xmind.clone(), window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).mind_map_outline()).as_deref(), Some("# Root\n- Kid\n"));
+    let tabs = cx.update(|cx| view.read(cx).tabs(cx).len());
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(xmind.clone(), window, cx))).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).tabs(cx).len()), tabs, "opened once");
+}
