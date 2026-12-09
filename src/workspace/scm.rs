@@ -59,8 +59,8 @@ pub(super) struct Scm {
     /// What's running ("Pushing…").
     busy: Option<String>,
     error: Option<String>,
-    message: Entity<TextareaState>,
-    amend: bool,
+    pub(super) message: Entity<TextareaState>,
+    pub(super) amend: bool,
     collapsed: HashSet<Group>,
     rows: Vec<Row>,
     loading: bool,
@@ -1323,6 +1323,7 @@ impl Workspace {
             tr("提交全部", "Commit All")
         };
         let amend = self.scm.amend;
+        let writing = self.ai.commit.is_some();
         let commit = v_flex()
             .px_2()
             .gap_1()
@@ -1331,6 +1332,14 @@ impl Workspace {
                 h_flex()
                     .gap_2()
                     .child(Button::new("scm-commit").primary().small().flex_1().label(commit_label).on_click(cx.listener(|this, _, w, cx| this.scm_commit(w, cx))))
+                    .child(
+                        Button::new("scm-ai")
+                            .small()
+                            .ghost()
+                            .label(if writing { tr("停止", "Stop") } else { "✨" })
+                            .tooltip(if writing { tr("停止生成", "Stop writing") } else { tr("用 AI 写提交说明", "Write the message with AI") })
+                            .on_click(cx.listener(|this, _, w, cx| this.scm_ai_message(w, cx))),
+                    )
                     .when(git, |d| {
                         d.child(Checkbox::new("scm-amend").label(tr("修改上次", "Amend")).checked(amend).small().on_click(cx.listener(|this, _, w, cx| this.scm_toggle_amend(w, cx))))
                     }),

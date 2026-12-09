@@ -60,6 +60,15 @@ actions!(
         BlameFile,
         RevertChange,
         CompareLastCommit,
+        AiAsk,
+        AiPolish,
+        AiFix,
+        AiShorten,
+        AiTranslate,
+        AiExplain,
+        AiSummarize,
+        AiCommitMessage,
+        AiSettings,
         About,
         Hide,
         HideOthers,
@@ -84,6 +93,8 @@ macro_rules! k {
 }
 
 pub fn init(cx: &mut App) {
+    // The components' own words (Cut, Copy, Search…) in the UI language.
+    gpui_kit::component::set_locale(tr("zh-CN", "en"));
     // Bindings first: `set_menus` copies shortcuts from the keymap.
     cx.bind_keys([
         KeyBinding::new(k!("n"), NewFile, None),
@@ -93,6 +104,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(k!("p"), QuickOpen, None),
         KeyBinding::new(k!("b"), ToggleSidebar, None),
         KeyBinding::new("ctrl-shift-g", ShowSourceControl, None),
+        // Also in the editor, over its own Ctrl+K (delete to line end).
+        KeyBinding::new(k!("k"), AiAsk, None),
+        KeyBinding::new(k!("k"), AiAsk, Some("Input")),
         // Code navigation.
         KeyBinding::new("f12", GoToDef, None),
         KeyBinding::new("shift-f12", FindReferences, None),
@@ -266,6 +280,21 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
         MenuItem::separator(),
         MenuItem::action(tr("与上次提交比较", "Compare with Last Commit"), CompareLastCommit),
         MenuItem::action(tr("还原光标处的修改", "Revert Change at Caret"), RevertChange),
+    ]));
+    menus.push(Menu::new("AI").items([
+        MenuItem::action(tr("问 AI…", "Ask AI…"), AiAsk),
+        MenuItem::separator(),
+        MenuItem::action(tr("润色", "Improve Writing"), AiPolish),
+        MenuItem::action(tr("改错（错别字和语法）", "Fix Spelling & Grammar"), AiFix),
+        MenuItem::action(tr("精简", "Make Shorter"), AiShorten),
+        MenuItem::action(tr("翻译（中⇄英）", "Translate (Chinese ⇄ English)"), AiTranslate),
+        MenuItem::separator(),
+        MenuItem::action(tr("解释", "Explain"), AiExplain),
+        MenuItem::action(tr("总结", "Summarize"), AiSummarize),
+        MenuItem::separator(),
+        MenuItem::action(tr("写提交说明", "Write Commit Message"), AiCommitMessage),
+        MenuItem::separator(),
+        MenuItem::action(tr("AI 设置…", "AI Settings…"), AiSettings),
     ]));
     menus.push(Menu::new(tr("显示", "View")).items([
         MenuItem::action(tr("侧边栏", "Sidebar"), ToggleSidebar),

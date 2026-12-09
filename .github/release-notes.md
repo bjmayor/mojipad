@@ -1,6 +1,17 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.7 / 新功能 — AI, with your own key
+
+- **AI on the selection** (⌘K, right-click → AI, or the AI menu): improve writing, fix spelling & grammar, make shorter, translate Chinese ⇄ English, explain, summarize, or type any instruction. The reply streams in under the editor; edits show what changed word by word, then Replace (undoable), Insert Below or Copy.
+  对选中的文字用 AI（⌘K、右键 → AI 或「AI」菜单）：润色、改错、精简、中英互译、解释、总结，或者输入任意指令。结果在编辑器下方逐字出现，改写会逐词标出改动，然后替换（可撤销）、插入到下方或复制。
+- **Write commit messages** (✨ in Source Control) from the changes to commit, in the style of your recent commits.
+  在版本控制里点 ✨，根据要提交的改动、按最近几次提交的风格写提交说明。
+- **Providers**: DeepSeek, MiniMax, Anthropic (Claude), or any service speaking the OpenAI or Anthropic API (Kimi, Qwen, GLM, OpenAI, a local Ollama …). Keys stay in the system keychain; nothing is sent until you ask, and only the selection (or the document, or the diff).
+  服务商：DeepSeek、MiniMax、Anthropic（Claude），或任何兼容 OpenAI / Anthropic 接口的服务（Kimi、通义、智谱、OpenAI、本地 Ollama 等）。Key 存在系统钥匙串里；你不用就不联网，只发送选中的文字（或全文、或要提交的改动）。
+- Built-in labels (Cut, Copy, Paste, Search …) now follow the interface language.
+  组件自带的文字（剪切、拷贝、粘贴、搜索等）跟随界面语言。
+
 ### What's new in 0.6 / 新功能
 
 - **Source Control for Git and SVN** (⌃⇧G): see every change in the sidebar, click for its diff, stage / unstage / discard, commit (⌘↩) or amend, stash; switch and create branches, fetch, pull, push.

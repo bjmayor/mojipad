@@ -245,3 +245,17 @@ Vim 模式在「显示」菜单打开，默认关闭。
 - 界面 `src/workspace/scm.rs`：侧边栏「文件 | 版本控制 n」两个标签；分组列表（悬停显示 + − ↶ ✓ 按钮）、分支菜单、拉取/推送、提交框（⌘↩，Textarea 的 PressEnter secondary 事件，不能用 "Input" 上下文的快捷键，否则编辑器里也会触发）、修改上次、正在合并/变基条（继续/中止）、储藏区。历史标签页（左列表右详情，点文件看对比）、追溯标签页、冲突条（保留当前/传入/两者，上下跳转，保存并标记已解决）、还原光标处的修改。文件树按状态上色。刷新时机：打开文件夹、窗口激活、保存、命令完成后。
 - 截图：调试钩子 `MOJIPAD_DEBUG_SCM=scm|files|history|file-history|blame`（同步读取，因为后台窗口不重绘）。
 - 未做：按行/块暂存（hunk staging）、提交图（graph）、rebase 交互、SVN 切换分支、凭据输入（依赖 ssh-agent / credential helper，不弹密码框）。
+
+## AI（2026-12-09）
+
+用户要内置 AI，先 DeepSeek，再加 MiniMax，Anthropic 也要。设计成「两种接口格式 + 预设」，以后加服务商只是加一个预设。
+- `mojipad-core::ai`：`Format::{OpenAi, Anthropic}`；预设 DeepSeek（OpenAI 格式，deepseek-flash）、MiniMax 国内/海外（Anthropic 格式，api.minimaxi.com / api.minimax.io 的 `/anthropic`，MiniMax-M4）、Anthropic（claude-opus-5-5）、自定义（选格式、填地址）。`Settings`（provider + 每个服务商的覆盖项 + 代理）存在 settings.json，不含 Key。
+- 请求走系统 curl（和装语言服务器一样，不引网络库）：配置从 stdin 传（`--config -`），Key 不出现在命令行；`write-out` 带状态码；取消时杀进程。流式解析：OpenAI 的 `delta.content` / `reasoning_content`，`<think>…</think>` 拆成思考；Anthropic 的 `text_delta` / `thinking_delta` / `error` / `stop_reason`（max_tokens、refusal）。不流式的整段回复也能解析。
+- 按服务商的额外参数：DeepSeek 快速任务关思考（`thinking: disabled`）；Anthropic 官方 + 新 Claude：快速任务 `effort: low`，其他 `thinking: adaptive`（显示摘要），Opus 5 / Fable 5 / Sonnet 5.5 加 `fallbacks: "default"`（拒绝时换模型）；兼容端点只发标准字段，`anthropic-version: 2023-06-01`。
+- Key：macOS 钥匙串 / Windows 凭据管理器（keyring 3.6），Linux 和测试/便携数据目录用 0600 的 `ai-keys.json`；没存就读 `DEEPSEEK_API_KEY` / `MINIMAX_API_KEY` / `ANTHROPIC_API_KEY` / `MOJIPAD_AI_KEY`。
+- 任务：润色、改错、精简、翻译（看中文多还是英文多决定方向）、解释、总结（用界面语言回答）、自定义指令（没选中 → 在光标处插入，带光标前后 12K 字作上下文）、写提交说明（`Repo::commit_context`：最近 10 条提交标题 + stat + diff，最多 60KB）。`clean_reply` 去掉多余的代码块围栏 / `<text>` 标签，保留原文末尾换行和缩进。
+- 界面 `src/workspace/ai.rs`：编辑器下方的 AI 栏（⌘K，也绑在 Input 上下文以覆盖 Ctrl+K）：指令框 + 快捷按钮；结果流式显示，修改类逐词对比（中文按字、英文按词，`word_diff`），替换（可撤销，先核对原文没变，变了就再找一次）/ 插入到下方 / 复制 / 重试 / 放弃，思考过程可展开。版本控制提交框旁 ✨。菜单「AI」。设置页「AI」：服务商、格式（仅自定义）、地址、模型、获取模型列表、Key（保存/删除/获取 Key 链接）、测试连接、代理。
+- 测试：核心 13 个（含本机假服务器 + 真 curl 跑两种格式）；UI 测试 `ai_assist`（润色、翻译、光标处插入、错误 Key、提交说明）。真实服务验证：MiniMax 国内 Anthropic 格式和 OpenAI 格式都通（思考拆分正确，模型列表有 M2–M4）。DeepSeek / Claude 没有 Key，未实测。
+- 调试钩子 `MOJIPAD_DEBUG_AI=bar|diff|answer|settings`。
+- 右键菜单：`Editor::context_menu` 构建器（系统原生菜单），默认的剪切/拷贝/粘贴/全选 + 「AI」子菜单（只读文件里改写类禁用）。顺带 `gpui_kit::component::set_locale` 跟随界面语言，组件自带文字（剪切、搜索…）不再固定英文。
+- 未做：侧边栏对话、边打字边补全。

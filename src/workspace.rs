@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::*;
 
+mod ai;
 mod appearance;
 mod code;
 mod compare;
@@ -63,6 +64,7 @@ struct Settings {
     /// Languages not to offer installing a server for.
     no_install_prompt: Vec<String>,
     appearance: appearance::Appearance,
+    ai: mojipad_core::ai::Settings,
 }
 
 impl Default for Settings {
@@ -77,6 +79,7 @@ impl Default for Settings {
             language_servers_off: Vec::new(),
             no_install_prompt: Vec::new(),
             appearance: Default::default(),
+            ai: Default::default(),
         }
     }
 }
@@ -277,6 +280,7 @@ pub struct Workspace {
     code: code::CodeNav,
     lsp: lsp::LspState,
     scm: scm::Scm,
+    ai: ai::Ai,
     quick: sidebar::QuickOpen,
     /// The pointer is over a Quick Open result (don't close on blur).
     quick_hovered: bool,
@@ -401,6 +405,11 @@ impl Workspace {
         let (cmdline, cmdline_sub) = Self::new_cmdline(window, cx);
         let quick = sidebar::QuickOpen::new(window, cx);
         let scm = scm::Scm::new(window, cx);
+        // Keys go to the system keychain, except for test / portable data
+        // folders.
+        let default_dir = dirs::data_dir().map(|d| d.join("Mojipad"));
+        let key_store = mojipad_core::ai::KeyStore::new(dir.join("ai-keys.json"), default_dir.as_deref() != Some(dir.as_path()));
+        let ai = ai::Ai::new(key_store, window, cx);
         let weak = cx.weak_entity();
         let intercept = cx.intercept_keystrokes(move |ev, window, cx| {
             let _ = weak.update(cx, |this, cx| {
@@ -431,6 +440,7 @@ impl Workspace {
             code: Default::default(),
             lsp: Default::default(),
             scm,
+            ai,
             quick,
             quick_hovered: false,
             persist_task: None,
@@ -454,6 +464,10 @@ impl Workspace {
         // Screenshots: open the find bar with a query (debug builds only;
         // "re:" prefix = regex, "|" separates the replacement).
         // Screenshots: "scm", "history", "file-history" or "blame".
+        #[cfg(debug_assertions)]
+        if let Ok(what) = std::env::var("MOJIPAD_DEBUG_AI") {
+            cx.defer_in(window, move |this, window, cx| this.ai_debug(&what, window, cx));
+        }
         #[cfg(debug_assertions)]
         if let Ok(what) = std::env::var("MOJIPAD_DEBUG_SCM") {
             cx.defer_in(window, move |this, window, cx| match what.as_str() {
@@ -1422,6 +1436,7 @@ impl Workspace {
             self.close_cmdline(window, cx);
         } else if self.find.open {
             self.close_find(window, cx);
+        } else if self.ai_escape(window, cx) {
         } else {
             cx.propagate();
         }
@@ -1875,6 +1890,25 @@ fn encoding_items(mut menu: PopupMenu, view: &Entity<Workspace>, window: &mut Wi
     menu
 }
 
+/// The editor's right-click menu: the usual edit items, then AI.
+fn editor_menu(menu: gpui_kit::component::native_menu::NativeMenu, state: &Entity<EditorState>, cx: &App) -> gpui_kit::component::native_menu::NativeMenu {
+    use gpui_kit::component::native_menu::NativeMenu;
+    let caps = state.read(cx).context_menu_capabilities();
+    let editable = !caps.is_disabled() && !caps.is_readonly();
+    let menu = gpui_kit::component::input::default_context_menu(menu, caps);
+    let ai = NativeMenu::new()
+        .menu(tr("问 AI…", "Ask AI…"), Box::new(AiAsk))
+        .separator()
+        .menu_with_disabled(tr("润色", "Improve Writing"), !editable, Box::new(AiPolish))
+        .menu_with_disabled(tr("改错（错别字和语法）", "Fix Spelling & Grammar"), !editable, Box::new(AiFix))
+        .menu_with_disabled(tr("精简", "Make Shorter"), !editable, Box::new(AiShorten))
+        .menu_with_disabled(tr("翻译（中⇄英）", "Translate (Chinese ⇄ English)"), !editable, Box::new(AiTranslate))
+        .separator()
+        .menu(tr("解释", "Explain"), Box::new(AiExplain))
+        .menu(tr("总结", "Summarize"), Box::new(AiSummarize));
+    menu.separator().submenu("AI", ai)
+}
+
 impl Focusable for Workspace {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -1898,8 +1932,11 @@ impl Render for Workspace {
         let find_bar = self.render_find_bar(cx);
         let conflict_bar = self.render_conflict_bar(cx);
         let cmdline = self.render_cmdline(cx);
+        let ai_bar = self.render_ai_bar(cx);
         let status = self.render_status(doc, window, cx);
+        let menu_state = doc.editor.clone();
         let editor = Editor::new(&doc.editor)
+            .context_menu(move |menu, _, cx| editor_menu(menu, &menu_state, cx))
             .bordered(false)
             .p_0()
             .h(relative(1.))
@@ -1925,6 +1962,7 @@ impl Render for Workspace {
             .children(find_bar)
             .children(conflict_bar)
             .child(div().id(("doc", doc_id)).flex_1().min_h_0().child(body))
+            .children(ai_bar)
             .children(cmdline);
         let quick = self.render_quick_open(cx);
         let main_area = match self.render_sidebar(cx) {
@@ -1994,6 +2032,15 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &BlameFile, w, cx| this.open_blame(w, cx)))
             .on_action(cx.listener(|this, _: &RevertChange, w, cx| this.revert_change(w, cx)))
             .on_action(cx.listener(|this, _: &CompareLastCommit, w, cx| this.compare_with(CompareTarget::LastCommit, w, cx)))
+            .on_action(cx.listener(|this, _: &AiAsk, w, cx| this.ai_open_prompt(w, cx)))
+            .on_action(cx.listener(|this, _: &AiPolish, w, cx| this.ai_start(mojipad_core::ai::Task::Polish, String::new(), w, cx)))
+            .on_action(cx.listener(|this, _: &AiFix, w, cx| this.ai_start(mojipad_core::ai::Task::Fix, String::new(), w, cx)))
+            .on_action(cx.listener(|this, _: &AiShorten, w, cx| this.ai_start(mojipad_core::ai::Task::Shorten, String::new(), w, cx)))
+            .on_action(cx.listener(|this, _: &AiTranslate, w, cx| this.ai_start(mojipad_core::ai::Task::Translate, String::new(), w, cx)))
+            .on_action(cx.listener(|this, _: &AiExplain, w, cx| this.ai_start(mojipad_core::ai::Task::Explain, String::new(), w, cx)))
+            .on_action(cx.listener(|this, _: &AiSummarize, w, cx| this.ai_start(mojipad_core::ai::Task::Summarize, String::new(), w, cx)))
+            .on_action(cx.listener(|this, _: &AiCommitMessage, w, cx| this.scm_ai_message(w, cx)))
+            .on_action(cx.listener(|this, _: &AiSettings, w, cx| this.open_ai_settings(w, cx)))
             .on_action(cx.listener(Self::on_open_recent))
             .on_action(cx.listener(Self::on_clear_recent))
             .on_action(cx.listener(Self::on_toggle_wrap))

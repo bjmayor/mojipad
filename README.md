@@ -57,14 +57,15 @@ recovered exactly in 89–100% of cases.
 
 **Fast.** A 100 MB log opens in about half a second and stays responsive.
 
-**Trustworthy.** No telemetry, no account, no network access, no AI. Signed
-and notarized on macOS. MIT licensed.
+**Trustworthy.** No telemetry, no account. Nothing goes online unless you
+ask for it (AI with your own key, Git fetch/push, installing a language
+server). Signed and notarized on macOS. MIT licensed.
 
 ### Also
 
 Tabs · open a folder (file tree, ⌘P) · find & replace with regular expressions (`$1` groups), every match
 highlighted · column selection and multiple cursors · Vim mode · compare files ·
-Git/SVN source control · find in folder · convert a folder to UTF-8 · recent files · go to line · syntax highlighting for ~200 languages ·
+Git/SVN source control · AI with your own key (DeepSeek, MiniMax, Claude …) · find in folder · convert a folder to UTF-8 · recent files · go to line · syntax highlighting for ~200 languages ·
 word wrap · zoom · light/dark mode following the system · drag & drop ·
 "Open With" integration · English and Chinese UI · encoding declared in the
 file (`<meta charset>`, `# coding:`) respected.
@@ -111,6 +112,7 @@ Ctrl instead of ⌘ on Windows and Linux.
 | New / Open / Save / Save As | ⌘N / ⌘O / ⌘S / ⇧⌘S |
 | Open folder / Go to file / Sidebar | ⇧⌘O / ⌘P / ⌘B |
 | Source Control / commit from the message box | ⌃⇧G / ⌘↩ |
+| Ask AI (on the selection) / accept the result | ⌘K / ⌘↩ |
 | Definition / references / callers | F12 or ⌘-click / ⇧F12 / ⌥⇧H |
 | Symbol in file / in folder | ⌘R / ⌘T |
 | Back / forward | ⌃- / ⌃⇧- (Alt+← / Alt+→) |
@@ -146,6 +148,22 @@ installed):
 - In the editor: added/changed/deleted lines marked in the gutter, *Revert
   Change at Caret* (undoable), compare with the last commit. Changed files
   are colored in the file tree.
+
+**AI** (right-click → AI, the AI menu or ⌘K; off until you add a key in Settings → AI):
+- Select text, then *Improve Writing*, *Fix Spelling & Grammar*, *Make
+  Shorter*, *Translate* (Chinese ⇄ English), *Explain* or *Summarize* — or
+  type your own instruction. Nothing selected: the whole text, or for an
+  instruction, new text at the caret.
+- The reply streams in under the editor; edits show what changed word by
+  word. *Replace* (undoable), *Insert Below*, *Copy* or *Discard*.
+- *Write Commit Message* (✨ in Source Control) from the staged changes, in
+  the style of your recent commits.
+- Providers: DeepSeek, MiniMax, Anthropic (Claude), or any service speaking
+  the OpenAI (`/chat/completions`) or Anthropic (`/v1/messages`) API — Kimi,
+  Qwen, GLM, OpenAI, a local Ollama. Keys are kept in the system keychain
+  (or read from `DEEPSEEK_API_KEY`, `MINIMAX_API_KEY`, `ANTHROPIC_API_KEY`).
+  Only the selection (or the document, or the diff) is sent, and only when
+  you ask.
 
 **Open a folder** (File → Open Folder, drag a folder onto the window,
 `mojipad .`, or "Open With" on a folder): a file tree in a resizable sidebar,
@@ -227,11 +245,11 @@ the BOM, convert line endings.
 
 ## Status
 
-Version 0.6. Planned next:
+Version 0.7. Planned next:
 - **Large files:** files over 1 GB (today's limit) opened instantly.
 
 
-Not planned: plugins, debugging/building/running code, AI, Markdown preview.
+Not planned: plugins, debugging/building/running code, Markdown preview.
 
 ## How it works
 

@@ -952,3 +952,164 @@ async fn source_control(cx: &mut TestAppContext) {
         assert_eq!(w.tabs(cx)[w.active_index()].text, "ours\n");
     });
 }
+
+/// A local stand-in for an AI service: answers `n` requests, choosing the
+/// reply from the request (both wire formats).
+fn mock_ai(n: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..n {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let k = s.read(&mut buf).unwrap();
+                req.extend_from_slice(&buf[..k]);
+                let t = String::from_utf8_lossy(&req);
+                if let Some(h) = t.find("\r\n\r\n") {
+                    let len = t[..h]
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    if req.len() >= h + 4 + len || k == 0 {
+                        break;
+                    }
+                }
+            }
+            let t = String::from_utf8_lossy(&req).to_string();
+            let anthropic = t.starts_with("POST /v1/messages");
+            let reply = if t.contains("Bearer bad") || t.to_ascii_lowercase().contains("x-api-key: bad") {
+                None
+            } else if t.contains("Rewrite the text") {
+                Some("Hello, world.")
+            } else if t.contains("Translate the text into Simplified Chinese") {
+                Some("你好，世界。")
+            } else if t.contains("Write a commit message") {
+                Some("Add a greeting")
+            } else {
+                Some("Bye.")
+            };
+            let body = match reply {
+                None => "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{\"error\":{\"message\":\"bad key\"}}".to_string(),
+                Some(r) if anthropic => {
+                    let ev = |d: String| format!("event: e\ndata: {d}\n\n");
+                    let mut b = String::from("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n");
+                    b += &ev(r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"#.into());
+                    for part in [&r[..r.len() / 2], &r[r.len() / 2..]] {
+                        b += &ev(serde_json::json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":part}}).to_string());
+                    }
+                    b += &ev(r#"{"type":"message_stop"}"#.into());
+                    b
+                }
+                Some(r) => {
+                    let mut b = String::from("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n");
+                    b += &format!("data: {}\n\n", serde_json::json!({"choices":[{"delta":{"reasoning_content":"thinking"}}]}));
+                    b += &format!("data: {}\n\n", serde_json::json!({"choices":[{"delta":{"content":format!("```\n{r}\n```")}}]}));
+                    b += "data: [DONE]\n\n";
+                    b
+                }
+            };
+            s.write_all(body.as_bytes()).unwrap();
+            seen.push(t);
+        }
+        seen
+    });
+    (base, handle)
+}
+
+#[gpui_kit::test]
+async fn ai_assist(cx: &mut TestAppContext) {
+    let base_dir = scratch("ai");
+    let file = base_dir.join("note.txt");
+    std::fs::write(&file, "hello world\n").unwrap();
+    let (base, server) = mock_ai(5);
+    let (h, view) = open(cx, &base_dir.join("data"), vec![file.clone()]).await;
+    let settle = |cx: &mut TestAppContext| {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if !cx.update(|cx| view.read(cx).ai_busy()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("AI stayed busy");
+    };
+    let text = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).tabs(cx)[view.read(cx).active_index()].text.clone());
+
+    // OpenAI format, nothing selected: the whole text; the fence is dropped.
+    cx.update(|cx| view.update(cx, |w, cx| w.set_ai_endpoint("openai", &base, "m", "good", cx)));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.run_ai("polish", window, cx))).unwrap();
+    settle(cx);
+    let st = cx.update(|cx| view.read(cx).ai_state()).unwrap();
+    assert!(st.2 && st.3.is_none(), "{st:?}");
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.accept_ai(false, window, cx))).unwrap();
+    assert_eq!(text(cx), "Hello, world.\n");
+
+    // Anthropic format.
+    cx.update(|cx| view.update(cx, |w, cx| w.set_ai_endpoint("anthropic", &base, "m", "good", cx)));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.run_ai("translate", window, cx))).unwrap();
+    settle(cx);
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.accept_ai(false, window, cx))).unwrap();
+    assert_eq!(text(cx), "你好，世界。\n");
+
+    // An instruction at the caret inserts there.
+    cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset("你好，世界。\n".len(), cx)));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.run_ai("add a sign-off", window, cx))).unwrap();
+    settle(cx);
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.accept_ai(false, window, cx))).unwrap();
+    assert_eq!(text(cx), "你好，世界。\nBye.");
+
+    // A bad key: an error, nothing changes.
+    cx.update(|cx| view.update(cx, |w, cx| w.set_ai_endpoint("openai", &base, "m", "bad", cx)));
+    // (As the right-click menu and the AI menu do: dispatch the action.)
+    cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(mojipad::actions::AiFix), cx)).unwrap();
+    settle(cx);
+    let st = cx.update(|cx| view.read(cx).ai_state()).unwrap();
+    assert_eq!(st.0, "Fix");
+    assert!(st.3.as_deref().is_some_and(|e| e.contains("bad key")), "{st:?}");
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.accept_ai(false, window, cx))).unwrap();
+    assert_eq!(text(cx), "你好，世界。\nBye.");
+
+    // A commit message from the diff.
+    let Some(git) = mojipad_core::vcs::tool("git") else { return };
+    let repo = mojipad_core::file::canonical(&{
+        let d = base_dir.join("repo");
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    });
+    let run = |args: &[&str]| {
+        std::process::Command::new(&git).args(args).current_dir(&repo).output().unwrap();
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.name", "T"]);
+    run(&["config", "user.email", "t@example.com"]);
+    run(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-q", "-m", "init"]);
+    std::fs::write(repo.join("a.txt"), "a\nhello\n").unwrap();
+    cx.update(|cx| view.update(cx, |w, cx| w.set_ai_endpoint("anthropic", &base, "m", "good", cx)));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(repo.clone(), window, cx))).unwrap();
+    for _ in 0..400 {
+        cx.run_until_parked();
+        if cx.update(|cx| view.read(cx).source_control_summary()).is_some_and(|s| !s.2.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.write_commit_message(window, cx))).unwrap();
+    settle(cx);
+    assert_eq!(cx.update(|cx| view.read(cx).commit_message(cx)), "Add a greeting");
+
+    let seen = server.join().unwrap();
+    assert!(seen[0].starts_with("POST /chat/completions") && seen[0].contains("Bearer good"));
+    assert!(seen[1].starts_with("POST /v1/messages") && !seen[1].contains("hello world") && seen[1].contains("Hello, world."));
+    assert!(seen[2].contains("add a sign-off") && seen[2].contains("⟦cursor⟧"));
+    assert!(seen[4].contains("+hello") && seen[4].contains("- init"), "{}", seen[4]);
+    // The key never appears in settings.
+    let settings = std::fs::read_to_string(base_dir.join("data").join("settings.json")).unwrap_or_default();
+    assert!(!settings.contains("good"));
+}

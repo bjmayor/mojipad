@@ -7,7 +7,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, Theme, ThemeConfig, ThemeMode, ThemeRegistry,
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     h_flex,
-    setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
+    setting::{NumberFieldOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings, SettingsState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -170,6 +170,7 @@ pub(super) struct SettingsPanel {
     light_bg: Entity<ColorPickerState>,
     dark_bg: Entity<ColorPickerState>,
     fonts: Rc<Vec<String>>,
+    state: Entity<SettingsState>,
     _subs: Vec<Subscription>,
 }
 
@@ -292,8 +293,17 @@ impl Workspace {
             }),
         ];
         let fonts = Rc::new(monospace_fonts(cx));
-        let panel = SettingsPanel { seed, light_bg, dark_bg, fonts, _subs: subs };
+        let state = cx.new(|cx| SettingsState::new(window, cx));
+        let panel = SettingsPanel { seed, light_bg, dark_bg, fonts, state, _subs: subs };
         self.panel_tab(tr("设置", "Settings").into(), Panel::Settings(panel), window, cx);
+    }
+
+    /// Settings, on the AI page.
+    pub(super) fn open_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some(Panel::Settings(p)) = self.docs.get(self.active).and_then(|d| d.panel.as_ref()) {
+            p.state.update(cx, |s, cx| s.set_selected_index(SelectIndex { page_ix: 2, group_ix: None }, cx));
+        }
     }
 
     /// Save the current theme pair as an editable theme file and switch to it.
@@ -644,8 +654,10 @@ impl Workspace {
             .size_full()
             .child(
                 Settings::new("mojipad-settings")
+                    .state(&p.state)
                     .page(look_page)
-                    .page(SettingPage::new(tr("编辑器", "Editor")).group(editor_group)),
+                    .page(SettingPage::new(tr("编辑器", "Editor")).group(editor_group))
+                    .page(self.render_ai_settings(cx)),
             )
             .into_any_element()
     }

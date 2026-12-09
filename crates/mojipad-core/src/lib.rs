@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod appearance;
 pub mod code;
 pub mod declared;

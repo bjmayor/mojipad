@@ -350,6 +350,64 @@ impl Repo {
         Ok(())
     }
 
+    /// What a commit would contain, for writing its message: recent
+    /// subjects (for style), the changed files and the diff (cut at
+    /// `max_diff` bytes). Mirrors [`Repo::commit`]: the staged changes, or
+    /// with nothing staged all tracked changes (Git), or all changes (SVN).
+    pub fn commit_context(&self, st: &State, amend: bool, max_diff: usize) -> Result<String, String> {
+        let mut out = String::new();
+        if let Ok(log) = self.log(None, usize::from(amend), 10)
+            && !log.is_empty()
+        {
+            out.push_str("Recent commit subjects:\n");
+            for c in &log {
+                out.push_str("- ");
+                out.push_str(&c.subject);
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        let (stat, diff) = match self.kind {
+            Kind::Git => {
+                let base = ["--no-color", "--no-ext-diff"];
+                let args: Vec<&str> = if !st.staged.is_empty() {
+                    vec!["diff", "--cached"]
+                } else if !st.changes.is_empty() {
+                    vec!["diff"]
+                } else if amend && st.has_head {
+                    vec!["show", "--format=", "HEAD"]
+                } else {
+                    return Err("nothing to commit".into());
+                };
+                let with = |extra: &str| {
+                    let mut a = args.clone();
+                    a.extend(base);
+                    a.push(extra);
+                    self.text(&a)
+                };
+                (with("--stat")?, with("-U3")?)
+            }
+            Kind::Svn => (self.text(&["status", "-q"])?, self.text(&["diff"])?),
+        };
+        if stat.trim().is_empty() && diff.trim().is_empty() {
+            return Err("nothing to commit".into());
+        }
+        out.push_str("Changed files:\n");
+        out.push_str(stat.trim_end());
+        out.push_str("\n\nDiff:\n");
+        if diff.len() > max_diff {
+            let mut cut = max_diff;
+            while !diff.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push_str(&diff[..cut]);
+            out.push_str("\n[diff cut short]\n");
+        } else {
+            out.push_str(&diff);
+        }
+        Ok(out)
+    }
+
     /// The last commit's message (for amending).
     pub fn last_message(&self) -> Option<String> {
         match self.kind {
@@ -1199,7 +1257,12 @@ mod tests {
         // Change, commit all tracked changes.
         std::fs::write(r.join("a.txt"), "one\nTWO\n").unwrap();
         assert_eq!(repo.state().unwrap().changes[0].change, Change::Modified);
+        let ctx = repo.commit_context(&repo.state().unwrap(), false, 10_000).unwrap();
+        assert!(ctx.starts_with("Recent commit subjects:\n- first\n"), "{ctx}");
+        assert!(ctx.contains("a.txt") && ctx.contains("-two\n+TWO"), "{ctx}");
+        assert!(repo.commit_context(&repo.state().unwrap(), false, 5).unwrap().ends_with("[diff cut short]\n"));
         repo.commit("second", false, true, &[]).unwrap();
+        assert!(repo.commit_context(&repo.state().unwrap(), false, 10_000).is_err());
         let log = repo.log(None, 0, 10).unwrap();
         assert_eq!(log.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), ["second", "first"]);
         assert_eq!(log[1].body, "more words");
