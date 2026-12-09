@@ -1251,7 +1251,7 @@ async fn several_windows_one_project_each(cx: &mut TestAppContext) {
     std::fs::create_dir_all(&b).unwrap();
     std::fs::write(a.join("x.txt"), "in a").unwrap();
     std::fs::write(b.join("y.txt"), "in b").unwrap();
-    let (a, b) = (a.canonicalize().unwrap(), b.canonicalize().unwrap());
+    let (a, b) = (mojipad_core::file::canonical(&a), mojipad_core::file::canonical(&b));
     cx.update(|cx| {
         gpui_kit::init(cx);
         mojipad::actions::init(cx);
@@ -1291,7 +1291,7 @@ async fn several_windows_one_project_each(cx: &mut TestAppContext) {
     // Opening another folder from a window with a project: a new window.
     let c = dir.join("proj-c");
     std::fs::create_dir_all(&c).unwrap();
-    let c = c.canonicalize().unwrap();
+    let c = mojipad_core::file::canonical(&c);
     let wa = all(cx).into_iter().find(|w| cx.update(|cx| w.read(cx).folder()) == Some(a.clone())).unwrap();
     let ha = cx.update(|cx| windows::window_of(&wa, cx)).unwrap();
     cx.update_window(ha, |_, window, cx| wa.update(cx, |w, cx| w.open_folder(c.clone(), window, cx))).unwrap();
