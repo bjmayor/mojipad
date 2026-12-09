@@ -1170,3 +1170,70 @@ async fn previews_and_formatting(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(xmind.clone(), window, cx))).unwrap();
     assert_eq!(cx.update(|cx| view.read(cx).tabs(cx).len()), tabs, "opened once");
 }
+
+/// Let the shell run in real time while the app's clock moves on.
+fn wait_for(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) -> bool {
+    for _ in 0..400 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        if done(cx) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    false
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn terminal_runs_commands_and_reloads_changed_files(cx: &mut TestAppContext) {
+    let dir = scratch("terminal");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"language_servers": false, "terminal_shell": "/bin/sh"}"#).unwrap();
+    let file = dir.join("t.txt");
+    std::fs::write(&file, "old\n").unwrap();
+    let (h, view) = open(cx, &data, vec![file.clone()]).await;
+
+    // ⌃` opens a shell in the file's folder, focused.
+    cx.update_window(h, |_, window, cx| window.press("ctrl-`", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| {
+        assert_eq!(view.read(cx).terminal_count(), 1);
+        assert!(view.read(cx).terminal_focused(window, cx));
+    })
+    .unwrap();
+
+    // Text comes through the input method, Enter through the terminal's keys.
+    cx.update_window(h, |_, window, cx| window.input("echo changed-$((40+2)) > t.txt; echo 完成", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    let term = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).terminal_text(cx).unwrap_or_default());
+    assert!(wait_for(cx, |cx| term(cx).contains("\n完成")), "{:?}", term(cx));
+
+    // The open file reloads by itself.
+    let doc = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).tabs(cx)[0].text.clone());
+    assert!(wait_for(cx, |cx| doc(cx) == "changed-42\n"), "{:?}", doc(cx));
+
+    cx.update_window(h, |_, window, cx| assert!(view.read(cx).terminal_focused(window, cx), "reloading keeps the focus in the terminal")).unwrap();
+
+    // Esc and ⌃C go to the shell, not to the app.
+    cx.update_window(h, |_, window, cx| window.input("sleep 30", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("ctrl-c", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.input("echo after-interrupt", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| term(cx).contains("\nafter-interrupt")), "{}", term(cx));
+
+    // ⌃` again hides the panel; the shell keeps running.
+    cx.update_window(h, |_, window, cx| window.press("ctrl-`", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| {
+        assert_eq!(view.read(cx).terminal_count(), 1);
+        assert!(!view.read(cx).terminal_focused(window, cx));
+    })
+    .unwrap();
+
+    // `exit` closes the terminal.
+    cx.update_window(h, |_, window, cx| window.press("ctrl-`", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.input("exit", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).terminal_count()) == 0));
+}

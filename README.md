@@ -115,6 +115,7 @@ Ctrl instead of ⌘ on Windows and Linux.
 | Ask AI (on the selection) / accept the result | ⌘K / ⌘↩ |
 | Markdown / HTML preview beside the text | ⇧⌘V |
 | Format document (JSON, Markdown tables) | ⇧⌥F |
+| Terminal: show / hide, new | ⌃\` / ⌃⇧\` |
 | Definition / references / callers | F12 or ⌘-click / ⇧F12 / ⌥⇧H |
 | Symbol in file / in folder | ⌘R / ⌘T |
 | Back / forward | ⌃- / ⌃⇧- (Alt+← / Alt+→) |
@@ -166,6 +167,15 @@ installed):
   (or read from `DEEPSEEK_API_KEY`, `MINIMAX_API_KEY`, `ANTHROPIC_API_KEY`).
   Only the selection (or the document, or the diff) is sent, and only when
   you ask.
+
+**Terminal** (⌃\`, View → Terminal): your shell in a panel under the editor,
+in the folder you opened — run Claude Code, Codex or any CLI there (the ⌄
+next to + starts one). Files they change reload in the editor while you
+watch (unless you have unsaved edits there), and the file tree and Source
+Control follow. Full colors, Chinese input, mouse selection (⌘C / ⌘V, ⌘K
+clears), scrollback, ⇧Enter for a new line in agent prompts; ⌘-click a
+`path:line` or a URL in the output to open it. Esc, ⌃C and the other
+control keys go to the program; ⌘ shortcuts stay with Mojipad.
 
 **Previews and formats**:
 - *Markdown* and *HTML*: Edit / Split / Preview above the text (⇧⌘V);
@@ -261,9 +271,11 @@ the BOM, convert line endings.
 
 ## Status
 
-Version 0.8. Planned next:
-- **Terminal:** a built-in terminal for CLI agents (Claude Code, Codex …), with
-  open files reloading as agents change them.
+Version 0.8 (the terminal is in the next release). Planned next:
+- **AI chat panel:** ask about the project and let it edit several files,
+  each change shown for approval.
+- **Completion:** inline suggestions as you type (DeepSeek FIM and others).
+- **Command palette** (⇧⌘P) and split editors.
 - **Large files:** files over 1 GB (today's limit) opened instantly.
 
 

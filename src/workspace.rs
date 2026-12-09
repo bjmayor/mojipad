@@ -38,6 +38,7 @@ mod lsp;
 mod preview;
 mod scm;
 mod sidebar;
+mod terminal;
 mod vcs;
 mod vim;
 pub use compare::CompareTarget;
@@ -67,6 +68,8 @@ struct Settings {
     no_install_prompt: Vec<String>,
     appearance: appearance::Appearance,
     ai: mojipad_core::ai::Settings,
+    /// The terminal's shell; the login shell when unset.
+    terminal_shell: Option<String>,
 }
 
 impl Default for Settings {
@@ -82,6 +85,7 @@ impl Default for Settings {
             no_install_prompt: Vec::new(),
             appearance: Default::default(),
             ai: Default::default(),
+            terminal_shell: None,
         }
     }
 }
@@ -295,6 +299,7 @@ pub struct Workspace {
     ai: ai::Ai,
     /// Archify is rendering.
     archify_busy: bool,
+    terms: terminal::Terminals,
     quick: sidebar::QuickOpen,
     /// The pointer is over a Quick Open result (don't close on blur).
     quick_hovered: bool,
@@ -427,7 +432,7 @@ impl Workspace {
         let weak = cx.weak_entity();
         let intercept = cx.intercept_keystrokes(move |ev, window, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if !this.quick_intercept(ev, cx) && !this.markdown_intercept(ev, window, cx) {
+                if !this.term_intercept(ev, window, cx) && !this.quick_intercept(ev, cx) && !this.markdown_intercept(ev, window, cx) {
                     this.vim_intercept(ev, window, cx)
                 }
             });
@@ -456,6 +461,7 @@ impl Workspace {
             scm,
             ai,
             archify_busy: false,
+            terms: Default::default(),
             quick,
             quick_hovered: false,
             persist_task: None,
@@ -482,6 +488,16 @@ impl Workspace {
         #[cfg(debug_assertions)]
         if let Ok(what) = std::env::var("MOJIPAD_DEBUG_VIEW") {
             cx.defer_in(window, move |this, _, cx| this.debug_view(&what, cx));
+        }
+        // Screenshots: open a terminal and run a command in it.
+        #[cfg(debug_assertions)]
+        if let Ok(cmd) = std::env::var("MOJIPAD_DEBUG_TERMINAL") {
+            cx.defer_in(window, move |this, window, cx| {
+                this.new_terminal(None, window, cx);
+                if let Some(v) = this.terms.views.last() {
+                    v.read(cx).session.write(format!("{cmd}\r").into_bytes());
+                }
+            });
         }
         #[cfg(debug_assertions)]
         if let Ok(what) = std::env::var("MOJIPAD_DEBUG_AI") {
@@ -1140,6 +1156,11 @@ impl Workspace {
         for id in ids {
             self.refresh_vcs(id, cx);
         }
+        self.check_open_docs(window, cx);
+    }
+
+    /// Reload open files changed on disk (or warn, when they have edits).
+    fn check_open_docs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for ix in 0..self.docs.len() {
             let doc = &self.docs[ix];
             let (Some(path), Some(old)) = (doc.path.clone(), doc.stamp) else { continue };
@@ -1177,10 +1198,16 @@ impl Workspace {
         doc.dirty = false;
         doc.changed_on_disk = false;
         let text = di.text;
+        // Setting the text focuses the editor: keep the focus where it was
+        // (a terminal whose program just wrote the file, say).
+        let focused = window.focused(cx);
         doc.editor.update(cx, |e, cx| {
             e.set_value(text, window, cx);
             e.set_cursor_position(cursor, window, cx);
         });
+        if let Some(f) = focused {
+            window.focus(&f, cx);
+        }
         let id = doc.id;
         self.schedule_vcs_marks(id, cx);
         self.schedule_conflict_scan(id, true, cx);
@@ -2006,6 +2033,14 @@ impl Render for Workspace {
             editor
         };
 
+        let editor_part = v_flex().size_full().child(div().id(("doc", doc_id)).flex_1().min_h_0().child(body)).children(ai_bar).children(cmdline);
+        let lower = match self.render_terminal_panel(cx) {
+            Some(panel) => gpui_kit::component::resizable::v_resizable("terminal-split")
+                .child(gpui_kit::component::resizable::resizable_panel().child(editor_part))
+                .child(gpui_kit::component::resizable::resizable_panel().size(px(280.)).size_range(px(90.)..px(4000.)).child(panel))
+                .into_any_element(),
+            None => editor_part.into_any_element(),
+        };
         let tabs = self.render_tabs(cx);
         let column = v_flex()
             .size_full()
@@ -2014,9 +2049,7 @@ impl Render for Workspace {
             .children(doc_bar)
             .children(find_bar)
             .children(conflict_bar)
-            .child(div().id(("doc", doc_id)).flex_1().min_h_0().child(body))
-            .children(ai_bar)
-            .children(cmdline);
+            .child(div().flex_1().min_h_0().child(lower));
         let quick = self.render_quick_open(cx);
         let main_area = match self.render_sidebar(cx) {
             Some(side) => gpui_kit::component::resizable::h_resizable("main")
@@ -2098,6 +2131,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FormatDocument, w, cx| this.format_document(false, w, cx)))
             .on_action(cx.listener(|this, _: &MinifyJson, w, cx| this.format_document(true, w, cx)))
             .on_action(cx.listener(|this, _: &OpenInBrowser, w, cx| this.open_in_browser(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| this.toggle_terminal(w, cx)))
+            .on_action(cx.listener(|this, _: &NewTerminal, w, cx| this.new_terminal(None, w, cx)))
+            .on_action(cx.listener(|this, _: &RunClaude, w, cx| this.new_terminal(Some(terminal::Agent::Claude), w, cx)))
+            .on_action(cx.listener(|this, _: &RunCodex, w, cx| this.new_terminal(Some(terminal::Agent::Codex), w, cx)))
             .on_action(cx.listener(|this, a: &OpenLink, w, cx| this.open_link(&a.url, w, cx)))
             .on_action(cx.listener(|this, a: &ToggleTask, w, cx| this.toggle_task(a, w, cx)))
             .on_action(cx.listener(Self::on_open_recent))

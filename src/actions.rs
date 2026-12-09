@@ -73,6 +73,13 @@ actions!(
         FormatDocument,
         MinifyJson,
         OpenInBrowser,
+        ToggleTerminal,
+        NewTerminal,
+        RunClaude,
+        RunCodex,
+        TermCopy,
+        TermPaste,
+        TermClear,
         About,
         Hide,
         HideOthers,
@@ -132,6 +139,18 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(k!("shift-v"), TogglePreview, Some("Input")),
         KeyBinding::new("alt-shift-f", FormatDocument, None),
         KeyBinding::new("alt-shift-f", FormatDocument, Some("Input")),
+        KeyBinding::new("ctrl-`", ToggleTerminal, None),
+        KeyBinding::new("ctrl-shift-`", NewTerminal, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", TermCopy, Some("Terminal")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-v", TermPaste, Some("Terminal")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-k", TermClear, Some("Terminal")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-c", TermCopy, Some("Terminal")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-v", TermPaste, Some("Terminal")),
         // Code navigation.
         KeyBinding::new("f12", GoToDef, None),
         KeyBinding::new("shift-f12", FindReferences, None),
@@ -328,6 +347,12 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
         MenuItem::action(tr("侧边栏", "Sidebar"), ToggleSidebar),
         MenuItem::action(tr("预览（Markdown / HTML）", "Preview (Markdown / HTML)"), TogglePreview),
         MenuItem::action(tr("在浏览器中打开", "Open in Browser"), OpenInBrowser),
+        MenuItem::separator(),
+        MenuItem::action(tr("终端", "Terminal"), ToggleTerminal),
+        MenuItem::action(tr("新终端", "New Terminal"), NewTerminal),
+        MenuItem::action(tr("在终端运行 Claude Code", "Run Claude Code in Terminal"), RunClaude),
+        MenuItem::action(tr("在终端运行 Codex", "Run Codex in Terminal"), RunCodex),
+        MenuItem::separator(),
         MenuItem::action(tr("自动换行", "Word Wrap"), ToggleSoftWrap),
         MenuItem::action(tr("行号", "Line Numbers"), ToggleLineNumbers),
         MenuItem::action(tr("Vim 模式", "Vim Mode"), ToggleVimMode),

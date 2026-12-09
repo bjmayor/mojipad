@@ -106,7 +106,7 @@ fn rel(root: Option<&Path>, p: &Path) -> String {
 
 impl Workspace {
     /// Where folder tools start: the open folder, or the active file's.
-    fn default_root(&self) -> Option<PathBuf> {
+    pub(super) fn default_root(&self) -> Option<PathBuf> {
         if let Some(r) = &self.sidebar.root {
             return Some(r.clone());
         }
