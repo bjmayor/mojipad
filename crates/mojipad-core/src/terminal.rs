@@ -708,6 +708,7 @@ pub fn link_at(line: &str, col: usize) -> Option<Link> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     fn key(key: &str) -> Key<'_> {
@@ -778,6 +779,7 @@ mod tests {
         assert_eq!(p.indexed(257), p.background);
     }
 
+    #[cfg(unix)]
     fn wait(s: &Session, what: impl Fn(&str) -> bool) -> String {
         let start = Instant::now();
         loop {

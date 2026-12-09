@@ -1172,6 +1172,7 @@ async fn previews_and_formatting(cx: &mut TestAppContext) {
 }
 
 /// Let the shell run in real time while the app's clock moves on.
+#[cfg(unix)]
 fn wait_for(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) -> bool {
     for _ in 0..400 {
         cx.executor().advance_clock(std::time::Duration::from_millis(50));
