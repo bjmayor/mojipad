@@ -15,3 +15,8 @@ static ZH: LazyLock<bool> = LazyLock::new(|| {
 pub fn tr(zh: &'static str, en: &'static str) -> &'static str {
     if *ZH { zh } else { en }
 }
+
+/// Whether the UI is in Chinese (for strings built with numbers).
+pub fn is_zh() -> bool {
+    *ZH
+}

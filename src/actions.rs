@@ -74,6 +74,8 @@ actions!(
         MinifyJson,
         OpenInBrowser,
         ToggleTerminal,
+        NewWindow,
+        CloseWindow,
         NewTerminal,
         RunClaude,
         RunCodex,
@@ -126,6 +128,8 @@ pub fn init(cx: &mut App) {
     // Bindings first: `set_menus` copies shortcuts from the keymap.
     cx.bind_keys([
         KeyBinding::new(k!("n"), NewFile, None),
+        KeyBinding::new(k!("shift-n"), NewWindow, None),
+        KeyBinding::new(k!("shift-w"), CloseWindow, None),
         KeyBinding::new(k!(","), OpenSettings, None),
         KeyBinding::new(k!("o"), OpenFile, None),
         KeyBinding::new(k!("shift-o"), OpenFolder, None),
@@ -245,6 +249,7 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
     ]));
     let mut file = vec![
         MenuItem::action(tr("新建", "New"), NewFile),
+        MenuItem::action(tr("新建窗口", "New Window"), NewWindow),
         MenuItem::action(tr("打开…", "Open…"), OpenFile),
         MenuItem::action(tr("打开文件夹…", "Open Folder…"), OpenFolder),
         MenuItem::submenu(Menu::new(tr("打开最近", "Open Recent")).items({
@@ -268,6 +273,7 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
         MenuItem::action(tr("把文件夹转为 UTF-8…", "Convert Folder to UTF-8…"), ConvertFolder),
         MenuItem::separator(),
         MenuItem::action(tr("关闭标签页", "Close Tab"), CloseTab),
+        MenuItem::action(tr("关闭窗口", "Close Window"), CloseWindow),
         MenuItem::action(tr("关闭文件夹", "Close Folder"), CloseFolder),
     ];
     if !cfg!(target_os = "macos") {

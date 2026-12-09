@@ -1237,3 +1237,104 @@ async fn terminal_runs_commands_and_reloads_changed_files(cx: &mut TestAppContex
     cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
     assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).terminal_count()) == 0));
 }
+
+#[gpui_kit::test]
+async fn several_windows_one_project_each(cx: &mut TestAppContext) {
+    use mojipad::windows;
+    let dir = scratch("windows");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"language_servers": false}"#).unwrap();
+    let (a, b) = (dir.join("proj-a"), dir.join("proj-b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(a.join("x.txt"), "in a").unwrap();
+    std::fs::write(b.join("y.txt"), "in b").unwrap();
+    let (a, b) = (a.canonicalize().unwrap(), b.canonicalize().unwrap());
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        mojipad::actions::init(cx);
+    });
+
+    // First launch with folder A: the empty first window takes it.
+    let launch = cx.update(|cx| windows::launch(data.clone(), vec![a.clone()], cx));
+    launch.await;
+    cx.run_until_parked();
+    let all = |cx: &mut TestAppContext| cx.update(|cx| windows::workspaces(cx));
+    let folders = |cx: &mut TestAppContext| {
+        let mut f: Vec<Option<PathBuf>> = cx.update(|cx| windows::workspaces(cx).iter().map(|w| w.read(cx).folder()).collect());
+        f.sort();
+        f
+    };
+    assert_eq!(folders(cx), vec![Some(a.clone())]);
+
+    // Another project opens in its own window; opening A again doesn't.
+    cx.update(|cx| windows::route(vec![b.clone()], cx));
+    cx.run_until_parked();
+    cx.update(|cx| windows::route(vec![a.clone()], cx));
+    cx.run_until_parked();
+    assert_eq!(folders(cx), vec![Some(a.clone()), Some(b.clone())]);
+
+    // Files go to the window of their project.
+    cx.update(|cx| windows::route(vec![a.join("x.txt"), b.join("y.txt")], cx));
+    cx.run_until_parked();
+    let tabs_of = |cx: &mut TestAppContext, root: &Path| -> Vec<String> {
+        cx.update(|cx| {
+            let w = windows::workspaces(cx).into_iter().find(|w| w.read(cx).folder().as_deref() == Some(root)).unwrap();
+            w.read(cx).tabs(cx).iter().filter_map(|t| t.path.as_ref()?.file_name().map(|n| n.to_string_lossy().into_owned())).collect()
+        })
+    };
+    assert_eq!(tabs_of(cx, &a), vec!["x.txt"]);
+    assert_eq!(tabs_of(cx, &b), vec!["y.txt"]);
+
+    // Opening another folder from a window with a project: a new window.
+    let c = dir.join("proj-c");
+    std::fs::create_dir_all(&c).unwrap();
+    let c = c.canonicalize().unwrap();
+    let wa = all(cx).into_iter().find(|w| cx.update(|cx| w.read(cx).folder()) == Some(a.clone())).unwrap();
+    let ha = cx.update(|cx| windows::window_of(&wa, cx)).unwrap();
+    cx.update_window(ha, |_, window, cx| wa.update(cx, |w, cx| w.open_folder(c.clone(), window, cx))).unwrap();
+    cx.run_until_parked();
+    assert_eq!(folders(cx), vec![Some(a.clone()), Some(b.clone()), Some(c.clone())]);
+
+    // Settings changed in one window reach the others.
+    let before = cx.update(|cx| wa.read(cx).font_size());
+    cx.update_window(ha, |_, window, cx| window.dispatch_action(Box::new(mojipad::actions::ZoomIn), cx)).unwrap();
+    cx.run_until_parked();
+    let sizes: Vec<f32> = cx.update(|cx| windows::workspaces(cx).iter().map(|w| w.read(cx).font_size()).collect());
+    assert!(sizes.iter().all(|s| *s == before + 1.0), "{sizes:?}");
+
+    // Closing a window without unsaved changes forgets it.
+    let wc = all(cx).into_iter().find(|w| cx.update(|cx| w.read(cx).folder()) == Some(c.clone())).unwrap();
+    let hc = cx.update(|cx| windows::window_of(&wc, cx)).unwrap();
+    cx.update_window(hc, |_, window, cx| window.dispatch_action(Box::new(mojipad::actions::CloseWindow), cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(folders(cx), vec![Some(a.clone()), Some(b.clone())]);
+
+    // A window with unsaved text asks before closing.
+    let wb = all(cx).into_iter().find(|w| cx.update(|cx| w.read(cx).folder()) == Some(b.clone())).unwrap();
+    let hb = cx.update(|cx| windows::window_of(&wb, cx)).unwrap();
+    cx.update_window(hb, |_, window, cx| window.input("edited ", cx)).unwrap();
+    cx.update_window(hb, |_, window, cx| window.dispatch_action(Box::new(mojipad::actions::CloseWindow), cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(all(cx).len(), 2, "still open: it asked");
+    cx.update_window(hb, |_, window, cx| window.click("cancel-close-window", cx)).unwrap();
+
+    // Quit and launch again: both windows come back with their tabs and edits.
+    cx.update(windows::persist_all);
+    for w in all(cx) {
+        let h = cx.update(|cx| windows::window_of(&w, cx)).unwrap();
+        cx.update_window(h, |_, window, _| window.remove_window()).unwrap();
+    }
+    cx.run_until_parked();
+    let launch = cx.update(|cx| windows::launch(data.clone(), vec![], cx));
+    launch.await;
+    cx.run_until_parked();
+    assert_eq!(folders(cx), vec![Some(a.clone()), Some(b.clone())]);
+    assert_eq!(tabs_of(cx, &a), vec!["x.txt"]);
+    let b_text: String = cx.update(|cx| {
+        let w = windows::workspaces(cx).into_iter().find(|w| w.read(cx).folder().as_deref() == Some(b.as_path())).unwrap();
+        w.read(cx).tabs(cx).iter().find(|t| t.path.as_ref().is_some_and(|p| p.ends_with("y.txt"))).unwrap().text.clone()
+    });
+    assert!(b_text.contains("edited "), "{b_text:?}");
+}

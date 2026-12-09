@@ -111,6 +111,7 @@ Ctrl instead of ⌘ on Windows and Linux.
 |---|---|
 | New / Open / Save / Save As | ⌘N / ⌘O / ⌘S / ⇧⌘S |
 | Open folder / Go to file / Sidebar | ⇧⌘O / ⌘P / ⌘B |
+| New window / close window | ⇧⌘N / ⇧⌘W |
 | Source Control / commit from the message box | ⌃⇧G / ⌘↩ |
 | Ask AI (on the selection) / accept the result | ⌘K / ⌘↩ |
 | Markdown / HTML preview beside the text | ⇧⌘V |
@@ -167,6 +168,13 @@ installed):
   (or read from `DEEPSEEK_API_KEY`, `MINIMAX_API_KEY`, `ANTHROPIC_API_KEY`).
   Only the selection (or the document, or the diff) is sent, and only when
   you ask.
+
+**Windows, one project each**: File → New Window (⇧⌘N); opening another
+folder — from a window that already has one, from the Finder, or with
+`mojipad ~/other-project` — gives it its own window (or brings back the one
+that has it). Files go to the window whose folder holds them. Quitting keeps
+every window, with its tabs and unsaved text, for next time; settings are
+shared and change everywhere at once.
 
 **Terminal** (⌃\`, View → Terminal): your shell in a panel under the editor,
 in the folder you opened — run Claude Code, Codex or any CLI there (the ⌄
@@ -271,7 +279,7 @@ the BOM, convert line endings.
 
 ## Status
 
-Version 0.8 (the terminal is in the next release). Planned next:
+Version 0.9. Planned next:
 - **AI chat panel:** ask about the project and let it edit several files,
   each change shown for approval.
 - **Completion:** inline suggestions as you type (DeepSeek FIM and others).

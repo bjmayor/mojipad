@@ -124,6 +124,11 @@ impl Workspace {
     /// Show `dir` in the sidebar.
     pub fn open_folder(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let dir = mojipad_core::file::canonical(&dir);
+        // Another project: in its own window (or the one that has it open).
+        if crate::windows::managed(cx) && self.sidebar.root.as_ref().is_some_and(|r| *r != dir) {
+            cx.defer(move |cx| crate::windows::route(vec![dir], cx));
+            return;
+        }
         if self.sidebar.root.as_ref() != Some(&dir) {
             self.sidebar = Sidebar { root: Some(dir.clone()), ..Default::default() };
         }
@@ -424,7 +429,7 @@ impl Workspace {
             }
             None => {
                 let mut files: Vec<PathBuf> = self.docs.iter().filter_map(|d| d.path.clone()).collect();
-                for p in self.recent.paths() {
+                for p in self.recent.borrow().paths().iter() {
                     if p.is_file() && !files.contains(p) {
                         files.push(p.clone());
                     }

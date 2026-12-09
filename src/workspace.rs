@@ -19,6 +19,8 @@ use gpui_kit::*;
 use mojipad_core::encoding_rs;
 use mojipad_core::encoding::{self, Confidence, Detection, Evidence, LineEnding, TextEncoding};
 use mojipad_core::memory::EncodingMemory;
+use std::cell::RefCell;
+use std::rc::Rc;
 use mojipad_core::recent::RecentFiles;
 use mojipad_core::mojibake::{self, Repair};
 use mojipad_core::file::{self, DiskStamp};
@@ -284,8 +286,14 @@ pub struct Workspace {
     data_dir: PathBuf,
     store: SessionStore,
     /// Encodings the user picked by hand, per file.
-    memory: EncodingMemory,
-    recent: RecentFiles,
+    memory: Rc<RefCell<EncodingMemory>>,
+    recent: Rc<RefCell<RecentFiles>>,
+    /// The settings as last saved or received, to notice changes.
+    settings_json: String,
+    /// This window was closed: its session folder is gone, don't write it.
+    closed: bool,
+    /// Where the window is, for the next launch.
+    pub(crate) last_bounds: Option<Bounds<Pixels>>,
     find: FindBar,
     vim: mojipad_core::vim::Vim,
     /// The document vim state belongs to (reset on tab switch).
@@ -399,7 +407,12 @@ fn language_label(token: &str) -> String {
 
 impl Workspace {
     pub fn new(dir: PathBuf, initial: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store = SessionStore::new(dir.join("session"));
+        Self::new_in(dir, crate::windows::FIRST_SLOT, initial, window, cx)
+    }
+
+    /// A window whose session lives in the data dir's `slot` folder.
+    pub fn new_in(dir: PathBuf, slot: &str, initial: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = SessionStore::new(dir.join(slot));
         let settings: Settings = std::fs::read(dir.join("settings.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -411,15 +424,16 @@ impl Workspace {
             cx.observe_window_appearance(window, |this, window, cx| this.system_appearance_changed(window, cx)),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
+                    crate::windows::touched(window.window_handle(), cx);
                     this.check_disk(window, cx);
                     this.scm_refresh(cx);
                 }
             }),
         ];
 
-        let memory_file = dir.join("encodings.json");
-        let recent = RecentFiles::load(dir.join("recent.json"));
-        crate::actions::set_menus(cx, recent.paths());
+        let shared = crate::windows::shared(&dir, cx);
+        crate::actions::set_menus(cx, shared.recent.borrow().paths());
+        let settings_json = serde_json::to_string(&settings).unwrap_or_default();
         let find = FindBar::new(window, cx);
         let (cmdline, cmdline_sub) = Self::new_cmdline(window, cx);
         let quick = sidebar::QuickOpen::new(window, cx);
@@ -448,8 +462,11 @@ impl Workspace {
             editors_dirty: false,
             data_dir: dir,
             store,
-            memory: EncodingMemory::load(memory_file),
-            recent,
+            memory: shared.memory,
+            recent: shared.recent,
+            settings_json,
+            closed: false,
+            last_bounds: None,
             find,
             vim: mojipad_core::vim::Vim::new(),
             vim_doc: 0,
@@ -746,7 +763,8 @@ impl Workspace {
             );
             return;
         }
-        match file::load_preferring(&path, tld(), self.memory.get(&path)) {
+        let remembered = self.memory.borrow().get(&path);
+        match file::load_preferring(&path, tld(), remembered) {
             Ok(l) => {
                 self.add_recent(&path, cx);
                 // Replace the pristine empty tab the app starts with.
@@ -805,14 +823,15 @@ impl Workspace {
     }
 
     fn add_recent(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if self.recent.add(path) {
-            crate::actions::set_menus(cx, self.recent.paths());
+        let changed = self.recent.borrow_mut().add(path);
+        if changed {
+            crate::actions::set_menus(cx, self.recent.borrow().paths());
         }
     }
 
     /// Recently opened files, most recent first.
     pub fn recent_files(&self) -> Vec<PathBuf> {
-        self.recent.paths().to_vec()
+        self.recent.borrow().paths().to_vec()
     }
 
     fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1058,7 +1077,7 @@ impl Workspace {
         }
         match file::load_with(&path, TextEncoding::new(enc)) {
             Ok(l) => {
-                self.memory.set(&path, Some(enc));
+                self.memory.borrow_mut().set(&path, Some(enc));
                 let di = DocInit::from_loaded(path, l);
                 let doc = &mut self.docs[self.active];
                 doc.encoding_settled = true;
@@ -1250,7 +1269,8 @@ impl Workspace {
                 }
             } else {
                 let Some(path) = t.path.clone() else { continue };
-                let loaded = file::load_preferring(&path, tld(), self.memory.get(&path));
+                let remembered = self.memory.borrow().get(&path);
+                let loaded = file::load_preferring(&path, tld(), remembered);
                 let Ok(l) = loaded else { continue };
                 let mut di = DocInit::from_loaded(path, l);
                 di.cursor = Some(t.cursor);
@@ -1297,6 +1317,9 @@ impl Workspace {
     }
 
     fn schedule_persist(&mut self, cx: &mut Context<Self>) {
+        if self.closed {
+            return;
+        }
         self.persist_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(1500)).await;
             let Ok((session, buffers, dir)) = this.update(cx, |this, cx| {
@@ -1320,6 +1343,9 @@ impl Workspace {
     /// Write the session synchronously (quitting).
     pub fn persist_now(&mut self, cx: &mut App) {
         self.persist_task = None;
+        if self.closed {
+            return;
+        }
         let (session, buffers) = self.snapshot(cx);
         for (id, text) in &buffers {
             let _ = self.store.save_buffer(*id, text);
@@ -1329,6 +1355,83 @@ impl Workspace {
             let _ = std::fs::create_dir_all(&self.data_dir);
             let _ = file::write(&self.data_dir.join("settings.json"), &json);
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Windows
+
+    /// Settings changed here: save them and pass them to the other windows.
+    fn sync_settings(&mut self, cx: &mut Context<Self>) {
+        let Ok(json) = serde_json::to_string(&self.settings) else { return };
+        if json == self.settings_json {
+            return;
+        }
+        self.settings_json = json.clone();
+        if let Ok(pretty) = serde_json::to_vec_pretty(&self.settings) {
+            let _ = std::fs::create_dir_all(&self.data_dir);
+            let _ = file::write(&self.data_dir.join("settings.json"), &pretty);
+        }
+        let from = cx.entity_id();
+        cx.defer(move |cx| crate::windows::settings_changed(from, json, cx));
+    }
+
+    /// Another window changed the settings.
+    pub(crate) fn adopt_settings(&mut self, json: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(s) = serde_json::from_str::<Settings>(json) else { return };
+        self.settings = s;
+        self.settings_json = json.to_string();
+        self.appearance_dirty = true;
+        self.editors_dirty = true;
+        self.apply_appearance(window, cx);
+        cx.notify();
+    }
+
+    /// The editor font size (tests).
+    pub fn font_size(&self) -> f32 {
+        self.settings.font_size
+    }
+
+    /// Tabs with unsaved changes.
+    pub fn unsaved_count(&self) -> usize {
+        self.docs.iter().filter(|d| d.dirty && d.panel.is_none() && d.compare.is_none()).count()
+    }
+
+    /// Nothing open: no folder, no file, no text.
+    pub fn is_blank(&self, cx: &App) -> bool {
+        self.sidebar.root.is_none() && self.docs.iter().all(|d| d.path.is_none() && !d.dirty && d.panel.is_none() && d.editor.read(cx).text().len() == 0)
+    }
+
+    pub(crate) fn stop_persisting(&mut self) {
+        self.closed = true;
+        self.persist_task = None;
+    }
+
+    /// Closing a window with unsaved changes (not the last one: that one
+    /// keeps them for next time).
+    pub(crate) fn ask_close_window(&mut self, unsaved: usize, window: &mut Window, cx: &mut Context<Self>) {
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title(if crate::i18n::is_zh() {
+                    format!("这个窗口里有 {unsaved} 个文件没保存")
+                } else {
+                    format!("{unsaved} file(s) in this window have unsaved changes")
+                })
+                .child(tr("关闭窗口会丢掉这些修改。", "Closing the window discards them."))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(Button::new("cancel-close-window").label(tr("取消", "Cancel")).on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("discard-close-window").danger().label(tr("不保存，关闭窗口", "Discard and Close")).on_click(
+                            |_, window, cx| {
+                                window.close_dialog(cx);
+                                crate::windows::forget(window.window_handle(), cx);
+                                window.remove_window();
+                            },
+                        )),
+                )
+        });
     }
 
     // ---------------------------------------------------------------------
@@ -1510,15 +1613,15 @@ impl Workspace {
         if a.path.exists() {
             self.open_path(a.path.clone(), window, cx);
         } else {
-            self.recent.remove(&a.path);
-            crate::actions::set_menus(cx, self.recent.paths());
+            self.recent.borrow_mut().remove(&a.path);
+            crate::actions::set_menus(cx, self.recent.borrow().paths());
             let msg = format!("{}{}", tr("文件已不存在：", "The file no longer exists: "), a.path.display());
             self.notify_error(msg, window, cx);
         }
     }
 
     fn on_clear_recent(&mut self, _: &ClearRecent, _: &mut Window, cx: &mut Context<Self>) {
-        self.recent.clear();
+        self.recent.borrow_mut().clear();
         crate::actions::set_menus(cx, &[]);
     }
 
@@ -1560,8 +1663,12 @@ impl Workspace {
     }
 
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
-        self.persist_now(cx);
-        cx.quit();
+        if crate::windows::managed(cx) {
+            cx.defer(crate::windows::quit);
+        } else {
+            self.persist_now(cx);
+            cx.quit();
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -1653,7 +1760,7 @@ impl Workspace {
                                     doc.encoding_settled = true;
                                     if let Some(p) = doc.path.clone() {
                                         let enc = doc.encoding.encoding;
-                                        this.memory.set(&p, Some(enc));
+                                        this.memory.borrow_mut().set(&p, Some(enc));
                                     }
                                     cx.notify();
                                 })),
@@ -1985,6 +2092,10 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.show_lsp_notes(window, cx);
+        self.sync_settings(cx);
+        // Opening a window sizes its content; the frame adds the title bar.
+        let frame = window.window_bounds().get_bounds();
+        self.last_bounds = Some(Bounds::new(frame.origin, window.viewport_size()));
         self.sync_appearance(window, cx);
         if std::mem::take(&mut self.editors_dirty) {
             cx.defer_in(window, |this, window, cx| this.update_all_editors(window, cx));
@@ -2132,6 +2243,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &MinifyJson, w, cx| this.format_document(true, w, cx)))
             .on_action(cx.listener(|this, _: &OpenInBrowser, w, cx| this.open_in_browser(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| this.toggle_terminal(w, cx)))
+            // Deferred: the window list reads every workspace, this one included.
+            .on_action(cx.listener(|_, _: &NewWindow, _, cx| cx.defer(|cx| crate::windows::open_new(Vec::new(), cx).detach())))
+            .on_action(cx.listener(|_, _: &CloseWindow, w, cx| w.defer(cx, crate::windows::close)))
             .on_action(cx.listener(|this, _: &NewTerminal, w, cx| this.new_terminal(None, w, cx)))
             .on_action(cx.listener(|this, _: &RunClaude, w, cx| this.new_terminal(Some(terminal::Agent::Claude), w, cx)))
             .on_action(cx.listener(|this, _: &RunCodex, w, cx| this.new_terminal(Some(terminal::Agent::Codex), w, cx)))

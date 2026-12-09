@@ -439,7 +439,7 @@ impl Workspace {
                 // Open tabs of converted files: reload them as UTF-8 and
                 // forget any encoding remembered for them.
                 for path in &ok {
-                    this.memory.set(path, None);
+                    this.memory.borrow_mut().set(path, None);
                     if let Some(i) = this.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| same_file(p, path))) {
                         this.docs[i].encoding = TextEncoding { encoding: encoding_rs::UTF_8, bom };
                         this.reload(i, window, cx);

@@ -1,6 +1,15 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.9 / 新功能 — a terminal for your AI agents, and a window per project
+
+- **Built-in terminal** (⌃\`, View → Terminal): your shell under the editor, in the project folder. Start Claude Code or Codex from the ⌄ next to +. Files they change reload in the editor as you watch (files with unsaved edits are never overwritten), and the file tree and Source Control follow. Full color, Chinese input, mouse selection, ⌘C / ⌘V, ⌘K to clear, ⇧Enter for a new line in agent prompts, ⌘-click a `path:line` or URL in the output to open it.
+  内置终端（⌃\`，或「显示 → 终端」）：编辑器下方、项目目录里的 shell。＋ 旁边的 ⌄ 一键启动 Claude Code / Codex。它们改的文件在编辑器里实时刷新（有未保存修改的文件不会被覆盖），文件树和版本控制也跟着更新。全彩色、中文输入法、鼠标选择、⌘C / ⌘V、⌘K 清屏、⇧回车在 Agent 输入框换行，⌘ 点击输出里的 `路径:行号` 或网址直接打开。
+- **Several windows, one project each** (File → New Window, ⇧⌘N): opening another folder gives it its own window; files go to the window of their project; every window comes back after quitting, with its tabs and unsaved text. Settings are shared and apply everywhere at once.
+  多窗口：「文件 → 新建窗口」（⇧⌘N）；打开另一个项目会开新窗口，文件自动交给所属项目的窗口；退出后所有窗口连同标签页和未保存内容都会恢复。设置所有窗口共用，改一处处处生效。
+- Settings are saved as soon as they change (they used to be saved only when quitting).
+  设置一改就保存（以前只在退出时保存）。
+
 ### What's new in 0.8 / 新功能 — previews, formatting and diagrams
 
 - **Markdown and HTML preview** (⇧⌘V): Edit, Split or Preview above the text. Tables, code blocks and local images render; ticking a task box in the preview updates the source. In Markdown, Enter continues a list and ends it on an empty item.
