@@ -1166,6 +1166,8 @@ mod tests {
         git(&dir, &["config", "user.name", "Tester"]);
         git(&dir, &["config", "user.email", "t@example.com"]);
         git(&dir, &["config", "commit.gpgsign", "false"]);
+        // Windows runners convert line endings on checkout.
+        git(&dir, &["config", "core.autocrlf", "false"]);
         git(&dir, &["checkout", "-q", "-b", "main"]);
         Some(Repo::of(&dir).unwrap())
     }

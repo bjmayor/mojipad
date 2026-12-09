@@ -25,6 +25,15 @@ lipo -create -output "$APP/Contents/MacOS/mojipad" \
   target/aarch64-apple-darwin/release/mojipad \
   target/x86_64-apple-darwin/release/mojipad
 
+# CI runners have little disk left after two release builds: drop the
+# intermediate files (the binaries are copied into the app already).
+if [ -n "${CI:-}" ]; then
+  for t in aarch64-apple-darwin x86_64-apple-darwin; do
+    rm -rf "target/$t/release/deps" "target/$t/release/build" "target/$t/release/incremental"
+  done
+  df -h . | tail -1
+fi
+
 ICONSET="$(mktemp -d)/AppIcon.iconset"
 mkdir -p "$ICONSET"
 for s in 16 32 128 256 512; do

@@ -876,6 +876,7 @@ async fn source_control(cx: &mut TestAppContext) {
     run(&["config", "user.name", "T"]);
     run(&["config", "user.email", "t@example.com"]);
     run(&["config", "commit.gpgsign", "false"]);
+    run(&["config", "core.autocrlf", "false"]);
     run(&["checkout", "-q", "-b", "main"]);
     let a = dir.join("a.txt");
     std::fs::write(&a, "one\ntwo\nthree\n").unwrap();
