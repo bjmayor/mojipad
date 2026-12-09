@@ -136,7 +136,18 @@ fi
 STAGE="$(mktemp -d)"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+# hdiutil's own size guess is sometimes too small ("No space left on
+# device"): give it room, and retry (it also fails now and then when the
+# disk is busy).
+SIZE_MB=$(( $(du -sm "$STAGE" | cut -f1) * 2 + 40 ))
+for attempt in 1 2 3; do
+  if hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -size "${SIZE_MB}m" -fs HFS+ -ov -format UDZO "$DMG" >/dev/null; then
+    break
+  fi
+  [ "$attempt" = 3 ] && exit 1
+  echo "hdiutil failed, retrying…"
+  sleep 10
+done
 rm -rf "$STAGE"
 
 if [ -n "$IDENTITY" ]; then
