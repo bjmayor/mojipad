@@ -24,11 +24,14 @@ pub struct Server {
     pub name: &'static str,
     pub exe: PathBuf,
     pub args: &'static [&'static str],
+    /// Folders ahead of the usual `PATH` (the project's runtime).
+    pub path_first: Vec<PathBuf>,
+    pub env: Vec<(String, String)>,
 }
 
 /// The installed server to use for `lang` (the first that works), if any.
 pub fn server_for(lang: Lang) -> Option<Server> {
-    crate::servers::discover(lang, None).first().map(crate::servers::Found::server)
+    crate::servers::discover(lang, None, &Default::default()).first().map(crate::servers::Found::server)
 }
 
 /// LSP `languageId` of a language.
@@ -105,7 +108,7 @@ impl Client {
     /// handshake.
     pub fn start(server: Server, root: &Path) -> Result<Client, String> {
         let mut cmd = Command::new(&server.exe);
-        cmd.args(server.args).env("PATH", crate::servers::spawn_path(&server.exe)).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.args(server.args).env("PATH", crate::servers::spawn_path_with(&server.path_first, &server.exe)).envs(server.env.iter().map(|(k, v)| (k, v))).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

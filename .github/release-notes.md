@@ -1,6 +1,19 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.6 / 新功能
+
+- **Source Control for Git and SVN** (⌃⇧G): see every change in the sidebar, click for its diff, stage / unstage / discard, commit (⌘↩) or amend, stash; switch and create branches, fetch, pull, push.
+  Git / SVN 版本控制（⌃⇧G）：侧边栏列出所有改动，点开看对比；暂存、取消暂存、放弃修改，提交（⌘↩）或修改上次提交，储藏；切换和新建分支，获取、拉取、推送。
+- **History and Blame**: the history of the repository or of one file, each commit's files and diffs; who last changed every line.
+  历史和逐行追溯：仓库或单个文件的提交历史、每次提交改了哪些文件；每一行最后是谁改的。
+- **Merge conflicts**: conflict blocks colored in the editor with Keep Current / Keep Incoming / Keep Both, then mark resolved; continue or abort a merge or rebase.
+  合并冲突：编辑器里给冲突块上色，一键保留当前、传入或两者，然后标记已解决；继续或中止合并、变基。
+- **Revert Change at Caret** (undoable), and changed files colored in the file tree.
+  还原光标处的修改（可撤销），文件树里给有改动的文件上色。
+- **Language servers follow the project's versions**: `rust-toolchain.toml`, `.nvmrc`, `.python-version`, `.tool-versions`, `mise.toml` …, or `.mojipad/settings.json` to pin a server version; a missing version installs in one click. Project files can only name versions, never programs to run.
+  语言服务器按项目指定的版本：`rust-toolchain.toml`、`.nvmrc`、`.python-version`、`.tool-versions`、`mise.toml` 等，或用 `.mojipad/settings.json` 指定语言服务器版本；没装就一键安装。项目文件只能写版本号，不能指定要运行的程序。
+
 ### What's new in 0.5 / 新功能
 
 - **Material 3 themes**: pick one color (14 Material swatches or any color) and Google's dynamic color algorithm generates matching light and dark themes for the whole window and the syntax highlighting, with readable contrast guaranteed.

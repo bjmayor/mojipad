@@ -227,3 +227,21 @@ Vim 模式在「显示」菜单打开，默认关闭。
 - 主题文件：`<数据目录>/themes/*.json`，存在时才监听（测试里不起文件监听线程）；「存为文件」导出当前浅/深两套。
 - 修复 Windows 路径：canonicalize 的 `\\?\` 前缀导致 file URI 错误（语言服务器在 Windows 上找不到文档），统一用 `file::canonical`。
 
+
+## 项目指定版本（2026-12-09）
+
+- `mojipad-core::pins`：从项目根往上找最近的 `.mojipad/settings.json`（`language_servers` 里按服务器名或语言键写版本）、`rust-toolchain(.toml)`、`.nvmrc`/`.node-version`/`.python-version`/`.ruby-version`/`.go-version`、`.tool-versions`、`mise.toml`。
+- 安全：项目文件只能给版本（路径会被拒绝并警告）；不执行项目里的 `.venv/bin`、`node_modules/.bin` 等程序。运行时只在用户自己装的版本管理器目录里找（nvm/fnm/volta/asdf/mise/pyenv/rbenv/chruby/gvm/~/sdk）。
+- `servers::Want`：语言的服务器版本 pin + 运行时；`discover` 先看指定运行时的 bin（Source::Pinned），Rust 用 `rustup which --toolchain`（RUSTUP_AUTO_INSTALL=0）；`pick`：满足 pin 的 > 用户选的路径 > 第一个。启动时指定运行时排在 PATH 最前，Rust 设 RUSTUP_TOOLCHAIN。
+- 缺版本：通知（每会话每个版本一次，可"不再提示"），一键 `install(spec, Some(version))`：npm `pkg@ver`、`go install …@vX`、`rustup toolchain install X --profile minimal --component rust-analyzer`、clangd 按 tag（macOS 提示 brew llvm@N）、dotnet `--version`。状态栏写"（项目要 X）"，菜单列出指定来源（点开文件），pin 满足时其他副本不可选。保存 pin 文件会重读。
+- 验证：rust-toolchain 1.87 → 一键装上 1.87 的 rust-analyzer，跳转定义正确（ignored 测试 `pinned_rust_toolchain`）；`.mojipad` 指定 intelephense 1.10 → npm 装上 1.10.4 并启动。
+- 未做：项目自带 `.venv` / `node_modules` 里的服务器（需要"信任此项目"机制）；运行时缺失只在菜单显示，不提供安装。
+
+## Git/SVN 版本控制（2026-12-09）
+
+用户选了最全的方案 C（之前只读）。
+- `mojipad-core::scm`：`Repo::of`（找 .git / 最上层 .svn）；`state()`（git `status --porcelain=v2 -z --branch`，SVN `svn status`），stage/unstage/discard（未跟踪文件删除）、commit（消息走临时文件，-a / --amend；SVN 指定路径）、branches/switch/create_branch、fetch/pull/push（无上游时 `push -u`）、log（--follow，分页）/show/commit_files/file_at、blame（porcelain / svn --xml）、stash 列表/push -u/apply/pop/drop/show、resolved/abort/continue；冲突块解析 `conflicts` + `resolution` + `line_span`。所有命令：LC_ALL=C、GIT_TERMINAL_PROMPT=0、svn --non-interactive、PATH 带上登录 shell 的（hooks 要用）、超时（本地 60s，网络 5min）。日期用 jiff 转本地时区。
+- 测试：真实临时仓库跑完整流程（含合并冲突、bare 远程 push/pull、svnadmin 建的 SVN 仓库）。
+- 界面 `src/workspace/scm.rs`：侧边栏「文件 | 版本控制 n」两个标签；分组列表（悬停显示 + − ↶ ✓ 按钮）、分支菜单、拉取/推送、提交框（⌘↩，Textarea 的 PressEnter secondary 事件，不能用 "Input" 上下文的快捷键，否则编辑器里也会触发）、修改上次、正在合并/变基条（继续/中止）、储藏区。历史标签页（左列表右详情，点文件看对比）、追溯标签页、冲突条（保留当前/传入/两者，上下跳转，保存并标记已解决）、还原光标处的修改。文件树按状态上色。刷新时机：打开文件夹、窗口激活、保存、命令完成后。
+- 截图：调试钩子 `MOJIPAD_DEBUG_SCM=scm|files|history|file-history|blame`（同步读取，因为后台窗口不重绘）。
+- 未做：按行/块暂存（hunk staging）、提交图（graph）、rebase 交互、SVN 切换分支、凭据输入（依赖 ssh-agent / credential helper，不弹密码框）。

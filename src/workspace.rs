@@ -33,6 +33,7 @@ mod compare;
 mod find;
 mod folder;
 mod lsp;
+mod scm;
 mod sidebar;
 mod vcs;
 mod vim;
@@ -164,6 +165,8 @@ struct Doc {
     /// Vim block cursor.
     vim_block: Option<gpui_kit::component::input::RangeDecorationCollection>,
     vim_block_at: Option<std::ops::Range<usize>>,
+    /// Merge conflict blocks in the text.
+    conflicts: scm::DocConflicts,
     _sub: Subscription,
 }
 
@@ -273,6 +276,7 @@ pub struct Workspace {
     sidebar: sidebar::Sidebar,
     code: code::CodeNav,
     lsp: lsp::LspState,
+    scm: scm::Scm,
     quick: sidebar::QuickOpen,
     /// The pointer is over a Quick Open result (don't close on blur).
     quick_hovered: bool,
@@ -385,6 +389,7 @@ impl Workspace {
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.check_disk(window, cx);
+                    this.scm_refresh(cx);
                 }
             }),
         ];
@@ -395,6 +400,7 @@ impl Workspace {
         let find = FindBar::new(window, cx);
         let (cmdline, cmdline_sub) = Self::new_cmdline(window, cx);
         let quick = sidebar::QuickOpen::new(window, cx);
+        let scm = scm::Scm::new(window, cx);
         let weak = cx.weak_entity();
         let intercept = cx.intercept_keystrokes(move |ev, window, cx| {
             let _ = weak.update(cx, |this, cx| {
@@ -424,6 +430,7 @@ impl Workspace {
             sidebar: Default::default(),
             code: Default::default(),
             lsp: Default::default(),
+            scm,
             quick,
             quick_hovered: false,
             persist_task: None,
@@ -446,6 +453,30 @@ impl Workspace {
         this.after_tab_change(window, cx);
         // Screenshots: open the find bar with a query (debug builds only;
         // "re:" prefix = regex, "|" separates the replacement).
+        // Screenshots: "scm", "history", "file-history" or "blame".
+        #[cfg(debug_assertions)]
+        if let Ok(what) = std::env::var("MOJIPAD_DEBUG_SCM") {
+            cx.defer_in(window, move |this, window, cx| match what.as_str() {
+                "history" | "file-history" | "blame" => {
+                    match what.as_str() {
+                        "history" => this.open_history(false, window, cx),
+                        "file-history" => this.open_history(true, window, cx),
+                        _ => this.open_blame(window, cx),
+                    }
+                    this.scm_fill_now(cx);
+                }
+                "files" => {
+                    this.scm_refresh_now(cx);
+                    if let Some(src) = this.sidebar.root.as_ref().map(|r| r.join("src")).filter(|d| d.is_dir()) {
+                        this.toggle_tree_dir(&src, cx);
+                    }
+                }
+                _ => {
+                    this.show_source_control(window, cx);
+                    this.scm_refresh_now(cx);
+                }
+            });
+        }
         #[cfg(debug_assertions)]
         if std::env::var_os("MOJIPAD_DEBUG_SETTINGS").is_some() {
             cx.defer_in(window, |this, window, cx| this.open_settings(window, cx));
@@ -583,6 +614,7 @@ impl Workspace {
                     this.find_doc_changed(cx);
                 }
                 this.schedule_vcs_marks(id, cx);
+                this.schedule_conflict_scan(id, false, cx);
                 this.schedule_lsp_sync(id, cx);
             }
             cx.notify();
@@ -617,6 +649,7 @@ impl Workspace {
             lsp_task: None,
             vim_block: None,
             vim_block_at: None,
+            conflicts: Default::default(),
             _sub: sub,
         });
         let ix = self.docs.len() - 1;
@@ -660,6 +693,7 @@ impl Workspace {
                 let ix = self.add_doc(DocInit::from_loaded(path, l), window, cx);
                 let id = self.docs[ix].id;
                 self.refresh_vcs(id, cx);
+                self.schedule_conflict_scan(id, true, cx);
                 if replace {
                     self.docs.remove(0);
                     self.active = ix - 1;
@@ -854,7 +888,8 @@ impl Workspace {
                 if let Some(p) = self.doc_ix(id).and_then(|ix| self.docs[ix].path.clone()) {
                     self.index_saved(&p, &text);
                 }
-                self.lsp_saved(id);
+                self.lsp_saved(id, cx);
+                self.scm_refresh(cx);
                 if close_after {
                     self.remove_tab(id, window, cx);
                 } else {
@@ -1097,6 +1132,7 @@ impl Workspace {
         });
         let id = doc.id;
         self.schedule_vcs_marks(id, cx);
+        self.schedule_conflict_scan(id, true, cx);
         self.schedule_persist(cx);
     }
 
@@ -1107,6 +1143,7 @@ impl Workspace {
         let Some(session) = self.store.load() else { return };
         if let Some(root) = session.folder.clone() {
             self.restore_folder(root, session.expanded.clone(), session.sidebar_hidden);
+            self.scm_refresh(cx);
         }
         for t in &session.tabs {
             self.next_id = self.next_id.max(t.id + 1);
@@ -1859,6 +1896,7 @@ impl Render for Workspace {
         let doc = &self.docs[active];
         let banner = self.render_banner(doc, cx);
         let find_bar = self.render_find_bar(cx);
+        let conflict_bar = self.render_conflict_bar(cx);
         let cmdline = self.render_cmdline(cx);
         let status = self.render_status(doc, window, cx);
         let editor = Editor::new(&doc.editor)
@@ -1885,6 +1923,7 @@ impl Render for Workspace {
             .child(tabs)
             .children(banner)
             .children(find_bar)
+            .children(conflict_bar)
             .child(div().id(("doc", doc_id)).flex_1().min_h_0().child(body))
             .children(cmdline);
         let quick = self.render_quick_open(cx);
@@ -1943,6 +1982,18 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FolderSymbols, w, cx| this.project_symbols(w, cx)))
             .on_action(cx.listener(|this, _: &ConvertFolder, w, cx| this.open_convert_folder(w, cx)))
             .on_action(cx.listener(|this, _: &BlameLine, w, cx| this.blame_current_line(w, cx)))
+            .on_action(cx.listener(|this, _: &ShowSourceControl, w, cx| this.show_source_control(w, cx)))
+            .on_action(cx.listener(|this, _: &ScmCommit, w, cx| this.scm_commit(w, cx)))
+            .on_action(cx.listener(|this, _: &ScmPull, w, cx| this.scm_pull(w, cx)))
+            .on_action(cx.listener(|this, _: &ScmPush, w, cx| this.scm_push(w, cx)))
+            .on_action(cx.listener(|this, _: &ScmFetch, w, cx| this.scm_fetch(w, cx)))
+            .on_action(cx.listener(|this, _: &ScmStash, w, cx| this.scm_stash(w, cx)))
+            .on_action(cx.listener(|this, _: &NewBranch, w, cx| this.scm_new_branch(w, cx)))
+            .on_action(cx.listener(|this, _: &FileHistory, w, cx| this.open_history(true, w, cx)))
+            .on_action(cx.listener(|this, _: &RepoHistory, w, cx| this.open_history(false, w, cx)))
+            .on_action(cx.listener(|this, _: &BlameFile, w, cx| this.open_blame(w, cx)))
+            .on_action(cx.listener(|this, _: &RevertChange, w, cx| this.revert_change(w, cx)))
+            .on_action(cx.listener(|this, _: &CompareLastCommit, w, cx| this.compare_with(CompareTarget::LastCommit, w, cx)))
             .on_action(cx.listener(Self::on_open_recent))
             .on_action(cx.listener(Self::on_clear_recent))
             .on_action(cx.listener(Self::on_toggle_wrap))

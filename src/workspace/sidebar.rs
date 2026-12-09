@@ -20,9 +20,18 @@ use mojipad_core::{folder, fuzzy};
 use super::Workspace;
 use crate::i18n::tr;
 
+/// What the sidebar shows.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SideView {
+    #[default]
+    Files,
+    Scm,
+}
+
 #[derive(Default)]
 pub(super) struct Sidebar {
     pub(super) root: Option<PathBuf>,
+    pub(super) view: SideView,
     pub(super) expanded: BTreeSet<PathBuf>,
     pub(super) hidden: bool,
     cache: HashMap<PathBuf, Vec<DirEntry>>,
@@ -122,6 +131,7 @@ impl Workspace {
         self.add_recent(&dir, cx);
         self.rebuild_tree();
         self.start_index(cx);
+        self.scm_refresh(cx);
         self.after_tab_change(window, cx);
         self.schedule_persist(cx);
     }
@@ -129,6 +139,7 @@ impl Workspace {
     pub(super) fn close_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar = Sidebar::default();
         self.start_index(cx);
+        self.scm_refresh(cx);
         self.after_tab_change(window, cx);
         self.schedule_persist(cx);
     }
@@ -212,6 +223,7 @@ impl Workspace {
             self.sidebar.expanded.retain(|p| p.is_dir());
             self.rebuild_tree();
             self.start_index(cx);
+            self.scm_refresh(cx);
             cx.notify();
         }
     }
@@ -239,6 +251,47 @@ impl Workspace {
             return None;
         }
         let name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let view = self.sidebar.view;
+        let tab = |id: &'static str, label: String, on: bool, v: SideView, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded(px(4.))
+                .text_xs()
+                .when(on, |d| d.bg(cx.theme().list_active).font_weight(FontWeight::SEMIBOLD))
+                .when(!on, |d| d.text_color(cx.theme().muted_foreground).hover(|s| s.bg(cx.theme().list_hover)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sidebar.view = v;
+                    if v == SideView::Scm {
+                        this.scm_refresh(cx);
+                    }
+                    cx.notify();
+                }))
+        };
+        let n = self.scm.count();
+        let scm_label = if n > 0 { format!("{} {n}", tr("版本控制", "Source Control")) } else { tr("版本控制", "Source Control").to_string() };
+        let tabs = h_flex()
+            .h(px(30.))
+            .px_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(tab("side-files", tr("文件", "Files").to_string(), view == SideView::Files, SideView::Files, cx))
+            .child(tab("side-scm", scm_label, view == SideView::Scm, SideView::Scm, cx));
+        if view == SideView::Scm {
+            return Some(
+                v_flex()
+                    .size_full()
+                    .bg(cx.theme().sidebar)
+                    .border_r_1()
+                    .border_color(cx.theme().border)
+                    .child(tabs)
+                    .child(self.render_scm(cx))
+                    .into_any_element(),
+            );
+        }
         let header = h_flex()
             .h(px(30.))
             .pl_3()
@@ -281,6 +334,12 @@ impl Workspace {
                     .filter_map(|i| this.sidebar.rows.get(i).map(|r| (i, r.clone())))
                     .map(|(i, r)| {
                         let is_active = active.as_ref() == Some(&r.entry.path);
+                        let mark = this.scm.marks.get(&r.entry.path).copied();
+                        let color = match mark {
+                            Some(c) => Some(super::scm::change_color(c, cx)),
+                            None if r.entry.is_dir && this.scm.dirs.contains(&r.entry.path) => Some(cx.theme().warning.opacity(0.85)),
+                            None => None,
+                        };
                         let chevron = if !r.entry.is_dir {
                             div().w(px(14.)).into_any_element()
                         } else {
@@ -306,7 +365,8 @@ impl Workspace {
                                     .xsmall()
                                     .text_color(muted),
                             )
-                            .child(div().overflow_hidden().whitespace_nowrap().child(r.entry.name.clone()))
+                            .child(div().flex_1().overflow_hidden().whitespace_nowrap().when_some(color, |d, c| d.text_color(c)).child(r.entry.name.clone()))
+                            .when_some(mark.zip(color), |d, (m, c)| d.child(div().text_xs().font_weight(FontWeight::BOLD).text_color(c).child(m.letter())))
                             .on_click(cx.listener(move |this, _, window, cx| this.click_row(i, window, cx)))
                             .into_any_element()
                     })
@@ -320,6 +380,7 @@ impl Workspace {
                 .bg(cx.theme().sidebar)
                 .border_r_1()
                 .border_color(cx.theme().border)
+                .child(tabs)
                 .child(header)
                 .child(list)
                 .into_any_element(),

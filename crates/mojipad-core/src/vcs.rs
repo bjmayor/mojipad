@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Git,
     Svn,
@@ -127,7 +127,7 @@ fn parse_git_blame(out: &str) -> Option<Blame> {
         if let Some(a) = l.strip_prefix("author ") {
             b.author = a.to_string();
         } else if let Some(t) = l.strip_prefix("author-time ") {
-            b.date = t.trim().parse::<i64>().ok().map(ymd);
+            b.date = t.trim().parse::<i64>().ok().map(crate::scm::ymd);
         } else if let Some(s) = l.strip_prefix("summary ") {
             b.summary = Some(s.to_string());
         } else if l.starts_with('\t') {
@@ -151,6 +151,7 @@ fn svn_branch(url: &str) -> String {
 }
 
 /// Unix time → "YYYY-MM-DD" (UTC).
+#[cfg(test)]
 fn ymd(t: i64) -> String {
     // Howard Hinnant's civil_from_days.
     let z = t.div_euclid(86_400) + 719_468;

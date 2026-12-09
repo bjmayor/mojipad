@@ -32,6 +32,8 @@ pub(super) enum Panel {
     /// References / callers.
     Refs(super::code::RefsPanel),
     Settings(super::appearance::SettingsPanel),
+    History(super::scm::HistoryPanel),
+    Blame(super::scm::BlamePanel),
 }
 
 #[derive(Clone, Copy)]
@@ -218,7 +220,7 @@ impl Workspace {
         let Some(ix) = self.doc_ix(id) else { return };
         match self.docs[ix].panel.as_mut() {
             Some(Panel::Search(p)) => p.root = Some(root),
-            Some(Panel::Refs(_) | Panel::Settings(_)) => {}
+            Some(Panel::Refs(_) | Panel::Settings(_) | Panel::History(_) | Panel::Blame(_)) => {}
             Some(Panel::Convert(p)) => {
                 p.root = Some(root);
                 p.items.clear();
@@ -303,7 +305,7 @@ impl Workspace {
         match self.docs.get(self.active).and_then(|d| d.panel.as_ref()) {
             Some(Panel::Search(p)) => p.running,
             Some(Panel::Convert(p)) => p.running,
-            Some(Panel::Refs(_) | Panel::Settings(_)) | None => false,
+            Some(Panel::Refs(_) | Panel::Settings(_) | Panel::History(_) | Panel::Blame(_)) | None => false,
         }
     }
 
@@ -467,6 +469,8 @@ impl Workspace {
             Panel::Convert(p) => self.render_convert(id, p, cx),
             Panel::Refs(p) => self.render_refs(id, p, cx),
             Panel::Settings(p) => self.render_settings(p, cx),
+            Panel::History(p) => self.render_history(id, p, cx),
+            Panel::Blame(p) => self.render_blame(id, p, cx),
         })
     }
 

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::code::Lang;
 use crate::lsp::Server;
+use crate::pins::{self, Pinned, Pins, Runtime};
 
 /// How Mojipad can install a server.
 #[derive(Debug, PartialEq, Eq)]
@@ -175,6 +176,8 @@ pub fn installable(lang: Lang) -> Option<&'static Spec> {
 /// Where a server was found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Source {
+    /// Matches what the project pins (its Rust toolchain, its Node …).
+    Pinned,
     /// The user's `PATH` (their shell's).
     Path,
     /// Installed by Mojipad.
@@ -196,7 +199,25 @@ pub struct Found {
 
 impl Found {
     pub fn server(&self) -> Server {
-        Server { name: self.spec.name, exe: self.exe.clone(), args: self.spec.args }
+        Server { name: self.spec.name, exe: self.exe.clone(), args: self.spec.args, path_first: Vec::new(), env: Vec::new() }
+    }
+
+    /// The server set up as the project wants (its runtime first on `PATH`).
+    pub fn server_for(&self, lang: Lang, want: &Want) -> Server {
+        let mut s = self.server();
+        if let Some(rt) = pins::runtime_for(lang, self.spec.name)
+            && let Some((_, _, Some(bin))) = want.runtimes.iter().find(|(r, _, _)| *r == rt)
+        {
+            s.path_first.push(bin.clone());
+        }
+        if self.spec.install == Install::RustAnalyzer
+            && let Some((_, pin)) = &want.server
+            && self.source == Source::Pinned
+        {
+            // cargo & co. run through rustup proxies: same toolchain.
+            s.env.push(("RUSTUP_TOOLCHAIN".into(), pin.version.clone()));
+        }
+        s
     }
 
     /// "intelephense 1.14.4".
@@ -208,10 +229,72 @@ impl Found {
     }
 }
 
+/// What a project wants for one language's server.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Want {
+    /// A server version (`.mojipad/settings.json`, with the server it names,
+    /// if it names one) or, for Rust, the toolchain channel.
+    pub server: Option<(Option<&'static str>, Pinned)>,
+    /// Runtimes the language's servers run on, with their `bin` folder when
+    /// that version is installed.
+    pub runtimes: Vec<(Runtime, Pinned, Option<PathBuf>)>,
+}
+
+impl Want {
+    /// What `pins` ask of `lang`'s servers.
+    pub fn new(lang: Lang, pins: &Pins) -> Want {
+        let key = lang_key(lang);
+        let mut w = Want::default();
+        if lang == Lang::Rust {
+            w.server = pins.rust.clone().map(|p| (None, p));
+        } else {
+            w.server = specs(lang)
+                .iter()
+                .find_map(|s| pins.servers.get(s.name).map(|p| (Some(s.name), p.clone())))
+                .or_else(|| pins.servers.get(key).map(|p| (None, p.clone())));
+        }
+        for spec in specs(lang) {
+            if let Some(rt) = pins::runtime_for(lang, spec.name)
+                && !w.runtimes.iter().any(|(r, _, _)| *r == rt)
+                && let Some(p) = pins.runtime(rt)
+            {
+                w.runtimes.push((rt, p.clone(), pins::runtime_bin(rt, &p.version)));
+            }
+        }
+        w
+    }
+}
+
+/// The server to use, and the project's pin when no installed server meets
+/// it.
+pub struct Choice<'a> {
+    pub found: Option<&'a Found>,
+    pub unmet: Option<Pinned>,
+}
+
+/// Which of `found` to use: one meeting the project's pin, else the chosen
+/// path, else the first.
+pub fn pick<'a>(found: &'a [Found], want: &Want, chosen: Option<&Path>) -> Choice<'a> {
+    let fallback = choose(found, chosen).or(found.first());
+    let Some((name, pin)) = &want.server else { return Choice { found: fallback, unmet: None } };
+    match found.iter().find(|f| name.is_none_or(|n| n == f.spec.name) && meets(f, pin)) {
+        Some(f) => Choice { found: Some(f), unmet: None },
+        None => Choice { found: fallback, unmet: Some(pin.clone()) },
+    }
+}
+
+/// Does `f` have the pinned version?
+pub fn meets(f: &Found, pin: &Pinned) -> bool {
+    (f.spec.install == Install::RustAnalyzer && f.source == Source::Pinned) || f.version.as_deref().is_some_and(|v| pins::matches(v, &pin.version))
+}
+
 /// Every working server for `lang`: by preference, then where it was found
-/// (PATH, Mojipad's, elsewhere), newest version first.
-pub fn discover(lang: Lang, servers_dir: Option<&Path>) -> Vec<Found> {
-    let dirs = search_dirs();
+/// (what the project pins, PATH, Mojipad's, elsewhere), newest version first.
+pub fn discover(lang: Lang, servers_dir: Option<&Path>, want: &Want) -> Vec<Found> {
+    let mut dirs: Vec<(PathBuf, Source)> = want.runtimes.iter().filter_map(|(_, _, b)| b.clone()).map(|b| (b, Source::Pinned)).collect();
+    dirs.extend(search_dirs());
+    let mut seen_dirs = HashSet::new();
+    dirs.retain(|(d, _)| seen_dirs.insert(d.clone()));
     let mut seen = HashSet::new();
     let mut cands: Vec<(usize, Found)> = Vec::new();
     for (i, spec) in specs(lang).iter().enumerate() {
@@ -233,6 +316,12 @@ pub fn discover(lang: Lang, servers_dir: Option<&Path>) -> Vec<Found> {
             for (exe, version) in managed(sd, spec) {
                 add(exe, Source::Mojipad, Some(version));
             }
+        }
+        if spec.install == Install::RustAnalyzer
+            && let Some((_, pin)) = &want.server
+            && let Some(exe) = rustup_which(&pin.version)
+        {
+            add(exe, Source::Pinned, None);
         }
     }
     // Check them all at once (each is a process start).
@@ -467,10 +556,28 @@ pub fn which(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file() && usable(p))
 }
 
+/// rust-analyzer of an installed toolchain (without installing anything).
+fn rustup_which(channel: &str) -> Option<PathBuf> {
+    let mut cmd = Command::new(which("rustup")?);
+    cmd.args(["which", "rust-analyzer", "--toolchain", channel]).env("RUSTUP_AUTO_INSTALL", "0");
+    match run(cmd, Duration::from_secs(8)) {
+        Run::Exited { ok: true, output } => {
+            let p = PathBuf::from(output.lines().map(str::trim).find(|l| !l.is_empty())?);
+            p.is_file().then_some(p)
+        }
+        _ => None,
+    }
+}
+
 /// `PATH` for running `exe`: its own folder first (so `#!/usr/bin/env node`
 /// finds the node next to it), then node's, then the user's.
 pub fn spawn_path(exe: &Path) -> OsString {
-    let mut dirs: Vec<PathBuf> = Vec::new();
+    spawn_path_with(&[], exe)
+}
+
+/// [`spawn_path`] with `first` (a pinned runtime) ahead of everything.
+pub fn spawn_path_with(first: &[PathBuf], exe: &Path) -> OsString {
+    let mut dirs: Vec<PathBuf> = first.to_vec();
     if let Some(d) = exe.parent() {
         dirs.push(d.to_path_buf());
         if let Ok(real) = std::fs::canonicalize(exe).map(|p| crate::file::simplify(&p))
@@ -592,13 +699,27 @@ pub enum Installed {
     Started,
 }
 
-/// Install `spec` (into `servers_dir` where it's ours), reporting steps to
-/// `log`. Blocks; run it in the background.
-pub fn install(spec: &'static Spec, servers_dir: &Path, log: &mut dyn FnMut(&str)) -> Result<Installed, String> {
+/// Can Mojipad install a given version of `spec`?
+pub fn can_install_version(spec: &Spec) -> bool {
+    match &spec.install {
+        Install::Npm(_) | Install::Go(_) => true,
+        Install::RustAnalyzer => which("rustup").is_some(),
+        Install::Clangd => !cfg!(target_os = "macos"),
+        Install::Command(c) => c[0] == "dotnet",
+        Install::None => false,
+    }
+}
+
+/// Install `spec` (`version`, else the latest) into `servers_dir` where
+/// it's ours, reporting steps to `log`. Blocks; run it in the background.
+pub fn install(spec: &'static Spec, version: Option<&str>, servers_dir: &Path, log: &mut dyn FnMut(&str)) -> Result<Installed, String> {
+    if version.is_some_and(|v| !pins::is_version(v) && !(spec.install == Install::RustAnalyzer)) {
+        return Err(format!("not a version: {}", version.unwrap_or_default()));
+    }
     let base = servers_dir.join(spec.name);
     let tmp = base.join(format!(".installing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    let result = install_into(spec, &tmp, log);
+    let result = install_into(spec, version, &tmp, log);
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -614,7 +735,7 @@ pub fn install(spec: &'static Spec, servers_dir: &Path, log: &mut dyn FnMut(&str
 
 /// Install into `tmp`; the version if it went there, `None` if installed
 /// elsewhere (globally, or by another installer).
-fn install_into(spec: &'static Spec, tmp: &Path, log: &mut dyn FnMut(&str)) -> Result<Option<String>, String> {
+fn install_into(spec: &'static Spec, version: Option<&str>, tmp: &Path, log: &mut dyn FnMut(&str)) -> Result<Option<String>, String> {
     let mkdir = |p: &Path| std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()));
     match &spec.install {
         Install::None => Err(format!("install {} by hand: {}", spec.name, spec.hint)),
@@ -622,7 +743,11 @@ fn install_into(spec: &'static Spec, tmp: &Path, log: &mut dyn FnMut(&str)) -> R
             let npm = which("npm").ok_or("npm (Node.js) not found")?;
             mkdir(tmp)?;
             let mut cmd = Command::new(npm);
-            cmd.args(["install", "--prefix"]).arg(tmp).args(["--no-fund", "--no-audit", "--loglevel=error"]).args(*pkgs);
+            cmd.args(["install", "--prefix"]).arg(tmp).args(["--no-fund", "--no-audit", "--loglevel=error"]);
+            match version {
+                Some(v) => cmd.arg(format!("{}@{v}", pkgs[0])).args(&pkgs[1..]),
+                None => cmd.args(*pkgs),
+            };
             step(cmd, "npm install", log)?;
             let pj = tmp.join("node_modules").join(pkgs[0]).join("package.json");
             let v: serde_json::Value = std::fs::read(&pj).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or("npm installed nothing")?;
@@ -632,12 +757,22 @@ fn install_into(spec: &'static Spec, tmp: &Path, log: &mut dyn FnMut(&str)) -> R
             let go = which("go").ok_or("go not found")?;
             mkdir(&tmp.join("bin"))?;
             let mut cmd = Command::new(go);
-            cmd.args(["install", &format!("{module}@latest")]).env("GOBIN", tmp.join("bin"));
+            let at = version.map(|v| format!("v{}", v.trim_start_matches('v'))).unwrap_or_else(|| "latest".into());
+            cmd.args(["install", &format!("{module}@{at}")]).env("GOBIN", tmp.join("bin"));
             step(cmd, "go install", log)?;
             let exe = exe_names(spec.exe).into_iter().map(|n| tmp.join("bin").join(n)).find(|p| p.is_file()).ok_or("go installed nothing")?;
             Ok(Some(check(spec, &exe).ok().flatten().unwrap_or_else(|| "latest".into())))
         }
         Install::RustAnalyzer => {
+            if let Some(channel) = version {
+                // The project's toolchain, with its rust-analyzer (adds the
+                // component when the toolchain is there already).
+                let rustup = which("rustup").ok_or("rustup not found (https://rustup.rs)")?;
+                let mut cmd = Command::new(rustup);
+                cmd.args(["toolchain", "install", channel, "--profile", "minimal", "--component", "rust-analyzer"]);
+                step(cmd, "rustup", log)?;
+                return Ok(None);
+            }
             if let Some(rustup) = which("rustup") {
                 let mut cmd = Command::new(rustup);
                 cmd.args(["component", "add", "rust-analyzer"]);
@@ -678,7 +813,16 @@ fn install_into(spec: &'static Spec, tmp: &Path, log: &mut dyn FnMut(&str)) -> R
                 let _ = step(cmd, "xcode-select", log);
                 return Ok(None);
             }
-            let rel = fetch("https://api.github.com/repos/clangd/clangd/releases/latest", log)?;
+            if let Some(v) = version
+                && cfg!(target_os = "macos")
+            {
+                let major = v.split('.').next().unwrap_or(v);
+                return Err(format!("brew install llvm@{major}"));
+            }
+            let rel = match version {
+                Some(v) => fetch(&format!("https://api.github.com/repos/clangd/clangd/releases/tags/{v}"), log)?,
+                None => fetch("https://api.github.com/repos/clangd/clangd/releases/latest", log)?,
+            };
             let rel: serde_json::Value = serde_json::from_str(&rel).map_err(|e| e.to_string())?;
             let os = if cfg!(windows) { "windows" } else { "linux" };
             let asset = rel["assets"]
@@ -704,6 +848,9 @@ fn install_into(spec: &'static Spec, tmp: &Path, log: &mut dyn FnMut(&str)) -> R
             let prog = which(c[0]).ok_or_else(|| format!("{} not found", c[0]))?;
             let mut cmd = Command::new(prog);
             cmd.args(&c[1..]);
+            if let Some(v) = version {
+                cmd.args(["--version", v]);
+            }
             step(cmd, c[0], log)?;
             Ok(None)
         }
@@ -800,6 +947,29 @@ mod tests {
         assert!(choose(&found, Some(Path::new("/c/intelephense"))).is_none());
     }
 
+    #[test]
+    fn pinned_versions() {
+        let f = |exe: &str, v: &str, source| Found { spec: &PHP[0], exe: exe.into(), version: Some(v.into()), source };
+        let found = [f("/a/intelephense", "1.18.5", Source::Path), f("/b/intelephense", "1.10.4", Source::Mojipad)];
+        let pin = |v: &str| Pinned { version: v.into(), file: "/p/.mojipad/settings.json".into() };
+        let want = |name, v| Want { server: Some((name, pin(v))), runtimes: Vec::new() };
+        let c = pick(&found, &want(None, "1.10"), Some(Path::new("/a/intelephense")));
+        assert_eq!((c.found.unwrap().exe.to_str(), c.unmet), (Some("/b/intelephense"), None), "the pin beats the chosen path");
+        let c = pick(&found, &want(Some("intelephense"), "1.9"), Some(Path::new("/a/intelephense")));
+        assert_eq!((c.found.unwrap().exe.to_str(), c.unmet.map(|p| p.version)), (Some("/a/intelephense"), Some("1.9".into())));
+        let c = pick(&found, &want(Some("other"), "1.10.4"), None);
+        assert!(c.unmet.is_some(), "a pin for another server isn't met by this one");
+        // Rust: the pinned toolchain's own copy meets "stable".
+        let ra = Found { spec: &RUST[0], exe: "/t/rust-analyzer".into(), version: Some("1.87.0".into()), source: Source::Pinned };
+        assert!(meets(&ra, &pin("stable")) && meets(&ra, &pin("1.87")));
+        assert!(!meets(&Found { source: Source::Path, ..ra.clone() }, &pin("stable")));
+        // What a project's files ask for.
+        let pins = Pins { rust: Some(pin("1.87")), servers: [("php".to_string(), pin("1.10"))].into(), ..Default::default() };
+        assert_eq!(Want::new(Lang::Rust, &pins).server.map(|s| s.1.version), Some("1.87".into()));
+        assert_eq!(Want::new(Lang::Php, &pins).server.map(|s| (s.0, s.1.version)), Some((None, "1.10".into())));
+        assert!(Want::new(Lang::Go, &pins).server.is_none());
+    }
+
     /// A rustup placeholder (the component isn't installed) doesn't count.
     #[cfg(unix)]
     #[test]
@@ -825,12 +995,51 @@ mod tests {
         println!("shell PATH: {} entries in {:?}", shell_path().len(), t.elapsed());
         for lang in [Lang::Rust, Lang::Go, Lang::C, Lang::Python, Lang::TypeScript, Lang::Ruby, Lang::Php, Lang::CSharp, Lang::Java] {
             let t = Instant::now();
-            let found = discover(lang, None);
+            let found = discover(lang, None, &Want::default());
             println!("{lang:?} ({:?}):", t.elapsed());
             for f in found {
                 println!("  {} {:?} {}", f.label(), f.source, f.exe.display());
             }
         }
+    }
+
+    /// A project pinned to a toolchain uses that toolchain's rust-analyzer,
+    /// which answers (`MOJIPAD_TEST_TOOLCHAIN=1.87 … -- --ignored`).
+    #[test]
+    #[ignore]
+    fn pinned_rust_toolchain() {
+        let channel = std::env::var("MOJIPAD_TEST_TOOLCHAIN").unwrap_or_else(|_| "stable".into());
+        let proj = std::env::temp_dir().join(format!("mojipad-pinned-rs-{}", std::process::id()));
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(proj.join("rust-toolchain.toml"), format!("[toolchain]\nchannel = \"{channel}\"\n")).unwrap();
+        let src = "fn greet() -> u8 {\n    1\n}\n\nfn main() {\n    greet();\n}\n";
+        let file = proj.join("src/main.rs");
+        std::fs::write(&file, src).unwrap();
+        let want = Want::new(Lang::Rust, &Pins::read(&proj));
+        let found = discover(Lang::Rust, None, &want);
+        let c = pick(&found, &want, None);
+        let f = c.found.expect("a rust-analyzer");
+        println!("{} {:?} {}", f.label(), f.source, f.exe.display());
+        assert!(c.unmet.is_none(), "toolchain {channel}'s rust-analyzer is installed");
+        assert_eq!(f.source, Source::Pinned);
+        let client = crate::lsp::Client::start(f.server_for(Lang::Rust, &want), &proj).expect("starts");
+        client.did_open(&file, Lang::Rust, 1, src);
+        let at = src.rfind("greet").unwrap() + 1;
+        let mut line = None;
+        for _ in 0..120 {
+            if let Ok(v) = client.request("textDocument/definition", crate::lsp::Client::position_params(&file, src, at)) {
+                let v = if v.is_array() { v[0].clone() } else { v };
+                if let Some(l) = v.pointer("/targetSelectionRange/start/line").or(v.pointer("/range/start/line")).and_then(|l| l.as_u64()) {
+                    line = Some(l);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        assert_eq!(line, Some(0));
+        drop(client);
+        let _ = std::fs::remove_dir_all(&proj);
     }
 
     /// Installs intelephense with npm into a temp folder and checks it's
@@ -839,9 +1048,9 @@ mod tests {
     #[ignore]
     fn install_intelephense() {
         let dir = std::env::temp_dir().join(format!("mojipad-install-{}", std::process::id()));
-        let r = install(&PHP[0], &dir, &mut |l| println!("{l}"));
+        let r = install(&PHP[0], None, &dir, &mut |l| println!("{l}"));
         assert_eq!(r, Ok(Installed::Done));
-        let found = discover(Lang::Php, Some(&dir));
+        let found = discover(Lang::Php, Some(&dir), &Want::default());
         let ours = found.iter().find(|f| f.source == Source::Mojipad).expect("installed server found");
         println!("{} at {}", ours.label(), ours.exe.display());
         assert!(ours.version.is_some());

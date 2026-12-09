@@ -13,6 +13,8 @@ mod lang_data;
 pub mod memory;
 pub mod mojibake;
 pub mod recent;
+pub mod scm;
+pub mod pins;
 pub mod servers;
 pub mod session;
 pub mod tree;

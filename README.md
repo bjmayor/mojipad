@@ -64,7 +64,7 @@ and notarized on macOS. MIT licensed.
 
 Tabs · open a folder (file tree, ⌘P) · find & replace with regular expressions (`$1` groups), every match
 highlighted · column selection and multiple cursors · Vim mode · compare files ·
-Git/SVN change marks · find in folder · convert a folder to UTF-8 · recent files · go to line · syntax highlighting for ~200 languages ·
+Git/SVN source control · find in folder · convert a folder to UTF-8 · recent files · go to line · syntax highlighting for ~200 languages ·
 word wrap · zoom · light/dark mode following the system · drag & drop ·
 "Open With" integration · English and Chinese UI · encoding declared in the
 file (`<meta charset>`, `# coding:`) respected.
@@ -110,6 +110,7 @@ Ctrl instead of ⌘ on Windows and Linux.
 |---|---|
 | New / Open / Save / Save As | ⌘N / ⌘O / ⌘S / ⇧⌘S |
 | Open folder / Go to file / Sidebar | ⇧⌘O / ⌘P / ⌘B |
+| Source Control / commit from the message box | ⌃⇧G / ⌘↩ |
 | Definition / references / callers | F12 or ⌘-click / ⇧F12 / ⌥⇧H |
 | Symbol in file / in folder | ⌘R / ⌘T |
 | Back / forward | ⌃- / ⌃⇧- (Alt+← / Alt+→) |
@@ -128,11 +129,23 @@ saved on disk, the last Git/SVN commit, the clipboard, another tab or any file.
 Side by side, lines aligned, changed words highlighted, ↑/↓ to step through
 differences.
 
-**Git and SVN (read-only):** in a working copy, the gutter marks added,
-changed and deleted lines against the last commit, the status bar shows the
-branch, and its menu compares with the last commit or tells who last changed
-the current line. Uses the `git` / `svn` you have installed; Mojipad never
-commits or changes your repository.
+**Git and SVN** (Source Control menu, ⌃⇧G; uses the `git` / `svn` you have
+installed):
+- *Source Control* in the sidebar: conflicts, staged changes, changes and
+  untracked files; click one to see its diff. Stage, unstage, discard (asks
+  first), commit (or amend), stash and bring stashes back.
+- Branch menu: switch to a local or remote branch, create one, fetch, pull,
+  push (setting the upstream the first time); ahead/behind counts. SVN:
+  update and commit.
+- *History* of the repository or the current file: commits with their
+  message, author and files; click a file for what that commit changed.
+- *Blame*: who last changed every line; click to see the commit.
+- *Merge conflicts*: blocks tinted in the editor, with Keep Current / Keep
+  Incoming / Keep Both, then Save and Mark Resolved; Continue or Abort the
+  merge or rebase from the sidebar.
+- In the editor: added/changed/deleted lines marked in the gutter, *Revert
+  Change at Caret* (undoable), compare with the last commit. Changed files
+  are colored in the file tree.
 
 **Open a folder** (File → Open Folder, drag a folder onto the window,
 `mojipad .`, or "Open With" on a folder): a file tree in a resizable sidebar,
@@ -167,6 +180,20 @@ the index otherwise.
   language. Choices are saved in `settings.json`
   (`"language_server_paths": {"php": "…"}`, `"language_servers_off": ["php"]`;
   `"language_servers": false` turns them all off).
+- **Follows the project's versions.** If a project pins a version, Mojipad
+  uses the matching installed copy; if none is installed, it offers to
+  install exactly that one:
+  - `rust-toolchain.toml` → that toolchain's rust-analyzer (installed with
+    rustup).
+  - `.nvmrc`, `.node-version`, `.python-version`, `.ruby-version`,
+    `.tool-versions`, `mise.toml` → servers run on that Node/Python/Ruby/Go
+    (from nvm, fnm, volta, pyenv, rbenv, asdf, mise …).
+  - `.mojipad/settings.json` pins a server version:
+    `{"language_servers": {"intelephense": "1.10"}}`.
+
+  Project files can only name *versions*. Mojipad never runs a program
+  that comes inside the project, so opening a file from an untrusted
+  repository can't run its code.
 
 **Folder tools** (File menu):
 - *Find in Folder* (⇧⌘F) searches every text file in a folder **whatever its
@@ -200,8 +227,7 @@ the BOM, convert line endings.
 
 ## Status
 
-Version 0.5. Planned next:
-- **Project versions:** use the language-server version a project pins (`rust-toolchain.toml`, `.nvmrc`, `.tool-versions` …), with one-click install if missing.
+Version 0.6. Planned next:
 - **Large files:** files over 1 GB (today's limit) opened instantly.
 
 

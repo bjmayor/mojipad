@@ -142,7 +142,7 @@ impl Workspace {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_compare(
+    pub(super) fn open_compare(
         &mut self,
         left_title: String,
         left_text: String,

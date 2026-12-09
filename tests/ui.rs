@@ -751,6 +751,61 @@ async fn language_server_switching(cx: &mut TestAppContext) {
     assert_eq!(saved["language_servers_off"], serde_json::json!(["php"]));
 }
 
+/// A project's `.mojipad/settings.json` pins a server version: it beats
+/// the copy chosen in the status bar; a pin nothing meets is shown.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn language_server_pinned_version(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("lsp-pin");
+    let data = dir.join("data");
+    // Two copies "installed by Mojipad" (fake: they exit, so never start).
+    let fake = |v: &str| {
+        let p = data.join("servers/intelephense").join(v).join("node_modules/.bin/intelephense");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, format!("#!/bin/sh\necho 'intelephense {v}'\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let (_a, b) = (fake("9.9.1"), fake("9.9.2"));
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(proj.join(".mojipad")).unwrap();
+    std::fs::write(proj.join("composer.json"), "{}").unwrap();
+    std::fs::write(proj.join(".mojipad/settings.json"), r#"{"language_servers": {"intelephense": "9.9.1"}}"#).unwrap();
+    let php = proj.join("index.php");
+    std::fs::write(&php, "<?php\nfunction hello() {}\n").unwrap();
+    let settings = serde_json::json!({ "language_servers": true, "language_server_paths": { "php": b }, "no_install_prompt": ["php@9.9.3"] });
+    std::fs::write(data.join("settings.json"), settings.to_string()).unwrap();
+    let (_h, view) = open(cx, &data, vec![php]).await;
+
+    let label = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).language_server_label()).unwrap_or_default();
+    let wait_for = |cx: &mut TestAppContext, want: &str| {
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let l = label(cx);
+            if l.contains(want) && !l.contains("…") {
+                return l;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("status never showed {want}: {}", label(cx));
+    };
+    let l = wait_for(cx, "intelephense 9.9.1");
+    assert!(!l.contains("9.9.3"), "{l}");
+
+    // A version nothing installed has: the chosen copy, marked.
+    std::fs::write(proj.join(".mojipad/settings.json"), r#"{"language_servers": {"php": "9.9.3"}}"#).unwrap();
+    cx.update(|cx| view.update(cx, |w, cx| w.reload_project_pins(cx)));
+    let l = wait_for(cx, "intelephense 9.9.2");
+    assert!(l.contains("9.9.3"), "the pin shows: {l}");
+
+    // A path instead of a version is ignored.
+    std::fs::write(proj.join(".mojipad/settings.json"), r#"{"language_servers": {"php": "/tmp/evil"}}"#).unwrap();
+    cx.update(|cx| view.update(cx, |w, cx| w.reload_project_pins(cx)));
+    let l = wait_for(cx, "intelephense 9.9.2");
+    assert!(!l.contains('('), "{l}");
+}
+
 /// Appearance: a Material theme from settings.json, changed like the
 /// Settings tab does, applied to the window and saved.
 #[gpui_kit::test]
@@ -799,4 +854,100 @@ async fn appearance_settings(cx: &mut TestAppContext) {
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(data.join("settings.json")).unwrap()).unwrap();
     assert_eq!(saved["appearance"]["light_background"], "#c7edcc");
     assert_eq!(saved["appearance"]["color"], "#00897b");
+}
+
+/// Source Control: changes listed, one change reverted in the editor,
+/// everything staged and committed from the sidebar, then a merge conflict
+/// resolved with "keep current".
+#[gpui_kit::test]
+async fn source_control(cx: &mut TestAppContext) {
+    let Some(git) = mojipad_core::vcs::tool("git") else { return };
+    let base = scratch("scm");
+    let dir = mojipad_core::file::canonical(&{
+        let d = base.join("repo");
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    });
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&git).args(args).current_dir(&dir).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.name", "T"]);
+    run(&["config", "user.email", "t@example.com"]);
+    run(&["config", "commit.gpgsign", "false"]);
+    run(&["checkout", "-q", "-b", "main"]);
+    let a = dir.join("a.txt");
+    std::fs::write(&a, "one\ntwo\nthree\n").unwrap();
+    std::fs::write(dir.join("c.txt"), "x\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-q", "-m", "init"]);
+    std::fs::write(&a, "one\nTWO\nthree\n").unwrap();
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+
+    let (h, view) = open(cx, &base.join("data"), vec![a.clone()]).await;
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(dir.clone(), window, cx))).unwrap();
+    let settle = |cx: &mut TestAppContext| {
+        for _ in 0..400 {
+            cx.run_until_parked();
+            if !cx.update(|cx| view.read(cx).source_control_busy()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("source control stayed busy");
+    };
+    settle(cx);
+    let s = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).source_control_summary()).expect("state read");
+    let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(s(cx), (Some("main".into()), v(&[]), v(&["a.txt"]), v(&["new.txt"]), v(&[])));
+
+    // Revert the change on line 2 in the editor (undoable, not saved).
+    cx.update_window(h, |_, window, cx| {
+        view.update(cx, |w, cx| {
+            w.set_caret_line(1, window, cx);
+            w.revert_change_at_caret(window, cx);
+        })
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let w = view.read(cx);
+        assert_eq!(w.tabs(cx)[w.active_index()].text, "one\ntwo\nthree\n");
+    });
+
+    // Stage everything, commit.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.stage_all(window, cx))).unwrap();
+    settle(cx);
+    assert_eq!(s(cx).1, v(&["a.txt", "new.txt"]));
+    cx.update_window(h, |_, window, cx| {
+        view.update(cx, |w, cx| {
+            w.set_commit_message("second\n\nfrom the sidebar", window, cx);
+            w.commit_now(window, cx);
+        })
+    })
+    .unwrap();
+    settle(cx);
+    assert_eq!(s(cx), (Some("main".into()), v(&[]), v(&[]), v(&[]), v(&[])));
+    assert_eq!(run(&["log", "-1", "--format=%s"]).trim(), "second");
+
+    // A merge conflict, resolved in the editor.
+    run(&["checkout", "-q", "-b", "other"]);
+    std::fs::write(dir.join("c.txt"), "theirs\n").unwrap();
+    run(&["commit", "-q", "-am", "theirs"]);
+    run(&["checkout", "-q", "main"]);
+    std::fs::write(dir.join("c.txt"), "ours\n").unwrap();
+    run(&["commit", "-q", "-am", "ours"]);
+    run(&["merge", "other"]);
+    cx.update(|cx| view.update(cx, |w, cx| w.refresh_source_control(cx)));
+    settle(cx);
+    assert_eq!(s(cx).4, v(&["c.txt"]));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(dir.join("c.txt"), window, cx))).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(view.read(cx).conflict_count(), 1));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.keep_conflict_side(true, window, cx))).unwrap();
+    cx.update(|cx| {
+        let w = view.read(cx);
+        assert_eq!(w.conflict_count(), 0);
+        assert_eq!(w.tabs(cx)[w.active_index()].text, "ours\n");
+    });
 }
