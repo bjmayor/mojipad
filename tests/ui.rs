@@ -663,7 +663,8 @@ async fn language_server_definition(cx: &mut TestAppContext) {
     let at = src.find("b.run").unwrap() + 3;
     // Wait for the server to load the crate (it answers once it has).
     let mut jumped = false;
-    for _ in 0..60 {
+    // Cold CI machines (Windows especially) take a while to load std.
+    for _ in 0..240 {
         cx.run_until_parked();
         cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(at, cx)));
         cx.update_window(h, |_, window, cx| window.press("f12", cx)).unwrap();
@@ -748,4 +749,54 @@ async fn language_server_switching(cx: &mut TestAppContext) {
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(data.join("settings.json")).unwrap()).unwrap();
     assert_eq!(saved["language_server_paths"]["php"], serde_json::json!(b));
     assert_eq!(saved["language_servers_off"], serde_json::json!(["php"]));
+}
+
+/// Appearance: a Material theme from settings.json, changed like the
+/// Settings tab does, applied to the window and saved.
+#[gpui_kit::test]
+async fn appearance_settings(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme as _;
+    let dir = scratch("look");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let settings = r##"{"language_servers": false, "appearance": {"mode": "dark", "color": "#00897b", "style": "vibrant"}}"##;
+    std::fs::write(data.join("settings.json"), settings).unwrap();
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let (h, view) = open(cx, &data, vec![file]).await;
+    cx.run_until_parked();
+    let hex = |c: gpui_kit::Hsla| {
+        let c: gpui_kit::Rgba = c.into();
+        let b = |v: f32| (v * 255.0).round() as u32;
+        (b(c.r) << 16) | (b(c.g) << 8) | b(c.b)
+    };
+    let (dark, bg) = cx.update(|cx| (cx.theme().is_dark(), hex(cx.theme().background)));
+    assert!(dark, "dark mode from settings");
+    assert!(mojipad_core::appearance::contrast(bg, 0) < 1.6, "dark background: {bg:06x}");
+
+    // Light mode with the soft green background.
+    cx.update(|cx| {
+        view.update(cx, |w, cx| {
+            w.set_appearance_value("mode", "light".into(), cx);
+            w.set_appearance_value("light_background", "#c7edcc".into(), cx);
+        })
+    });
+    cx.update_window(h, |_, window, _| window.refresh()).unwrap();
+    cx.run_until_parked();
+    let (dark, bg) = cx.update(|cx| (cx.theme().is_dark(), hex(cx.theme().background)));
+    assert!(!dark);
+    assert_eq!(bg, 0xC7EDCC);
+
+    // The Settings tab opens (once).
+    for _ in 0..2 {
+        cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_settings(window, cx))).unwrap();
+    }
+    cx.run_until_parked();
+    let titles: Vec<String> = cx.update(|cx| view.read(cx).tabs(cx)).into_iter().map(|t| t.title).collect();
+    assert_eq!(titles.iter().filter(|t| *t == "设置" || *t == "Settings").count(), 1, "{titles:?}");
+
+    cx.update(|cx| view.update(cx, |w, cx| w.persist_now(cx)));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(data.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(saved["appearance"]["light_background"], "#c7edcc");
+    assert_eq!(saved["appearance"]["color"], "#00897b");
 }

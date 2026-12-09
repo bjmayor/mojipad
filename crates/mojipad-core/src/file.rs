@@ -17,6 +17,34 @@ pub struct DiskStamp {
     pub modified: Option<SystemTime>,
 }
 
+/// The absolute, symlink-free form of `path`, as users write it: on
+/// Windows without the `\\?\` prefix `canonicalize` adds (which other
+/// programs, language servers included, don't understand) and with an
+/// upper-case drive letter.
+pub fn canonical(path: &Path) -> PathBuf {
+    simplify(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// `\\?\C:\x` → `C:\x`, `\\?\UNC\srv\x` → `\\srv\x`, `c:\x` → `C:\x` (Windows only).
+pub fn simplify(path: &Path) -> PathBuf {
+    if cfg!(windows) { PathBuf::from(simplify_windows(&path.to_string_lossy())) } else { path.to_path_buf() }
+}
+
+fn simplify_windows(s: &str) -> String {
+    let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.to_string()
+    };
+    let mut b = s.into_bytes();
+    if b.len() >= 2 && b[1] == b':' {
+        b[0] = b[0].to_ascii_uppercase();
+    }
+    String::from_utf8(b).unwrap_or_default()
+}
+
 pub fn stamp(path: &Path) -> io::Result<DiskStamp> {
     let m = fs::metadata(path)?;
     Ok(DiskStamp { len: m.len(), modified: m.modified().ok() })
@@ -153,6 +181,14 @@ fn write_via_rename(path: &Path, bytes: &[u8], existing: Option<&fs::Metadata>) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_paths() {
+        assert_eq!(super::simplify_windows(r"\\?\C:\Users\a.rs"), r"C:\Users\a.rs");
+        assert_eq!(super::simplify_windows(r"\\?\UNC\srv\share\a.rs"), r"\\srv\share\a.rs");
+        assert_eq!(super::simplify_windows(r"c:\x"), r"C:\x");
+        assert_eq!(super::simplify_windows("/home/a"), "/home/a");
+    }
+
     use super::*;
 
     fn tmpdir(name: &str) -> PathBuf {

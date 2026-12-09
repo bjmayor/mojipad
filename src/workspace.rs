@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use gpui_kit::component::{
-    ActiveTheme, IconName, Sizable, Theme, WindowExt,
+    ActiveTheme, IconName, Sizable, WindowExt,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, Escape, Input, InputEvent, InputState, Position, Replace, Search, TabSize},
@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::*;
 
+mod appearance;
 mod code;
 mod compare;
 mod find;
@@ -60,6 +61,7 @@ struct Settings {
     language_servers_off: Vec<String>,
     /// Languages not to offer installing a server for.
     no_install_prompt: Vec<String>,
+    appearance: appearance::Appearance,
 }
 
 impl Default for Settings {
@@ -73,6 +75,7 @@ impl Default for Settings {
             language_server_paths: Default::default(),
             language_servers_off: Vec::new(),
             no_install_prompt: Vec::new(),
+            appearance: Default::default(),
         }
     }
 }
@@ -250,6 +253,12 @@ pub struct Workspace {
     next_id: u64,
     next_untitled: usize,
     settings: Settings,
+    /// Appearance settings changed: apply at the next frame.
+    appearance_dirty: bool,
+    /// The themes folder is being watched.
+    themes_watched: bool,
+    /// Editor settings (wrap, line numbers) changed.
+    editors_dirty: bool,
     data_dir: PathBuf,
     store: SessionStore,
     /// Encodings the user picked by hand, per file.
@@ -371,11 +380,8 @@ impl Workspace {
         let go_to_line = cx.new(|cx| InputState::new(window, cx));
         let focus = cx.focus_handle();
 
-        Theme::sync_system_appearance(Some(window), cx);
         let subs = vec![
-            cx.observe_window_appearance(window, |_, window, cx| {
-                Theme::sync_system_appearance(Some(window), cx);
-            }),
+            cx.observe_window_appearance(window, |this, window, cx| this.system_appearance_changed(window, cx)),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.check_disk(window, cx);
@@ -403,6 +409,9 @@ impl Workspace {
             next_id: 1,
             next_untitled: 1,
             settings,
+            appearance_dirty: false,
+            themes_watched: false,
+            editors_dirty: false,
             data_dir: dir,
             store,
             memory: EncodingMemory::load(memory_file),
@@ -424,6 +433,8 @@ impl Workspace {
         };
         this._subs.push(cmdline_sub);
         this._subs.push(intercept);
+        this.apply_appearance(window, cx);
+        this.watch_themes(cx);
         this.restore_session(window, cx);
         this.start_index(cx);
         for p in initial {
@@ -435,6 +446,10 @@ impl Workspace {
         this.after_tab_change(window, cx);
         // Screenshots: open the find bar with a query (debug builds only;
         // "re:" prefix = regex, "|" separates the replacement).
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MOJIPAD_DEBUG_SETTINGS").is_some() {
+            cx.defer_in(window, |this, window, cx| this.open_settings(window, cx));
+        }
         #[cfg(debug_assertions)]
         if let Ok(q) = std::env::var("MOJIPAD_DEBUG_FIND") {
             cx.defer_in(window, move |this, window, cx| this.debug_find(&q, window, cx));
@@ -544,6 +559,7 @@ impl Workspace {
             let mut st = EditorState::new(window, cx)
                 .line_number(s.line_numbers)
                 .soft_wrap(s.soft_wrap)
+                .show_whitespaces(s.appearance.show_whitespace)
                 .tab_size(TabSize { tab_size: 4, hard_tabs: false })
                 // ⌘F opens our find bar (regex support) instead.
                 .searchable(false);
@@ -614,7 +630,7 @@ impl Workspace {
     }
 
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let path = mojipad_core::file::canonical(&path);
         if let Some(ix) = self.docs.iter().position(|d| d.path.as_ref() == Some(&path)) {
             self.activate(ix, window, cx);
             return;
@@ -1831,6 +1847,10 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.show_lsp_notes(window, cx);
+        self.sync_appearance(window, cx);
+        if std::mem::take(&mut self.editors_dirty) {
+            cx.defer_in(window, |this, window, cx| this.update_all_editors(window, cx));
+        }
         self.sync_vim_cursor(cx);
         self.sync_compare_scroll(cx);
         let active = self.active.min(self.docs.len().saturating_sub(1));
@@ -1848,6 +1868,7 @@ impl Render for Workspace {
             .readonly(doc.readonly.is_some())
             .font_family(mono.clone())
             .text_size(font_size)
+            .line_height(relative(self.line_height()))
             .into_any_element();
         let doc_id = doc.id;
         let body = if doc.panel.is_some() {
@@ -1906,6 +1927,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleFindWord, w, cx| this.toggle_find_option(FindOption::WholeWord, w, cx)))
             .on_action(cx.listener(|this, _: &ToggleFindRegex, w, cx| this.toggle_find_option(FindOption::Regex, w, cx)))
             .on_action(cx.listener(|this, _: &ToggleVimMode, w, cx| this.toggle_vim(w, cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, w, cx| this.open_settings(w, cx)))
             .on_action(cx.listener(|this, _: &CompareWith, w, cx| this.open_compare_picker(w, cx)))
             .on_action(cx.listener(|this, _: &FindInFolder, w, cx| this.open_find_in_folder(w, cx)))
             .on_action(cx.listener(Self::on_open_folder))

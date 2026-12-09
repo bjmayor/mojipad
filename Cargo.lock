@@ -4351,6 +4351,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "material-colors"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57a5bf6a9d1cf6319a36cebc589b9a681a6b1c699e162f27c020877783579cc7"
+dependencies = [
+ "ahash",
+ "indexmap",
+ "serde",
+]
+
+[[package]]
 name = "maybe-rayon"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4444,7 +4455,7 @@ dependencies = [
 
 [[package]]
 name = "mojipad"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -4461,11 +4472,12 @@ dependencies = [
 
 [[package]]
 name = "mojipad-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "chardetng",
  "encoding_rs",
  "ignore",
+ "material-colors",
  "regex",
  "serde",
  "serde_json",

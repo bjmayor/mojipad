@@ -668,7 +668,7 @@ pub(super) fn location(lines: &mut Lines, path: PathBuf, range: &Value, kind: &s
     let col = lsp::utf16_to_char_col(&text, c0);
     let end = if end_line == line { lsp::utf16_to_char_col(&text, c1) } else { text.chars().count() };
     let name: String = text.chars().skip(col).take(end.saturating_sub(col)).collect();
-    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let path = mojipad_core::file::canonical(&path);
     Some(Location {
         path,
         tag: Tag {

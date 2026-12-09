@@ -1,6 +1,6 @@
 [package]
 name = "mojipad-core"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 description = "UI-independent core of Mojipad: encoding detection, buffers, search"
@@ -11,6 +11,7 @@ chardetng = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
+material-colors = "0.5"
 similar = "2"
 ignore = "0.4"
 tree-sitter = "0.27"

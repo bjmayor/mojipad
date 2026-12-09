@@ -31,6 +31,7 @@ pub(super) enum Panel {
     Convert(ConvertPanel),
     /// References / callers.
     Refs(super::code::RefsPanel),
+    Settings(super::appearance::SettingsPanel),
 }
 
 #[derive(Clone, Copy)]
@@ -109,7 +110,7 @@ impl Workspace {
         self.docs.get(self.active)?.path.as_ref()?.parent().map(Path::to_path_buf)
     }
 
-    fn panel_tab(&mut self, title: String, panel: Panel, window: &mut Window, cx: &mut Context<Self>) -> u64 {
+    pub(super) fn panel_tab(&mut self, title: String, panel: Panel, window: &mut Window, cx: &mut Context<Self>) -> u64 {
         let mut di = DocInit::empty();
         di.readonly = Some(ReadOnly::Tool);
         let ix = self.add_doc(di, window, cx);
@@ -217,7 +218,7 @@ impl Workspace {
         let Some(ix) = self.doc_ix(id) else { return };
         match self.docs[ix].panel.as_mut() {
             Some(Panel::Search(p)) => p.root = Some(root),
-            Some(Panel::Refs(_)) => {}
+            Some(Panel::Refs(_) | Panel::Settings(_)) => {}
             Some(Panel::Convert(p)) => {
                 p.root = Some(root);
                 p.items.clear();
@@ -302,7 +303,7 @@ impl Workspace {
         match self.docs.get(self.active).and_then(|d| d.panel.as_ref()) {
             Some(Panel::Search(p)) => p.running,
             Some(Panel::Convert(p)) => p.running,
-            Some(Panel::Refs(_)) | None => false,
+            Some(Panel::Refs(_) | Panel::Settings(_)) | None => false,
         }
     }
 
@@ -465,6 +466,7 @@ impl Workspace {
             Panel::Search(p) => self.render_search(id, p, cx),
             Panel::Convert(p) => self.render_convert(id, p, cx),
             Panel::Refs(p) => self.render_refs(id, p, cx),
+            Panel::Settings(p) => self.render_settings(p, cx),
         })
     }
 

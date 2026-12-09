@@ -182,13 +182,26 @@ operators `d c y > < gu gU` with text objects (`iw a" i( i{ ip` …); `x r J ~ p
 u Ctrl-R .`; `/ ? n N * #`; `:w :q :wq :42 :%s/\(a\)/\1/g`. Yanks go to the
 system clipboard. Switch the input method to English in normal mode.
 
+**Appearance** (Settings, ⌘,): themes are generated with Google's
+**Material 3** dynamic color: pick one of 14 Material colors (or any color)
+and get a full light and dark theme, window and syntax highlighting, with
+readable contrast checked for every combination. Choose the scheme style
+(tonal, vibrant, expressive, neutral, monochrome …), contrast (standard,
+medium, high), follow the system's light/dark or fix one, and a background:
+soft green or parchment for long reading, pure black, or any color. Editor
+font (monospace fonts listed), size, line height, current-line highlight,
+indent guides, whitespace, and the interface text size are there too.
+*Save Current Theme as File* writes a JSON theme to the themes folder: edit
+it and it reloads on save; any theme in the gpui-component format works.
+
 The encoding and line-ending indicators at the bottom right are menus:
 reopen with another encoding, change the encoding used for saving, toggle
 the BOM, convert line endings.
 
 ## Status
 
-Version 0.3. Planned next:
+Version 0.5. Planned next:
+- **Project versions:** use the language-server version a project pins (`rust-toolchain.toml`, `.nvmrc`, `.tool-versions` …), with one-click install if missing.
 - **Large files:** files over 1 GB (today's limit) opened instantly.
 
 
@@ -211,6 +224,9 @@ Frequency tables and benchmark tooling are in [`tools/`](tools).
 ## Credits
 
 - [gpui-kit / gpui-component](https://github.com/longbridge/gpui-component)
+  (Apache-2.0).
+- [material-colors](https://github.com/Aiving/material-colors), a port of
+  Google's [material-color-utilities](https://github.com/material-foundation/material-color-utilities)
   (Apache-2.0).
 - [encoding_rs](https://github.com/hsivonen/encoding_rs) and
   [chardetng](https://github.com/hsivonen/chardetng) by Henri Sivonen.

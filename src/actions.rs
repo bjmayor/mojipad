@@ -32,6 +32,7 @@ actions!(
         ToggleFindRegex,
         ClearRecent,
         ToggleVimMode,
+        OpenSettings,
         CompareWith,
         FindInFolder,
         OpenFolder,
@@ -74,6 +75,7 @@ pub fn init(cx: &mut App) {
     // Bindings first: `set_menus` copies shortcuts from the keymap.
     cx.bind_keys([
         KeyBinding::new(k!("n"), NewFile, None),
+        KeyBinding::new(k!(","), OpenSettings, None),
         KeyBinding::new(k!("o"), OpenFile, None),
         KeyBinding::new(k!("shift-o"), OpenFolder, None),
         KeyBinding::new(k!("p"), QuickOpen, None),
@@ -162,6 +164,8 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
     menus.push(Menu::new("Mojipad").items([
         MenuItem::action(tr("关于 Mojipad", "About Mojipad"), About),
         MenuItem::separator(),
+        MenuItem::action(tr("设置…", "Settings…"), OpenSettings),
+        MenuItem::separator(),
         MenuItem::action(tr("隐藏 Mojipad", "Hide Mojipad"), Hide),
         MenuItem::action(tr("隐藏其他", "Hide Others"), HideOthers),
         MenuItem::action(tr("全部显示", "Show All"), ShowAll),
@@ -196,6 +200,8 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
         MenuItem::action(tr("关闭文件夹", "Close Folder"), CloseFolder),
     ];
     if !cfg!(target_os = "macos") {
+        file.push(MenuItem::separator());
+        file.push(MenuItem::action(tr("设置…", "Settings…"), OpenSettings));
         file.push(MenuItem::separator());
         file.push(MenuItem::action(tr("退出", "Exit"), Quit));
     }

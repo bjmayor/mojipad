@@ -1,3 +1,4 @@
+pub mod appearance;
 pub mod code;
 pub mod declared;
 pub mod diff;

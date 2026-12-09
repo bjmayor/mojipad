@@ -406,7 +406,7 @@ fn finish(pending: &Pending, alive: &AtomicBool) {
 
 /// `file:///…` for a path (percent-encoded).
 pub fn file_uri(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('\\', "/");
+    let s = crate::file::simplify(path).to_string_lossy().replace('\\', "/");
     let mut out = String::from("file://");
     if !s.starts_with('/') {
         out.push('/');
@@ -441,10 +441,10 @@ pub fn uri_path(uri: &str) -> Option<PathBuf> {
     }
     let s = String::from_utf8(out).ok()?;
     let s = match s.as_bytes() {
-        [b'/', d, b':', ..] if cfg!(windows) && d.is_ascii_alphabetic() => s[1..].to_string(),
+        [b'/', d, b':', ..] if cfg!(windows) && d.is_ascii_alphabetic() => s[1..].replace('/', "\\"),
         _ => s,
     };
-    Some(PathBuf::from(s))
+    Some(crate::file::simplify(Path::new(&s)))
 }
 
 /// (line, UTF-16 column) of a byte offset.

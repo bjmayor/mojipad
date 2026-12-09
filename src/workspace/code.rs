@@ -690,7 +690,7 @@ impl Workspace {
             let Some(from) = call.get("from") else { continue };
             let Some(path) = from.get("uri").and_then(Value::as_str).and_then(mojipad_core::lsp::uri_path) else { continue };
             let caller = from.get("name").and_then(Value::as_str).unwrap_or("?");
-            rows.push(RefRow::Header(format!("{caller} — {}", rel(root.as_deref(), &std::fs::canonicalize(&path).unwrap_or(path.clone())))));
+            rows.push(RefRow::Header(format!("{caller} — {}", rel(root.as_deref(), &mojipad_core::file::canonical(&path)))));
             for r in call.get("fromRanges").and_then(Value::as_array).into_iter().flatten() {
                 if let Some(l) = wlsp::location(&mut lines, path.clone(), r, "call") {
                     rows.push(RefRow::Item { path: l.path, tag: Box::new(l.tag), note: String::new() });

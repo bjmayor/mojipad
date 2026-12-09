@@ -221,3 +221,9 @@ Vim 模式在「显示」菜单打开，默认关闭。
 - 状态栏按钮：显示服务器和版本；菜单可切换、安装、选路径、按语言关闭；首次缺服务器时弹通知（安装 / 不再提示）。
 - 下一步（0.4.2）：项目里的版本文件（rust-toolchain.toml、.nvmrc、.tool-versions、go.mod toolchain、.python-version）和 `.mojipad/settings.json` 固定版本；项目文件只能指定版本、不能指定路径（安全）。
 
+0.5（外观，Material 3）：
+- `mojipad-core::appearance`：material-colors（Google material-color-utilities 移植）从一个种子色生成 DynamicScheme，映射到 gpui-component 主题 JSON 的约 100 个界面颜色 + 编辑器/语法高亮；语法色从主色色相起每 60° 一种，按实际背景调整明暗保证 WCAG 对比度（测试覆盖 14 色 × 8 风格 × 6 背景 × 2 对比度）。
+- 设置页（⌘,，标签页，gpui-component Settings）：主题（Material / 经典 / 主题文件）、跟随系统/浅/深、颜色色块 + 取色器、风格、对比度、浅色/深色背景（豆沙绿、羊皮纸、纯白、纯黑、自定义）、编辑器字体（等宽字体检测：i/M/W 等宽）、字号、行高、换行、行号、当前行、缩进线、空白字符、界面字号。
+- 主题文件：`<数据目录>/themes/*.json`，存在时才监听（测试里不起文件监听线程）；「存为文件」导出当前浅/深两套。
+- 修复 Windows 路径：canonicalize 的 `\\?\` 前缀导致 file URI 错误（语言服务器在 Windows 上找不到文档），统一用 `file::canonical`。
+

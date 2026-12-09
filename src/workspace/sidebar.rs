@@ -114,7 +114,7 @@ impl Workspace {
 
     /// Show `dir` in the sidebar.
     pub fn open_folder(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let dir = mojipad_core::file::canonical(&dir);
         if self.sidebar.root.as_ref() != Some(&dir) {
             self.sidebar = Sidebar { root: Some(dir.clone()), ..Default::default() };
         }

@@ -1,6 +1,17 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.5 / 新功能
+
+- **Material 3 themes**: pick one color (14 Material swatches or any color) and Google's dynamic color algorithm generates matching light and dark themes for the whole window and the syntax highlighting, with readable contrast guaranteed.
+  Material 3 主题：选一种颜色，用 Google 的动态配色算法生成整套浅色、深色主题和代码高亮，对比度有保证。
+- **Settings (⌘,)**: scheme style, contrast, light/dark/system, backgrounds (soft green, parchment, black, any color), editor font, size, line height, current line, indent guides, whitespace, interface size.
+  设置页：风格、对比度、浅色/深色/跟随系统、背景（豆沙绿、羊皮纸、纯黑、任意颜色）、字体、字号、行高、当前行、缩进线、空白字符、界面字号。
+- **Custom themes**: save the current theme as a JSON file and edit it; theme files reload as soon as they're saved.
+  自定义主题：把当前主题存成 JSON 文件随意修改，保存即生效。
+- Language servers now work on Windows (file paths were sent in a form servers didn't understand).
+  修复：Windows 上的语言服务器现在可以正常工作。
+
 ### What's new in 0.4.1 / 新功能
 
 - **Finds your language servers wherever your shell does** (nvm, fnm, asdf, mise, gvm …), and checks each one actually runs.
