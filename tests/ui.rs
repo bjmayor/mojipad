@@ -125,7 +125,7 @@ async fn closing_dirty_tab_asks_first(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let tabs = view.read(cx).tabs(cx);
         assert_eq!(tabs.len(), 1);
-        assert_eq!(tabs[0].path.as_deref(), Some(std::fs::canonicalize(&a).unwrap().as_path()));
+        assert_eq!(tabs[0].path.as_deref(), Some(mojipad_core::file::canonical(&a).as_path()));
     });
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "bbb\n", "not saved");
 
@@ -307,7 +307,7 @@ async fn recent_files_menu(cx: &mut TestAppContext) {
     let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
     std::fs::write(&a, "a").unwrap();
     std::fs::write(&b, "b").unwrap();
-    let (a, b) = (a.canonicalize().unwrap(), b.canonicalize().unwrap());
+    let (a, b) = (mojipad_core::file::canonical(&a), mojipad_core::file::canonical(&b));
     let (handle, view) = open(cx, &data, vec![a.clone(), b.clone()]).await;
     cx.update(|cx| assert_eq!(view.read(cx).recent_files(), vec![b.clone(), a.clone()]));
 
@@ -542,7 +542,7 @@ async fn open_folder_tree_and_quick_open(cx: &mut TestAppContext) {
 
     // A folder passed like a file (command line, Finder, drag & drop) opens in the sidebar.
     let (h, view) = open(cx, &data, vec![proj.clone()]).await;
-    let proj = proj.canonicalize().unwrap();
+    let proj = mojipad_core::file::canonical(&proj);
     cx.update(|cx| {
         let w = view.read(cx);
         assert_eq!(w.folder(), Some(proj.clone()));

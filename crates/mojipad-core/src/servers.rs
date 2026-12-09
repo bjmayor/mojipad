@@ -473,7 +473,7 @@ pub fn spawn_path(exe: &Path) -> OsString {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(d) = exe.parent() {
         dirs.push(d.to_path_buf());
-        if let Ok(real) = std::fs::canonicalize(exe)
+        if let Ok(real) = std::fs::canonicalize(exe).map(|p| crate::file::simplify(&p))
             && let Some(rd) = real.parent()
         {
             dirs.push(rd.to_path_buf());
