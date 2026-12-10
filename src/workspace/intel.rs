@@ -548,6 +548,14 @@ impl Workspace {
 }
 
 impl Workspace {
+    /// Put the focus in the active editor; whether it has it (tests).
+    pub fn focus_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(d) = self.docs.get(self.active) else { return false };
+        let f = d.editor.focus_handle(cx);
+        window.focus(&f, cx);
+        f.is_focused(window)
+    }
+
     /// Whether the active editor shows its completion / quick-fix menu (tests).
     pub fn menus_open(&self, cx: &App) -> (bool, bool) {
         self.docs.get(self.active).map_or((false, false), |d| {
