@@ -222,7 +222,8 @@ struct Inlays {
 impl InlayHintProvider for Inlays {
     fn inlay_hints(&self, text: &Rope, range: std::ops::Range<usize>, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<lsp_types::InlayHint>>> {
         let s = text.to_string();
-        let Some((client, path)) = wlsp::client_for(&self.lsp, &s).filter(|(c, _)| c.supports("inlayHintProvider")) else {
+        // Asked after a pause: never send this (possibly older) text.
+        let Some((client, path)) = wlsp::client_if_current(&self.lsp, &s).filter(|(c, _)| c.supports("inlayHintProvider")) else {
             return Task::ready(Ok(Vec::new()));
         };
         let params = json!({ "textDocument": { "uri": lsp::file_uri(&path) }, "range": utf16_range(&s, range) });

@@ -70,6 +70,17 @@ impl LspDoc {
     }
 }
 
+/// The client for `doc` if the server already has exactly `text` — for
+/// requests made after a delay, whose text may be older than what was sent
+/// since (sending it would wind the server's copy back).
+pub(super) fn client_if_current(doc: &LspDocRef, text: &str) -> Option<(Arc<Client>, PathBuf)> {
+    let d = doc.lock().ok()?;
+    if !d.opened || d.sent != hash(text) {
+        return None;
+    }
+    Some((d.client.clone()?, d.path.clone()?))
+}
+
 /// The client for `doc`, synced with `text`; `None` without a server.
 pub(super) fn client_for(doc: &LspDocRef, text: &str) -> Option<(Arc<Client>, PathBuf)> {
     let mut d = doc.lock().ok()?;

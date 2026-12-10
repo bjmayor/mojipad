@@ -1534,7 +1534,7 @@ async fn language_server_intelligence(cx: &mut TestAppContext) {
 
     // Format Document through the server: trailing spaces go.
     cx.update_window(h, |_, window, cx| window.press("alt-shift-f", cx)).unwrap();
-    assert!(wait_for(cx, |cx| text(cx).starts_with("let x = 1;\n")), "{:?}", text(cx));
+    assert!(wait_for(cx, |cx| text(cx).starts_with("let x = 1;\n")), "{:?} {}", text(cx), debug(cx));
 
     // Completion while typing: "al" offers alpha; Enter takes it.
     let end = text(cx).len();
