@@ -504,6 +504,16 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// Whether the active editor shows its completion / quick-fix menu (tests).
+    pub fn menus_open(&self, cx: &App) -> (bool, bool) {
+        self.docs.get(self.active).map_or((false, false), |d| {
+            let e = d.editor.read(cx);
+            (e.completion_menu_state().open && !e.completion_menu_state().items.is_empty(), e.code_action_menu_state().open && !e.code_action_menu_state().items.is_empty())
+        })
+    }
+}
+
 /// Replace an editor's text (undoably) without moving the view or the caret.
 fn replace_keeping_view(editor: &Entity<EditorState>, text: String, window: &mut Window, cx: &mut App) {
     editor.update(cx, |e, cx| {

@@ -684,9 +684,18 @@ async fn language_server_definition(cx: &mut TestAppContext) {
     assert!(jumped, "rust-analyzer should jump straight to B::run");
 
     // Callers of B::run (the caret is on it): main, with only the b.run() call.
-    cx.update_window(h, |_, window, cx| window.press("alt-shift-h", cx)).unwrap();
-    cx.run_until_parked();
-    let callers = cx.update(|cx| view.read(cx).reference_results());
+    // Until rust-analyzer has finished analysing, it may count A.run() too:
+    // ask again until the answer settles.
+    let mut callers = Vec::new();
+    for _ in 0..60 {
+        cx.update_window(h, |_, window, cx| window.press("alt-shift-h", cx)).unwrap();
+        cx.run_until_parked();
+        callers = cx.update(|cx| view.read(cx).reference_results());
+        if callers.len() == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
     assert_eq!(callers.len(), 1, "{callers:?}");
     assert_eq!(callers[0].1, 7);
 
@@ -1468,15 +1477,6 @@ async fn claude_code_tools(cx: &mut TestAppContext) {
     assert_eq!(cx.update(|cx| view.read(cx).tabs(cx).len()), n - 1);
 }
 
-/// Give a real process (a language server) a moment to answer.
-fn settle(cx: &mut TestAppContext) {
-    for _ in 0..60 {
-        cx.executor().advance_clock(std::time::Duration::from_millis(50));
-        cx.run_until_parked();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
 /// The scripted language server (`tests/support/mock_lsp.rs`).
 fn mock_lsp() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_mojipad-mock-lsp"))
@@ -1505,7 +1505,7 @@ async fn language_server_intelligence(cx: &mut TestAppContext) {
     // Quick fix (⌘.) on that line, first action.
     cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(16, cx)));
     cx.update_window(h, |_, window, cx| window.press("secondary-.", cx)).unwrap();
-    settle(cx);
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).menus_open(cx)).1), "no quick-fix menu");
     cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
     assert!(wait_for(cx, |cx| text(cx).contains("fixed here")), "quick fix not applied: {:?}", text(cx));
     assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).problems()).is_empty()), "the fix clears the problem");
@@ -1523,7 +1523,7 @@ async fn language_server_intelligence(cx: &mut TestAppContext) {
     let end = text(cx).len();
     cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(end, cx)));
     cx.update_window(h, |_, window, cx| window.input("al", cx)).unwrap();
-    settle(cx);
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).menus_open(cx)).0), "no completion menu");
     cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
     assert!(wait_for(cx, |cx| text(cx).ends_with("alpha")), "completion not accepted: {:?}", text(cx));
 }
