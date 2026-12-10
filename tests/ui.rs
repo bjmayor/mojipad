@@ -1517,7 +1517,12 @@ async fn language_server_intelligence(cx: &mut TestAppContext) {
     let focus = |cx: &mut TestAppContext| assert!(cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.focus_active_editor(window, cx))).unwrap(), "the editor lost the focus");
     focus(cx);
     cx.update_window(h, |_, window, cx| window.press("secondary-.", cx)).unwrap();
-    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).menus_open(cx)).1), "no quick-fix menu");
+    let debug = |cx: &mut TestAppContext| {
+        let state = cx.update_window(h, |_, window, cx| view.read(cx).editor_debug(window, cx)).unwrap();
+        let log = std::fs::read_to_string(dir.join("mock-lsp.log")).unwrap_or_default();
+        format!("{state}\nserver saw:\n{log}")
+    };
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).menus_open(cx)).1), "no quick-fix menu: {}", debug(cx));
     cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
     assert!(wait_for(cx, |cx| text(cx).contains("fixed here")), "quick fix not applied: {:?}", text(cx));
     assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).problems()).is_empty()), "the fix clears the problem");
@@ -1525,7 +1530,7 @@ async fn language_server_intelligence(cx: &mut TestAppContext) {
     // Rename foo → bar everywhere in the file.
     let at = text(cx).find("foo").unwrap() + 1;
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.rename_to(at, "bar", window, cx))).unwrap();
-    assert!(wait_for(cx, |cx| text(cx).contains("bar(bar)")), "{:?}", text(cx));
+    assert!(wait_for(cx, |cx| text(cx).contains("bar(bar)")), "{:?} {}", text(cx), debug(cx));
 
     // Format Document through the server: trailing spaces go.
     cx.update_window(h, |_, window, cx| window.press("alt-shift-f", cx)).unwrap();
@@ -1537,7 +1542,7 @@ async fn language_server_intelligence(cx: &mut TestAppContext) {
     focus(cx);
     cx.update_window(h, |_, window, cx| window.input("al", cx)).unwrap();
     assert!(text(cx).ends_with("al"), "typing reached the editor: {:?}", text(cx));
-    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).menus_open(cx)).0), "no completion menu");
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).menus_open(cx)).0), "no completion menu: {}", debug(cx));
     cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
     assert!(wait_for(cx, |cx| text(cx).ends_with("alpha")), "completion not accepted: {:?}", text(cx));
 }

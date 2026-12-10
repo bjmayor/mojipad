@@ -556,6 +556,21 @@ impl Workspace {
         f.is_focused(window)
     }
 
+    /// The active editor's focus and menu state, for test failure messages.
+    pub fn editor_debug(&self, window: &Window, cx: &App) -> String {
+        let Some(d) = self.docs.get(self.active) else { return "no document".into() };
+        let e = d.editor.read(cx);
+        format!(
+            "focused={} completion(open={}, items={}) code_actions(open={}, items={}) cursor={}",
+            e.focus_handle(cx).is_focused(window),
+            e.completion_menu_state().open,
+            e.completion_menu_state().items.len(),
+            e.code_action_menu_state().open,
+            e.code_action_menu_state().items.len(),
+            e.cursor()
+        )
+    }
+
     /// Whether the active editor shows its completion / quick-fix menu (tests).
     pub fn menus_open(&self, cx: &App) -> (bool, bool) {
         self.docs.get(self.active).map_or((false, false), |d| {

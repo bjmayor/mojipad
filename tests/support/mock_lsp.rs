@@ -85,6 +85,10 @@ fn main() {
         let Ok(msg) = serde_json::from_slice::<Value>(&body) else { continue };
         let id = msg.get("id").cloned();
         let method = msg["method"].as_str().unwrap_or("");
+        // What arrived, for tests to show when they fail.
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("mock-lsp.log") {
+            let _ = writeln!(f, "{method}");
+        }
         let p = &msg["params"];
         let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
         let reply = |out: &mut std::io::Stdout, result: Value| send(out, &json!({ "jsonrpc": "2.0", "id": id, "result": result }));
