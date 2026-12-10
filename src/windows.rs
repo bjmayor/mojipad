@@ -16,6 +16,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::workspace::Workspace;
 
+/// Started with `MOJIPAD_BACKGROUND` (scripted screenshots / benchmarks):
+/// never take the keyboard focus from the app the user is working in.
+pub fn background() -> bool {
+    std::env::var_os("MOJIPAD_BACKGROUND").is_some()
+}
+
+fn bring_to_front(window: &mut Window) {
+    if !background() {
+        window.activate_window();
+    }
+}
+
 /// The first window's session folder (also where single-window versions kept it).
 pub const FIRST_SLOT: &str = "session";
 
@@ -132,6 +144,7 @@ pub fn workspaces(cx: &App) -> Vec<Entity<Workspace>> {
 
 fn save_list(cx: &mut App) {
     prune(cx);
+    crate::ide::folders_changed(cx);
     let Some(w) = cx.try_global::<Windows>() else { return };
     let list = SavedList {
         windows: w
@@ -166,6 +179,7 @@ pub fn launch(data_dir: PathBuf, initial: Vec<PathBuf>, cx: &mut App) -> Task<()
     cx.set_global(Windows { data_dir, entries: Vec::new(), clock: 0 });
     cx.on_app_quit(|cx| {
         persist_all(cx);
+        crate::ide::stop(cx);
         async {}
     })
     .detach();
@@ -217,12 +231,17 @@ fn cascade(cx: &mut App) -> Bounds<Pixels> {
 
 fn open_slot(slot: String, bounds: Option<Bounds<Pixels>>, paths: Vec<PathBuf>, cx: &mut App) -> Task<Option<Entity<Workspace>>> {
     let data_dir = cx.global::<Windows>().data_dir.clone();
-    let bounds = bounds.unwrap_or_else(|| cascade(cx));
+    let mut bounds = bounds.unwrap_or_else(|| cascade(cx));
+    // MOJIPAD_OFFSCREEN (with the `shots` feature): nobody sees the window.
+    if cfg!(feature = "shots") && std::env::var_os("MOJIPAD_OFFSCREEN").is_some() {
+        bounds.origin = point(px(-10000.), px(-10000.));
+    }
     let options = WindowOptions {
-        titlebar: Some(TitlebarOptions { title: Some("Mojipad".into()), ..Default::default() }),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         app_id: Some("mojipad".into()),
-        ..Default::default()
+        focus: !background(),
+        // Tabs in the title bar.
+        ..gpui_kit::component::TitleBar::window_options()
     };
     let s = slot.clone();
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
@@ -239,6 +258,8 @@ fn open_slot(slot: String, bounds: Option<Bounds<Pixels>>, paths: Vec<PathBuf>, 
             let t = w.clock;
             w.entries.push(Entry { slot, handle, view: view.downgrade(), active_at: t, bounds: Some(bounds) });
             save_list(cx);
+            #[cfg(feature = "shots")]
+            shot(handle, cx);
         });
         Some(view)
     })
@@ -328,7 +349,7 @@ pub fn route(paths: Vec<PathBuf>, cx: &mut App) {
         match wins.first() {
             Some(v) => {
                 if let Some(h) = handle_of(v, cx) {
-                    let _ = h.update(cx, |_, window, _| window.activate_window());
+                    let _ = h.update(cx, |_, window, _| bring_to_front(window));
                 }
             }
             None => open_new(Vec::new(), cx).detach(),
@@ -353,7 +374,7 @@ pub fn route(paths: Vec<PathBuf>, cx: &mut App) {
                 let Some(h) = handle_of(v, cx) else { continue };
                 let v = v.clone();
                 let _ = h.update(cx, |_, window, cx| {
-                    window.activate_window();
+                    bring_to_front(window);
                     v.update(cx, |w, cx| w.open_path(p, window, cx));
                 });
             }
@@ -385,4 +406,34 @@ pub fn settings_changed(from: EntityId, json: String, cx: &mut App) {
 pub fn window_of(view: &Entity<Workspace>, cx: &App) -> Option<AnyWindowHandle> {
     let id = view.entity_id();
     cx.try_global::<Windows>()?.entries.iter().find(|e| e.view.entity_id() == id).map(|e| e.handle)
+}
+
+/// `MOJIPAD_SHOT=<file.png>:<seconds>`: after that long, draw the window,
+/// save it as a PNG and quit (screenshots without disturbing anyone).
+#[cfg(feature = "shots")]
+fn shot(handle: AnyWindowHandle, cx: &mut App) {
+    let Ok(spec) = std::env::var("MOJIPAD_SHOT") else { return };
+    let (path, secs) = spec.rsplit_once(':').map_or((spec.as_str(), 5.0), |(p, s)| (p, s.parse().unwrap_or(5.0)));
+    let path = PathBuf::from(path);
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(std::time::Duration::from_secs_f64(secs)).await;
+        cx.update(|cx| {
+            let r = handle.update(cx, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window.render_to_image()
+            });
+            match r {
+                Ok(Ok(img)) => {
+                    if let Err(e) = img.save(&path) {
+                        eprintln!("mojipad: can't save {}: {e}", path.display());
+                    }
+                }
+                Ok(Err(e)) => eprintln!("mojipad: render failed: {e}"),
+                Err(e) => eprintln!("mojipad: no window: {e}"),
+            }
+            quit(cx);
+        });
+    })
+    .detach();
 }

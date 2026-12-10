@@ -1,6 +1,15 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.10 / 新功能 — Claude Code connects, and every agent change is on a timeline
+
+- **Claude Code connects to Mojipad** (`/ide`): run `claude` in Mojipad's terminal and it connects by itself — it sees the file and selection you're on, opens files, and its proposed edits open side by side for you to Accept or Reject.
+  Claude Code 直连 Mojipad（`/ide`）：在 Mojipad 的终端里运行 `claude` 就自动连上——它知道你正在看的文件和选中的内容，能打开文件，要改的代码并排显示，由你点「接受 / 拒绝」。
+- **Timeline** (sidebar → Timeline, Git folders): every change agents (or any program) make, step by step; each file's diff one click away, any file or whole step revertible. Your staging area and history are never touched.
+  时间线（侧边栏 → 时间线，Git 项目）：AI 助手（或任何程序）的每一步改动按时间列出，点开就是对比，单个文件或整步都能撤回；不动暂存区和提交历史。
+- **Tabs in the title bar**, file-type badges in the tree and tabs, and a start page with your recent projects in new windows (you can still just start typing).
+  标签并入标题栏，文件树和标签显示文件类型徽标；新窗口有启动页（最近项目、常用操作），照样可以直接打字。
+
 ### What's new in 0.9 / 新功能 — a terminal for your AI agents, and a window per project
 
 - **Built-in terminal** (⌃\`, View → Terminal): your shell under the editor, in the project folder. Start Claude Code or Codex from the ⌄ next to +. Files they change reload in the editor as you watch (files with unsaved edits are never overwritten), and the file tree and Source Control follow. Full color, Chinese input, mouse selection, ⌘C / ⌘V, ⌘K to clear, ⇧Enter for a new line in agent prompts, ⌘-click a `path:line` or URL in the output to open it.

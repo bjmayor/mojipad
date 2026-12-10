@@ -26,6 +26,7 @@ pub(super) enum SideView {
     #[default]
     Files,
     Scm,
+    Timeline,
 }
 
 #[derive(Default)]
@@ -137,12 +138,15 @@ impl Workspace {
         self.rebuild_tree();
         self.start_index(cx);
         self.scm_refresh(cx);
+        self.timeline_snapshot(cx);
         self.after_tab_change(window, cx);
         self.schedule_persist(cx);
+        cx.defer(crate::ide::folders_changed);
     }
 
     pub(super) fn close_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar = Sidebar::default();
+        cx.defer(crate::ide::folders_changed);
         self.start_index(cx);
         self.scm_refresh(cx);
         self.after_tab_change(window, cx);
@@ -272,6 +276,9 @@ impl Workspace {
                     if v == SideView::Scm {
                         this.scm_refresh(cx);
                     }
+                    if v == SideView::Timeline {
+                        this.timeline_snapshot(cx);
+                    }
                     cx.notify();
                 }))
         };
@@ -284,7 +291,20 @@ impl Workspace {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(tab("side-files", tr("文件", "Files").to_string(), view == SideView::Files, SideView::Files, cx))
-            .child(tab("side-scm", scm_label, view == SideView::Scm, SideView::Scm, cx));
+            .child(tab("side-scm", scm_label, view == SideView::Scm, SideView::Scm, cx))
+            .child(tab("side-timeline", tr("时间线", "Timeline").to_string(), view == SideView::Timeline, SideView::Timeline, cx));
+        if view == SideView::Timeline {
+            return Some(
+                v_flex()
+                    .size_full()
+                    .bg(cx.theme().sidebar)
+                    .border_r_1()
+                    .border_color(cx.theme().border)
+                    .child(tabs)
+                    .child(self.render_timeline(cx))
+                    .into_any_element(),
+            );
+        }
         if view == SideView::Scm {
             return Some(
                 v_flex()
@@ -365,11 +385,11 @@ impl Workspace {
                             .hover(|s| s.bg(hover))
                             .when(r.entry.ignored, |d| d.text_color(muted))
                             .child(chevron)
-                            .child(
-                                gpui_kit::component::Icon::new(if r.entry.is_dir { IconName::Folder } else { IconName::File })
-                                    .xsmall()
-                                    .text_color(muted),
-                            )
+                            .child(if r.entry.is_dir {
+                                gpui_kit::component::Icon::new(IconName::Folder).xsmall().text_color(Hsla::from(rgb(super::icons::FOLDER))).into_any_element()
+                            } else {
+                                super::icons::file_badge(&r.entry.name, cx.theme().is_dark())
+                            })
                             .child(div().flex_1().overflow_hidden().whitespace_nowrap().when_some(color, |d, c| d.text_color(c)).child(r.entry.name.clone()))
                             .when_some(mark.zip(color), |d, (m, c)| d.child(div().text_xs().font_weight(FontWeight::BOLD).text_color(c).child(m.letter())))
                             .on_click(cx.listener(move |this, _, window, cx| this.click_row(i, window, cx)))

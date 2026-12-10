@@ -93,6 +93,11 @@ impl Workspace {
     /// Screenshots (`MOJIPAD_DEBUG_VIEW`): "split" or "preview" for the active tab.
     #[cfg(debug_assertions)]
     pub(super) fn debug_view(&mut self, what: &str, cx: &mut Context<Self>) {
+        if what == "timeline" {
+            self.sidebar.view = super::sidebar::SideView::Timeline;
+            cx.notify();
+            return;
+        }
         if let Some(d) = self.docs.get_mut(self.active) {
             d.view = if what == "split" { View::Split } else { View::Preview };
         }

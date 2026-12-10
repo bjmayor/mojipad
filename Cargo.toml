@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "mojipad"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 license = "MIT"
 description = "Open any text file: instantly, never garbled, never lost"
@@ -24,6 +24,12 @@ futures = "0.3"
 interprocess = "2"
 lsp-types = { version = "0.97", features = ["proposed"] }
 anyhow = "1.0.105"
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+[features]
+# Dev builds: MOJIPAD_SHOT=<file.png>:<seconds> renders the window to a PNG
+# (works offscreen and behind other windows) and quits.
+shots = ["gpui-kit/test-support", "dep:image"]
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", features = ["syntect", "test-support"] }

@@ -2,7 +2,9 @@
 
 pub mod actions;
 pub mod i18n;
+pub mod ide;
 pub mod instance;
+pub mod trace;
 pub mod workspace;
 pub mod url;
 pub mod windows;

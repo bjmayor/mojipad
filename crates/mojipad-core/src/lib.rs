@@ -7,6 +7,7 @@ pub mod diff;
 pub mod encoding;
 pub mod file;
 pub mod find;
+pub mod ide;
 pub mod folder;
 pub mod format;
 pub mod fuzzy;

@@ -200,6 +200,10 @@ impl Repo {
     }
 
     fn exec(&self, args: &[&str], limit: Duration) -> Result<Vec<u8>, String> {
+        self.exec_env(args, &[], limit)
+    }
+
+    fn exec_env(&self, args: &[&str], env: &[(&str, &Path)], limit: Duration) -> Result<Vec<u8>, String> {
         let (name, mut all): (&str, Vec<&str>) = match self.kind {
             Kind::Git => ("git", Vec::new()),
             Kind::Svn => ("svn", vec!["--non-interactive"]),
@@ -221,6 +225,9 @@ impl Repo {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_MERGE_AUTOEDIT", "no")
             .env("GIT_EDITOR", if cfg!(windows) { "cd ." } else { "true" });
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         // Hooks (husky, pre-commit …) need the user's tools.
         let mut path: Vec<PathBuf> = crate::servers::shell_path().to_vec();
         if let Some(p) = std::env::var_os("PATH") {
@@ -255,6 +262,84 @@ impl Repo {
 
     fn rels(&self, paths: &[PathBuf]) -> Vec<String> {
         paths.iter().map(|p| self.rel(p)).collect()
+    }
+
+    // ---------------------------------------------------------------------
+    // Snapshots (the change timeline)
+
+    /// Record the working tree as it is now — tracked files and untracked
+    /// ones Git doesn't ignore — and return its tree id. Uses a private
+    /// index, so the user's staging area, branches and stashes are untouched.
+    pub fn snapshot(&self) -> Result<String, String> {
+        if self.kind != Kind::Git {
+            return Err("snapshots need Git".into());
+        }
+        let git_path = |name: &str| -> Result<PathBuf, String> {
+            let p = self.text(&["rev-parse", "--git-path", name])?;
+            let p = PathBuf::from(p.trim());
+            Ok(if p.is_absolute() { p } else { self.root.join(p) })
+        };
+        let index = git_path("mojipad-snapshot-index")?;
+        // Start from the real index so unchanged files aren't hashed again.
+        if let Ok(real) = git_path("index")
+            && real.exists()
+        {
+            let _ = std::fs::copy(&real, &index);
+        }
+        let env = [("GIT_INDEX_FILE", index.as_path())];
+        self.exec_env(&["add", "-A", "--", "."], &env, LOCAL)?;
+        let tree = self.exec_env(&["write-tree"], &env, LOCAL)?;
+        Ok(String::from_utf8_lossy(&tree).trim().to_string())
+    }
+
+    /// Files that differ between two snapshots, with lines added / removed.
+    pub fn snapshot_diff(&self, from: &str, to: &str) -> Result<Vec<(Entry, usize, usize)>, String> {
+        if from == to {
+            return Ok(Vec::new());
+        }
+        let names = self.cmd(&["diff-tree", "-r", "-z", "--no-renames", "--name-status", from, to])?;
+        let stats = self.text(&["diff-tree", "-r", "--no-renames", "--numstat", from, to])?;
+        let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
+        for line in stats.lines() {
+            let mut it = line.splitn(3, '\t');
+            let (Some(a), Some(d), Some(path)) = (it.next(), it.next(), it.next()) else { continue };
+            counts.insert(path.to_string(), (a.parse().unwrap_or(0), d.parse().unwrap_or(0)));
+        }
+        let mut out = Vec::new();
+        let mut parts = names.split(|b| *b == 0).filter(|p| !p.is_empty());
+        while let (Some(status), Some(path)) = (parts.next(), parts.next()) {
+            let Some(change) = status.first().copied().and_then(git_change) else { continue };
+            let rel = String::from_utf8_lossy(path).into_owned();
+            let (a, d) = counts.get(&rel).copied().unwrap_or((0, 0));
+            out.push((Entry::new(self.root.join(&rel), change), a, d));
+        }
+        Ok(out)
+    }
+
+    /// A file's contents in a snapshot; `None` when it didn't exist there.
+    pub fn snapshot_file(&self, tree: &str, path: &Path) -> Result<Option<Vec<u8>>, String> {
+        let spec = format!("{tree}:{}", self.rel(path));
+        if self.cmd(&["cat-file", "-e", &spec]).is_err() {
+            return Ok(None);
+        }
+        self.cmd(&["cat-file", "blob", &spec]).map(Some)
+    }
+
+    /// Put a file back the way it was in a snapshot (deleting it if it
+    /// didn't exist then).
+    pub fn restore_from_snapshot(&self, tree: &str, path: &Path) -> Result<(), String> {
+        match self.snapshot_file(tree, path)? {
+            Some(bytes) => {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                }
+                crate::file::write(path, &bytes).map(|_| ()).map_err(|e| e.to_string())
+            }
+            None => match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+                _ => Ok(()),
+            },
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -1100,6 +1185,11 @@ pub fn ymd(t: i64) -> String {
     }
 }
 
+/// The local time now, "HH:MM:SS".
+pub fn clock_now() -> String {
+    jiff::Zoned::now().strftime("%H:%M:%S").to_string()
+}
+
 /// Unix time → "YYYY-MM-DD" (UTC).
 fn ymd_utc(t: i64) -> String {
     let z = t.div_euclid(86_400) + 719_468;
@@ -1228,6 +1318,55 @@ mod tests {
         git(&dir, &["config", "core.autocrlf", "false"]);
         git(&dir, &["checkout", "-q", "-b", "main"]);
         Some(Repo::of(&dir).unwrap())
+    }
+
+    #[test]
+    fn snapshots() {
+        let Some(repo) = new_repo("snap") else { return };
+        let dir = repo.root.clone();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "init"]);
+        std::fs::write(dir.join("staged.txt"), "staged\n").unwrap();
+        git(&dir, &["add", "staged.txt"]);
+        let before_status = git(&dir, &["status", "--porcelain"]);
+
+        let t0 = repo.snapshot().unwrap();
+        // An agent edits, creates and deletes files.
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "fresh\n").unwrap();
+        std::fs::remove_file(dir.join("staged.txt")).unwrap();
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(dir.join("build/out.bin"), "ignored").unwrap();
+        let t1 = repo.snapshot().unwrap();
+        assert_ne!(t0, t1);
+        assert_eq!(repo.snapshot().unwrap(), t1, "same tree, same id");
+
+        let mut d = repo.snapshot_diff(&t0, &t1).unwrap();
+        d.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+        let got: Vec<(String, Change, usize, usize)> =
+            d.iter().map(|(e, a, r)| (repo.rel(&e.path), e.change, *a, *r)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("a.txt".into(), Change::Modified, 2, 0),
+                ("new.txt".into(), Change::Added, 1, 0),
+                ("staged.txt".into(), Change::Deleted, 0, 1),
+            ]
+        );
+        // The user's staging area is as it was (plus the agent's working-tree edits).
+        let after_status = git(&dir, &["diff", "--cached", "--name-only"]);
+        assert_eq!(after_status.trim(), "staged.txt", "index untouched: {before_status:?}");
+
+        // Put things back.
+        repo.restore_from_snapshot(&t0, &dir.join("a.txt")).unwrap();
+        repo.restore_from_snapshot(&t0, &dir.join("new.txt")).unwrap();
+        repo.restore_from_snapshot(&t0, &dir.join("staged.txt")).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+        assert!(!dir.join("new.txt").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("staged.txt")).unwrap(), "staged\n");
+        assert_eq!(repo.snapshot().unwrap(), t0);
     }
 
     #[test]

@@ -153,7 +153,7 @@ pub(super) fn change_color(c: Change, cx: &App) -> Hsla {
 }
 
 /// Bytes of a file version as text, the way documents are decoded.
-fn as_text(b: Option<Vec<u8>>) -> String {
+pub(super) fn as_text(b: Option<Vec<u8>>) -> String {
     b.map(|b| diff::normalize_newlines(&encoding::decode_auto(&b, None).text)).unwrap_or_default()
 }
 

@@ -1339,3 +1339,132 @@ async fn several_windows_one_project_each(cx: &mut TestAppContext) {
     });
     assert!(b_text.contains("edited "), "{b_text:?}");
 }
+
+#[gpui_kit::test]
+async fn big_file_opens_at_the_top(cx: &mut TestAppContext) {
+    let dir = scratch("bigtop");
+    let file = dir.join("big.log");
+    let line = "2026-12-10T10:00:00Z INFO request handled in 12 ms 中文日志\n";
+    std::fs::write(&file, line.repeat(100_000)).unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![file]).await;
+    for _ in 0..3 {
+        cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.run_until_parked();
+    }
+    assert_eq!(cx.update(|cx| view.read(cx).scroll_y(cx)), 0.0);
+}
+
+#[gpui_kit::test]
+async fn timeline_records_and_reverts_agent_changes(cx: &mut TestAppContext) {
+    let dir = scratch("timeline");
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git").args(args).current_dir(&proj).output().map(|o| o.status.success()).unwrap_or(false);
+        assert!(ok, "git {args:?}");
+    };
+    if std::process::Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "T"]);
+    git(&["config", "user.email", "t@example.com"]);
+    git(&["config", "core.autocrlf", "false"]);
+    std::fs::write(proj.join("a.txt"), "one\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["-c", "commit.gpgsign=false", "commit", "-qm", "init"]);
+    let proj = mojipad_core::file::canonical(&proj);
+    let a = proj.join("a.txt");
+
+    let (h, view) = open(cx, &dir.join("data"), vec![a.clone()]).await;
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(proj.clone(), window, cx))).unwrap();
+    cx.run_until_parked();
+
+    // An agent edits a.txt and creates b.txt.
+    std::fs::write(&a, "one\ntwo\n").unwrap();
+    std::fs::write(proj.join("b.txt"), "new\n").unwrap();
+    cx.update(|cx| view.update(cx, |w, cx| w.timeline_snapshot_now(cx)));
+    cx.run_until_parked();
+    let steps = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).timeline_steps());
+    assert_eq!(steps(cx), vec![vec!["a.txt".to_string(), "b.txt".to_string()]]);
+
+    // Nothing changed: no new step.
+    cx.update(|cx| view.update(cx, |w, cx| w.timeline_snapshot_now(cx)));
+    cx.run_until_parked();
+    assert_eq!(steps(cx).len(), 1);
+
+    // Revert a.txt: the file and its open tab go back; the revert is a step too.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.timeline_revert_file(0, a.clone(), window, cx))).unwrap();
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "one\n");
+    assert!(proj.join("b.txt").exists(), "only a.txt was reverted");
+    let tab = cx.update(|cx| view.read(cx).tabs(cx).into_iter().find(|t| t.path.as_deref() == Some(a.as_path())).unwrap().text);
+    assert_eq!(tab, "one\n");
+    assert_eq!(steps(cx), vec![vec!["a.txt".to_string(), "b.txt".to_string()], vec!["a.txt".to_string()]]);
+}
+
+#[gpui_kit::test]
+async fn start_page_until_you_type(cx: &mut TestAppContext) {
+    let dir = scratch("start");
+    let (h, view) = open(cx, &dir.join("data"), vec![]).await;
+    assert!(cx.update(|cx| view.read(cx).shows_start(cx)));
+    cx.update_window(h, |_, window, cx| window.input("hello", cx)).unwrap();
+    assert!(!cx.update(|cx| view.read(cx).shows_start(cx)), "typing goes into the editor and hides the start page");
+    assert_eq!(cx.update(|cx| view.read(cx).tabs(cx)[0].text.clone()), "hello");
+}
+
+#[gpui_kit::test]
+async fn claude_code_tools(cx: &mut TestAppContext) {
+    use mojipad_core::ide::Call;
+    use serde_json::json;
+    let dir = scratch("ide");
+    let proj = mojipad_core::file::canonical(&dir);
+    let a = proj.join("a.txt");
+    std::fs::write(&a, "hello world\n").unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![]).await;
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(proj.clone(), window, cx))).unwrap();
+    let call = |cx: &mut TestAppContext, tool: &str, args: serde_json::Value| {
+        let (c, rx) = Call::local(tool, args);
+        cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.ide_call(c, window, cx))).unwrap();
+        cx.run_until_parked();
+        rx
+    };
+    let text_of = |r: Result<serde_json::Value, String>| r.unwrap()["content"][0]["text"].as_str().unwrap().to_string();
+
+    // Open a file with a range selected; the selection is what Claude reads back.
+    let r = call(cx, "openFile", json!({ "filePath": a.to_string_lossy(), "startText": "world" }));
+    assert!(text_of(r.try_recv().unwrap()).starts_with("Opened file"));
+    let sel: serde_json::Value = serde_json::from_str(&text_of(call(cx, "getCurrentSelection", json!({})).try_recv().unwrap())).unwrap();
+    assert_eq!(sel["text"], "world");
+    assert_eq!(sel["selection"]["start"]["character"], 6);
+    let tabs: serde_json::Value = serde_json::from_str(&text_of(call(cx, "getOpenEditors", json!({})).try_recv().unwrap())).unwrap();
+    assert_eq!(tabs["tabs"][0]["isActive"], true);
+    assert_eq!(tabs["tabs"][0]["label"], "a.txt");
+
+    // A proposed change, rejected: the file stays.
+    let diff = |cx: &mut TestAppContext, name: &str| {
+        call(cx, "openDiff", json!({ "old_file_path": a.to_string_lossy(), "new_file_path": a.to_string_lossy(), "new_file_contents": "hello mojipad\n", "tab_name": name }))
+    };
+    let pending = diff(cx, "t1");
+    assert!(pending.try_recv().is_err(), "waits for the user");
+    cx.update_window(h, |_, window, cx| window.click("ide-reject", cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(text_of(pending.try_recv().unwrap()), "DIFF_REJECTED");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "hello world\n");
+
+    // Accepted: written, and the open tab shows it.
+    let pending = diff(cx, "t2");
+    cx.update_window(h, |_, window, cx| window.click("ide-accept", cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(text_of(pending.try_recv().unwrap()), "FILE_SAVED");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "hello mojipad\n");
+    let tab = cx.update(|cx| view.read(cx).tabs(cx).into_iter().find(|t| t.path.as_deref() == Some(a.as_path())).unwrap().text);
+    assert_eq!(tab, "hello mojipad\n");
+
+    // Claude closes a diff it no longer needs: rejected, tab gone.
+    let pending = diff(cx, "t3");
+    let n = cx.update(|cx| view.read(cx).tabs(cx).len());
+    assert_eq!(text_of(call(cx, "close_tab", json!({ "tab_name": "t3" })).try_recv().unwrap()), "TAB_CLOSED");
+    assert_eq!(text_of(pending.try_recv().unwrap()), "DIFF_REJECTED");
+    assert_eq!(cx.update(|cx| view.read(cx).tabs(cx).len()), n - 1);
+}

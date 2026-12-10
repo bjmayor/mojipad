@@ -637,7 +637,9 @@ impl Workspace {
         let cwd = self.default_root().or_else(dirs::home_dir);
         let program = self.settings.terminal_shell.clone().filter(|s| !s.trim().is_empty()).map(|s| (s, Vec::new()));
         let style = self.term_style(cx);
-        let spawn = Spawn { cwd: cwd.clone(), program: program.clone(), palette: Some(style.palette), ..Spawn::default() };
+        // A `claude` started here connects to Mojipad (`/ide`).
+        let env = crate::ide::env(cx);
+        let spawn = Spawn { cwd: cwd.clone(), program: program.clone(), palette: Some(style.palette), env, ..Spawn::default() };
         let session = match Session::spawn(spawn) {
             Ok(s) => s,
             Err(e) => {
@@ -667,6 +669,8 @@ impl Workspace {
         self.terms.open = true;
         self.focus_terminal(window, cx);
         self.start_term_poll(window, cx);
+        // The state before the program changes anything.
+        self.timeline_snapshot(cx);
         cx.notify();
     }
 
@@ -812,6 +816,7 @@ impl Workspace {
             self.terms.synced = true;
             self.refresh_tree(cx);
             self.scm_refresh(cx);
+            self.timeline_snapshot(cx);
         }
         let recent = changed || self.terms.busy_at.is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
         Some(Duration::from_millis(if recent { 16 } else { 50 }))

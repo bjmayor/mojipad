@@ -185,6 +185,16 @@ clears), scrollback, ⇧Enter for a new line in agent prompts; ⌘-click a
 `path:line` or a URL in the output to open it. Esc, ⌃C and the other
 control keys go to the program; ⌘ shortcuts stay with Mojipad.
 
+**Claude Code connects to Mojipad** (`/ide`): run `claude` in Mojipad's
+terminal and it connects by itself — it sees the file and selection you're
+on, opens files, and its proposed edits open side by side with Accept /
+Reject.
+
+**Timeline** (sidebar → Timeline, Git folders): every change agents (or any
+program) make to the project, step by step — each file's diff one click
+away, any file or step revertible. Snapshots use a private Git index, so
+your staging area and history are untouched.
+
 **Previews and formats**:
 - *Markdown* and *HTML*: Edit / Split / Preview above the text (⇧⌘V);
   tables, task lists (click to check them), code blocks, images next to the
@@ -279,7 +289,7 @@ the BOM, convert line endings.
 
 ## Status
 
-Version 0.9. Planned next:
+Version 0.10. Planned next:
 - **AI chat panel:** ask about the project and let it edit several files,
   each change shown for approval.
 - **Completion:** inline suggestions as you type (DeepSeek FIM and others).

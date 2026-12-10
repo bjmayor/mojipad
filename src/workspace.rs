@@ -36,11 +36,15 @@ mod compare;
 mod drawing;
 mod find;
 mod folder;
+mod icons;
+mod ide;
 mod lsp;
 mod preview;
 mod scm;
 mod sidebar;
+mod start;
 mod terminal;
+mod timeline;
 mod vcs;
 mod vim;
 pub use compare::CompareTarget;
@@ -165,6 +169,8 @@ struct Doc {
     /// Tab title instead of the file name (compare tabs).
     custom_title: Option<String>,
     compare: Option<compare::Compare>,
+    /// A change Claude Code proposed (`openDiff`), waiting for an answer.
+    ide_diff: Option<ide::IdeDiff>,
     /// Find in Folder / Convert to UTF-8 tab.
     panel: Option<folder::Panel>,
     vcs: Option<vcs::VcsInfo>,
@@ -292,6 +298,9 @@ pub struct Workspace {
     settings_json: String,
     /// This window was closed: its session folder is gone, don't write it.
     closed: bool,
+    rendered_once: bool,
+    /// The selection last reported to Claude Code.
+    ide_selection: Option<(PathBuf, std::ops::Range<usize>)>,
     /// Where the window is, for the next launch.
     pub(crate) last_bounds: Option<Bounds<Pixels>>,
     find: FindBar,
@@ -308,6 +317,7 @@ pub struct Workspace {
     /// Archify is rendering.
     archify_busy: bool,
     terms: terminal::Terminals,
+    timeline: timeline::Timeline,
     quick: sidebar::QuickOpen,
     /// The pointer is over a Quick Open result (don't close on blur).
     quick_hovered: bool,
@@ -412,6 +422,7 @@ impl Workspace {
 
     /// A window whose session lives in the data dir's `slot` folder.
     pub fn new_in(dir: PathBuf, slot: &str, initial: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::trace::mark("window: workspace starts");
         let store = SessionStore::new(dir.join(slot));
         let settings: Settings = std::fs::read(dir.join("settings.json"))
             .ok()
@@ -426,6 +437,7 @@ impl Workspace {
                 if window.is_window_active() {
                     crate::windows::touched(window.window_handle(), cx);
                     this.check_disk(window, cx);
+                    this.timeline_snapshot(cx);
                     this.scm_refresh(cx);
                 }
             }),
@@ -466,6 +478,8 @@ impl Workspace {
             recent: shared.recent,
             settings_json,
             closed: false,
+            rendered_once: false,
+            ide_selection: None,
             last_bounds: None,
             find,
             vim: mojipad_core::vim::Vim::new(),
@@ -479,6 +493,7 @@ impl Workspace {
             ai,
             archify_busy: false,
             terms: Default::default(),
+            timeline: Default::default(),
             quick,
             quick_hovered: false,
             persist_task: None,
@@ -486,11 +501,14 @@ impl Workspace {
             focus,
             _subs: subs,
         };
+        crate::trace::mark("window: parts created");
         this._subs.push(cmdline_sub);
         this._subs.push(intercept);
         this.apply_appearance(window, cx);
+        crate::trace::mark("window: theme applied");
         this.watch_themes(cx);
         this.restore_session(window, cx);
+        crate::trace::mark("window: session restored");
         this.start_index(cx);
         for p in initial {
             this.open_path(p, window, cx);
@@ -499,22 +517,33 @@ impl Workspace {
             this.new_file(window, cx);
         }
         this.after_tab_change(window, cx);
+        crate::trace::mark("window: files opened");
         // Screenshots: open the find bar with a query (debug builds only;
         // "re:" prefix = regex, "|" separates the replacement).
         // Screenshots: "scm", "history", "file-history" or "blame".
         #[cfg(debug_assertions)]
         if let Ok(what) = std::env::var("MOJIPAD_DEBUG_VIEW") {
-            cx.defer_in(window, move |this, _, cx| this.debug_view(&what, cx));
+            // After the folders given at launch are open.
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(800)).await;
+                let _ = this.update(cx, |this, cx| this.debug_view(&what, cx));
+            })
+            .detach();
         }
         // Screenshots: open a terminal and run a command in it.
         #[cfg(debug_assertions)]
         if let Ok(cmd) = std::env::var("MOJIPAD_DEBUG_TERMINAL") {
-            cx.defer_in(window, move |this, window, cx| {
-                this.new_terminal(None, window, cx);
-                if let Some(v) = this.terms.views.last() {
-                    v.read(cx).session.write(format!("{cmd}\r").into_bytes());
-                }
-            });
+            // After the folders given at launch are open, so it starts in one.
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(800)).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.new_terminal(None, window, cx);
+                    if let Some(v) = this.terms.views.last() {
+                        v.read(cx).session.write(format!("{cmd}\r").into_bytes());
+                    }
+                });
+            })
+            .detach();
         }
         #[cfg(debug_assertions)]
         if let Ok(what) = std::env::var("MOJIPAD_DEBUG_AI") {
@@ -708,6 +737,7 @@ impl Workspace {
             find_marks: None,
             custom_title: None,
             compare: None,
+            ide_diff: None,
             panel: None,
             vcs: None,
             vcs_marks: None,
@@ -875,6 +905,10 @@ impl Workspace {
 
     fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.doc_ix(id) else { return };
+        // Closing Claude's proposal rejects it.
+        if let Some(call) = self.docs[ix].ide_diff.as_mut().and_then(|d| d.call.take()) {
+            call.reply_text("DIFF_REJECTED");
+        }
         self.lsp_closed(ix);
         self.docs.remove(ix);
         if self.docs.is_empty() {
@@ -1241,6 +1275,7 @@ impl Workspace {
         if let Some(root) = session.folder.clone() {
             self.restore_folder(root, session.expanded.clone(), session.sidebar_hidden);
             self.scm_refresh(cx);
+            self.timeline_snapshot(cx);
         }
         for t in &session.tabs {
             self.next_id = self.next_id.max(t.id + 1);
@@ -1384,6 +1419,11 @@ impl Workspace {
         self.editors_dirty = true;
         self.apply_appearance(window, cx);
         cx.notify();
+    }
+
+    /// How far the active editor is scrolled down (tests).
+    pub fn scroll_y(&self, cx: &App) -> f64 {
+        self.docs.get(self.active).map_or(0.0, |d| d.editor.read(cx).scroll_y_f64())
     }
 
     /// The editor font size (tests).
@@ -1675,6 +1715,7 @@ impl Workspace {
     // Rendering
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let dark = cx.theme().is_dark();
         let mut bar = TabBar::new("tabs")
             .small()
             .selected_index(self.active)
@@ -1682,7 +1723,8 @@ impl Workspace {
         for d in &self.docs {
             let id = d.id;
             let label = if d.dirty { format!("● {}", d.title()) } else { d.title() };
-            let tab = Tab::new().label(label).suffix(
+            let badge = d.path.as_ref().and_then(|p| p.file_name()).map(|n| icons::file_badge(&n.to_string_lossy(), dark));
+            let tab = Tab::new().label(label).when_some(badge, |t, b| t.prefix(div().pl_1p5().child(b))).suffix(
                 Button::new(("close", id))
                     .ghost()
                     .xsmall()
@@ -2093,6 +2135,12 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.show_lsp_notes(window, cx);
         self.sync_settings(cx);
+        self.sync_ide_selection(cx);
+        if !self.rendered_once {
+            self.rendered_once = true;
+            crate::trace::mark("window: first render");
+            cx.on_next_frame(window, |_, _, _| crate::trace::mark("window: first frame drawn"));
+        }
         // Opening a window sizes its content; the frame adds the title bar.
         let frame = window.window_bounds().get_bounds();
         self.last_bounds = Some(Bounds::new(frame.origin, window.viewport_size()));
@@ -2105,6 +2153,7 @@ impl Render for Workspace {
         self.sync_compare_scroll(cx);
         let preview_pane = self.render_preview(cx);
         let doc_bar = self.render_doc_bar(cx);
+        let ide_bar = self.render_ide_bar(cx);
         let active = self.active.min(self.docs.len().saturating_sub(1));
         let font_size = px(self.settings.font_size);
         let mono = cx.theme().mono_font_family.clone();
@@ -2140,6 +2189,8 @@ impl Render for Workspace {
             } else {
                 p
             }
+        } else if self.shows_start(cx) {
+            div().relative().size_full().child(editor).child(self.render_start(cx)).into_any_element()
         } else {
             editor
         };
@@ -2155,9 +2206,9 @@ impl Render for Workspace {
         let tabs = self.render_tabs(cx);
         let column = v_flex()
             .size_full()
-            .child(tabs)
             .children(banner)
             .children(doc_bar)
+            .children(ide_bar)
             .children(find_bar)
             .children(conflict_bar)
             .child(div().flex_1().min_h_0().child(lower));
@@ -2270,6 +2321,8 @@ impl Render for Workspace {
                 }
             }))
             .relative()
+            // The tabs share the row with the traffic lights / window buttons.
+            .child(gpui_kit::component::TitleBar::new().child(div().flex_1().min_w_0().h_full().child(tabs)))
             .child(div().flex_1().min_h_0().child(main_area))
             .child(status)
             .children(quick)
