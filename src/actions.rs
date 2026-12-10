@@ -75,6 +75,16 @@ actions!(
         OpenInBrowser,
         ToggleTerminal,
         NewWindow,
+        RenameSymbol,
+        CommandPalette,
+        SplitEditor,
+        CloseOtherTabs,
+        CloseSavedTabs,
+        CloseAllTabs,
+        CopyPath,
+        CopyRelativePath,
+        RevealInFinder,
+        ShowProblems,
         CloseWindow,
         NewTerminal,
         RunClaude,
@@ -134,6 +144,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(k!("o"), OpenFile, None),
         KeyBinding::new(k!("shift-o"), OpenFolder, None),
         KeyBinding::new(k!("p"), QuickOpen, None),
+        KeyBinding::new(k!("shift-p"), CommandPalette, None),
+        KeyBinding::new(k!("\\"), SplitEditor, None),
+        KeyBinding::new(k!("\\"), SplitEditor, Some("Input")),
+        KeyBinding::new(k!("shift-p"), CommandPalette, Some("Input")),
+        KeyBinding::new("f1", CommandPalette, None),
         KeyBinding::new(k!("b"), ToggleSidebar, None),
         KeyBinding::new("ctrl-shift-g", ShowSourceControl, None),
         // Also in the editor, over its own Ctrl+K (delete to line end).
@@ -157,6 +172,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-v", TermPaste, Some("Terminal")),
         // Code navigation.
         KeyBinding::new("f12", GoToDef, None),
+        KeyBinding::new("f2", RenameSymbol, None),
+        KeyBinding::new("f2", RenameSymbol, Some("Input")),
+        KeyBinding::new("ctrl-space", gpui_kit::component::input::ShowCompletions, Some("Input")),
+        KeyBinding::new(k!("shift-m"), ShowProblems, None),
         KeyBinding::new("shift-f12", FindReferences, None),
         KeyBinding::new("alt-shift-h", ShowCallers, None),
         KeyBinding::new(k!("r"), OutlineSymbols, None),
@@ -172,6 +191,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(k!("s"), SaveFile, None),
         KeyBinding::new(k!("shift-s"), SaveFileAs, None),
         KeyBinding::new(k!("w"), CloseTab, None),
+        KeyBinding::new(k!("alt-t"), CloseOtherTabs, None),
+        KeyBinding::new(k!("alt-c"), CopyPath, None),
+        KeyBinding::new(k!("alt-shift-c"), CopyRelativePath, None),
+        KeyBinding::new(k!("alt-r"), RevealInFinder, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
         KeyBinding::new(k!("shift-]"), NextTab, None),
@@ -234,6 +257,35 @@ fn recent_label(p: &Path) -> String {
 
 /// Build the menu bar; `recent` fills File → Open Recent.
 pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
+    cx.set_menus(menu_bar(recent));
+}
+
+/// Every menu command, "Menu: Item", for the command palette.
+pub fn commands() -> Vec<(String, Box<dyn Action>)> {
+    fn walk(prefix: &str, items: Vec<MenuItem>, out: &mut Vec<(String, Box<dyn Action>)>) {
+        for item in items {
+            match item {
+                MenuItem::Action { name, action, .. } => {
+                    if !out.iter().any(|(_, a)| a.partial_eq(&*action)) {
+                        out.push((format!("{prefix}{name}"), action));
+                    }
+                }
+                // Open Recent lists files; Quick Open covers them.
+                MenuItem::Submenu(m) if m.name.as_ref() != tr("打开最近", "Open Recent") => walk(&format!("{prefix}{}{}", m.name, tr("：", ": ")), m.items, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for m in menu_bar(&[]) {
+        let prefix = format!("{}{}", m.name, tr("：", ": "));
+        walk(&prefix, m.items, &mut out);
+    }
+    out
+}
+
+/// The menu bar; `recent` fills File → Open Recent.
+fn menu_bar(recent: &[PathBuf]) -> Vec<Menu> {
     let mut menus = Vec::new();
     #[cfg(target_os = "macos")]
     menus.push(Menu::new("Mojipad").items([
@@ -273,6 +325,9 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
         MenuItem::action(tr("把文件夹转为 UTF-8…", "Convert Folder to UTF-8…"), ConvertFolder),
         MenuItem::separator(),
         MenuItem::action(tr("关闭标签页", "Close Tab"), CloseTab),
+        MenuItem::action(tr("关闭其他标签页", "Close Other Tabs"), CloseOtherTabs),
+        MenuItem::action(tr("关闭已保存的标签页", "Close Saved Tabs"), CloseSavedTabs),
+        MenuItem::action(tr("关闭全部标签页", "Close All Tabs"), CloseAllTabs),
         MenuItem::action(tr("关闭窗口", "Close Window"), CloseWindow),
         MenuItem::action(tr("关闭文件夹", "Close Folder"), CloseFolder),
     ];
@@ -314,6 +369,10 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
         MenuItem::action(tr("转到定义", "Go to Definition"), GoToDef),
         MenuItem::action(tr("查找引用", "Find References"), FindReferences),
         MenuItem::action(tr("显示调用者", "Show Callers"), ShowCallers),
+        MenuItem::separator(),
+        MenuItem::action(tr("重命名符号…", "Rename Symbol…"), RenameSymbol),
+        MenuItem::action(tr("快速修复…", "Quick Fix…"), gpui_kit::component::input::ToggleCodeActions),
+        MenuItem::action(tr("问题", "Problems"), ShowProblems),
     ]));
     menus.push(Menu::new(tr("版本控制", "Source Control")).items([
         MenuItem::action(tr("显示版本控制", "Show Source Control"), ShowSourceControl),
@@ -350,6 +409,8 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
         MenuItem::action(tr("AI 设置…", "AI Settings…"), AiSettings),
     ]));
     menus.push(Menu::new(tr("显示", "View")).items([
+        MenuItem::action(tr("命令面板…", "Command Palette…"), CommandPalette),
+        MenuItem::action(tr("左右分屏", "Split Editor"), SplitEditor),
         MenuItem::action(tr("侧边栏", "Sidebar"), ToggleSidebar),
         MenuItem::action(tr("预览（Markdown / HTML）", "Preview (Markdown / HTML)"), TogglePreview),
         MenuItem::action(tr("在浏览器中打开", "Open in Browser"), OpenInBrowser),
@@ -373,5 +434,5 @@ pub fn set_menus(cx: &mut App, recent: &[PathBuf]) {
         MenuItem::action(tr("下一个标签页", "Next Tab"), NextTab),
         MenuItem::action(tr("上一个标签页", "Previous Tab"), PrevTab),
     ]));
-    cx.set_menus(menus);
+    menus
 }

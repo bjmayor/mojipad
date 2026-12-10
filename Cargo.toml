@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "mojipad"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 license = "MIT"
 description = "Open any text file: instantly, never garbled, never lost"
@@ -25,6 +25,13 @@ interprocess = "2"
 lsp-types = { version = "0.97", features = ["proposed"] }
 anyhow = "1.0.105"
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+# A scripted language server for the UI tests (not shipped).
+[[bin]]
+name = "mojipad-mock-lsp"
+path = "tests/support/mock_lsp.rs"
+test = false
+doc = false
 
 [features]
 # Dev builds: MOJIPAD_SHOT=<file.png>:<seconds> renders the window to a PNG

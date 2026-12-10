@@ -1,6 +1,17 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.11 / 新功能 — the everyday editing of a full IDE
+
+- **Language servers, fully**: completion as you type (⌃Space; words of the file when there's no server), errors and warnings underlined and listed in Problems (⇧⌘M or the status-bar counts), quick fixes (⌘.), rename (F2), Format Document through the server, inlay hints.
+  完整的语言服务器功能：边打字边补全（⌃空格；没有语言服务器时用文件里的词）、错误警告波浪线并汇总在「问题」（⇧⌘M 或点状态栏计数）、快速修复（⌘.）、重命名（F2）、用语言服务器格式化、内联类型提示。
+- **Command palette** (⇧⌘P / F1, or `>` in Go to File) and **split editors** (⌘\\).
+  命令面板（⇧⌘P / F1，或在「转到文件」里输入 `>`）和左右分屏（⌘\\）。
+- **Tabs**: right-click for Close Others / to the Right / Saved / All, Copy Path, Reveal, Split Right, Move to New Window; middle-click closes; ⌥⌘T / ⌥⌘C / ⌥⌘R. Tabs with unsaved changes are never closed in bulk.
+  标签：右键关闭其他 / 右侧 / 已保存 / 全部、复制路径、在访达中显示、向右拆分、移到新窗口；中键关闭；⌥⌘T / ⌥⌘C / ⌥⌘R。有未保存修改的标签不会被批量关闭。
+- **File tree**: right-click for New File / Folder, Rename (open tabs follow), Move to Trash, Copy Path, Open in Terminal.
+  文件树右键：新建文件 / 文件夹、重命名（打开的标签跟着改）、移到废纸篓、复制路径、在终端中打开。
+
 ### What's new in 0.10 / 新功能 — Claude Code connects, and every agent change is on a timeline
 
 - **Claude Code connects to Mojipad** (`/ide`): run `claude` in Mojipad's terminal and it connects by itself — it sees the file and selection you're on, opens files, and its proposed edits open side by side for you to Accept or Reject.

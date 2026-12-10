@@ -6,6 +6,7 @@ pub mod diagram;
 pub mod diff;
 pub mod encoding;
 pub mod file;
+pub mod fileops;
 pub mod find;
 pub mod ide;
 pub mod folder;

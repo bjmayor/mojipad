@@ -8,7 +8,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, Escape, Input, InputEvent, InputState, Position, Replace, Search, TabSize},
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
     status_bar::StatusBar,
     tab::{Tab, TabBar},
@@ -34,15 +34,19 @@ mod appearance;
 mod code;
 mod compare;
 mod drawing;
+mod fileops;
 mod find;
 mod folder;
 mod icons;
 mod ide;
+mod intel;
 mod lsp;
 mod preview;
 mod scm;
 mod sidebar;
 mod start;
+mod tabs;
+pub use tabs::CloseWhich;
 mod terminal;
 mod timeline;
 mod vcs;
@@ -171,6 +175,8 @@ struct Doc {
     compare: Option<compare::Compare>,
     /// A change Claude Code proposed (`openDiff`), waiting for an answer.
     ide_diff: Option<ide::IdeDiff>,
+    /// The language server's problem counter when last applied.
+    diag_version: i64,
     /// Find in Folder / Convert to UTF-8 tab.
     panel: Option<folder::Panel>,
     vcs: Option<vcs::VcsInfo>,
@@ -299,6 +305,11 @@ pub struct Workspace {
     /// This window was closed: its session folder is gone, don't write it.
     closed: bool,
     rendered_once: bool,
+    /// Picks up problems and server-pushed edits.
+    intel_poll: Option<Task<()>>,
+    /// Two editors side by side: the other pane's document, and which
+    /// side the active one is on.
+    split: Option<(u64, bool)>,
     /// The selection last reported to Claude Code.
     ide_selection: Option<(PathBuf, std::ops::Range<usize>)>,
     /// Where the window is, for the next launch.
@@ -479,6 +490,8 @@ impl Workspace {
             settings_json,
             closed: false,
             rendered_once: false,
+            intel_poll: None,
+            split: None,
             ide_selection: None,
             last_bounds: None,
             find,
@@ -738,6 +751,7 @@ impl Workspace {
             custom_title: None,
             compare: None,
             ide_diff: None,
+            diag_version: 0,
             panel: None,
             vcs: None,
             vcs_marks: None,
@@ -757,6 +771,7 @@ impl Workspace {
         });
         let ix = self.docs.len() - 1;
         self.install_code_nav(ix, cx);
+        self.install_intel(ix, window, cx);
         self.lsp_attach(id, cx);
         ix
     }
@@ -828,6 +843,13 @@ impl Workspace {
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.docs.len() {
+            // The other pane's document: the panes swap roles.
+            if let Some((other, left)) = self.split
+                && self.docs[ix].id == other
+                && let Some(cur) = self.docs.get(self.active).map(|d| d.id)
+            {
+                self.split = Some((cur, !left));
+            }
             self.active = ix;
             self.after_tab_change(window, cx);
         }
@@ -1002,6 +1024,7 @@ impl Workspace {
                     self.refresh_tree(cx);
                     if let Some(ix) = self.doc_ix(id) {
                         self.install_code_nav(ix, cx);
+                        self.install_intel(ix, window, cx);
                     }
                     self.lsp_attach(id, cx);
                 }
@@ -1426,6 +1449,11 @@ impl Workspace {
         self.docs.get(self.active).map_or(0.0, |d| d.editor.read(cx).scroll_y_f64())
     }
 
+    /// Word wrap on (tests).
+    pub fn soft_wrap(&self) -> bool {
+        self.settings.soft_wrap
+    }
+
     /// The editor font size (tests).
     pub fn font_size(&self) -> f32 {
         self.settings.font_size
@@ -1472,6 +1500,72 @@ impl Workspace {
                         )),
                 )
         });
+    }
+
+    // ---------------------------------------------------------------------
+    // Split editors
+
+    /// ⌘\: show the previous tab beside this one, or go back to one editor.
+    pub fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.split.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let plain = |d: &Doc| d.panel.is_none() && d.compare.is_none();
+        let other = (0..self.docs.len()).rev().filter(|&i| i != self.active).find(|&i| plain(&self.docs[i]));
+        match other {
+            Some(i) if self.docs.get(self.active).is_some_and(plain) => {
+                // The current tab moves to the right, as in VS Code.
+                self.split = Some((self.docs[i].id, false));
+                cx.notify();
+            }
+            _ => self.notify_error(tr("再打开一个文件，就能左右并排看两个文件。", "Open another file to see two side by side."), window, cx),
+        }
+    }
+
+    /// The other pane: its editor, and whether the active pane is the left one.
+    fn render_other_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<(AnyElement, bool)> {
+        let (other, left) = self.split?;
+        let active_id = self.docs.get(self.active)?.id;
+        let Some(oix) = self.doc_ix(other).filter(|_| other != active_id) else {
+            self.split = None;
+            return None;
+        };
+        // Typing in the other pane makes its document the active one.
+        if self.docs[oix].editor.focus_handle(cx).is_focused(window) {
+            self.split = Some((active_id, !left));
+            self.active = oix;
+            cx.defer_in(window, |this, window, cx| this.after_tab_change(window, cx));
+            return self.render_other_pane(window, cx);
+        }
+        let d = &self.docs[oix];
+        let font_size = px(self.settings.font_size);
+        let editor = Editor::new(&d.editor)
+            .bordered(false)
+            .p_0()
+            .h(relative(1.))
+            .readonly(d.readonly.is_some())
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_size(font_size)
+            .line_height(relative(self.line_height()))
+            .into_any_element();
+        Some((editor, left))
+    }
+
+    /// The two documents side by side, left then right (tests).
+    pub fn split_paths(&self) -> Option<(Option<PathBuf>, Option<PathBuf>)> {
+        let (other, left) = self.split?;
+        let a = self.docs.get(self.active)?.path.clone();
+        let b = self.docs.get(self.doc_ix(other)?)?.path.clone();
+        Some(if left { (a, b) } else { (b, a) })
+    }
+
+    /// Put the focus in the other pane (tests).
+    pub fn focus_other_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.split.and_then(|(o, _)| self.doc_ix(o)) {
+            let f = self.docs[ix].editor.focus_handle(cx);
+            window.focus(&f, cx);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -1724,7 +1818,15 @@ impl Workspace {
             let id = d.id;
             let label = if d.dirty { format!("● {}", d.title()) } else { d.title() };
             let badge = d.path.as_ref().and_then(|p| p.file_name()).map(|n| icons::file_badge(&n.to_string_lossy(), dark));
-            let tab = Tab::new().label(label).when_some(badge, |t, b| t.prefix(div().pl_1p5().child(b))).suffix(
+            let (html, has_path) = (d.kind == preview::Kind::Html, d.path.is_some());
+            let view = cx.entity();
+            // The label carries the right-click menu; middle-click closes.
+            let label = div()
+                .id(("tab-label", id))
+                .child(label)
+                .on_mouse_up(MouseButton::Middle, cx.listener(move |this, _, window, cx| this.close_tab(id, window, cx)))
+                .context_menu(move |menu, window, _| tabs::tab_menu(menu, id, html, has_path, &view, window));
+            let tab = Tab::new().child(label).when_some(badge, |t, b| t.prefix(div().pl_1p5().child(b))).suffix(
                 Button::new(("close", id))
                     .ghost()
                     .xsmall()
@@ -2030,8 +2132,10 @@ impl Workspace {
                     )
                 })
         });
+        let problems = self.render_problem_counts(cx);
         StatusBar::new()
             .when_some(vim_label, |bar, l| bar.left(l))
+            .when_some(problems, |bar, p| bar.left(p))
             .left(div().text_xs().text_color(cx.theme().muted_foreground).child(path_label))
             .when_some(index_label, |bar, l| bar.left(l))
             .right(
@@ -2154,6 +2258,9 @@ impl Render for Workspace {
         let preview_pane = self.render_preview(cx);
         let doc_bar = self.render_doc_bar(cx);
         let ide_bar = self.render_ide_bar(cx);
+        // Before anything reads the active document: focus may have moved
+        // to the other pane.
+        let other_pane = self.render_other_pane(window, cx);
         let active = self.active.min(self.docs.len().saturating_sub(1));
         let font_size = px(self.settings.font_size);
         let mono = cx.theme().mono_font_family.clone();
@@ -2195,6 +2302,17 @@ impl Render for Workspace {
             editor
         };
 
+        let body = match other_pane {
+            Some((other, active_left)) => {
+                let (a, b) = (div().size_full().child(body).into_any_element(), div().size_full().border_l_1().border_color(cx.theme().border).child(other).into_any_element());
+                let (l, r) = if active_left { (a, b) } else { (b.into_any_element(), a) };
+                gpui_kit::component::resizable::h_resizable("editor-split")
+                    .child(gpui_kit::component::resizable::resizable_panel().child(l))
+                    .child(gpui_kit::component::resizable::resizable_panel().child(r))
+                    .into_any_element()
+            }
+            None => body,
+        };
         let editor_part = v_flex().size_full().child(div().id(("doc", doc_id)).flex_1().min_h_0().child(body)).children(ai_bar).children(cmdline);
         let lower = match self.render_terminal_panel(cx) {
             Some(panel) => gpui_kit::component::resizable::v_resizable("terminal-split")
@@ -2294,6 +2412,20 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &MinifyJson, w, cx| this.format_document(true, w, cx)))
             .on_action(cx.listener(|this, _: &OpenInBrowser, w, cx| this.open_in_browser(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| this.toggle_terminal(w, cx)))
+            .on_action(cx.listener(|this, _: &RenameSymbol, w, cx| this.rename_symbol(w, cx)))
+            .on_action(cx.listener(|this, _: &CommandPalette, w, cx| this.open_command_palette(w, cx)))
+            .on_action(cx.listener(|this, _: &SplitEditor, w, cx| this.toggle_split(w, cx)))
+            .on_action(cx.listener(|this, _: &CloseOtherTabs, w, cx| this.on_tab_action(CloseWhich::Others, w, cx)))
+            .on_action(cx.listener(|this, _: &CloseSavedTabs, w, cx| this.on_tab_action(CloseWhich::Saved, w, cx)))
+            .on_action(cx.listener(|this, _: &CloseAllTabs, w, cx| this.on_tab_action(CloseWhich::All, w, cx)))
+            .on_action(cx.listener(|this, _: &CopyPath, _, cx| this.on_copy_path(false, cx)))
+            .on_action(cx.listener(|this, _: &CopyRelativePath, _, cx| this.on_copy_path(true, cx)))
+            .on_action(cx.listener(|this, _: &RevealInFinder, _, _| this.on_reveal()))
+            .on_action(cx.listener(|this, _: &ShowProblems, _, cx| {
+                this.sidebar.view = sidebar::SideView::Problems;
+                this.sidebar.hidden = false;
+                cx.notify();
+            }))
             // Deferred: the window list reads every workspace, this one included.
             .on_action(cx.listener(|_, _: &NewWindow, _, cx| cx.defer(|cx| crate::windows::open_new(Vec::new(), cx).detach())))
             .on_action(cx.listener(|_, _: &CloseWindow, w, cx| w.defer(cx, crate::windows::close)))

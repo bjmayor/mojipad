@@ -1172,7 +1172,6 @@ async fn previews_and_formatting(cx: &mut TestAppContext) {
 }
 
 /// Let the shell run in real time while the app's clock moves on.
-#[cfg(unix)]
 fn wait_for(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) -> bool {
     for _ in 0..400 {
         cx.executor().advance_clock(std::time::Duration::from_millis(50));
@@ -1467,4 +1466,191 @@ async fn claude_code_tools(cx: &mut TestAppContext) {
     assert_eq!(text_of(call(cx, "close_tab", json!({ "tab_name": "t3" })).try_recv().unwrap()), "TAB_CLOSED");
     assert_eq!(text_of(pending.try_recv().unwrap()), "DIFF_REJECTED");
     assert_eq!(cx.update(|cx| view.read(cx).tabs(cx).len()), n - 1);
+}
+
+/// Give a real process (a language server) a moment to answer.
+fn settle(cx: &mut TestAppContext) {
+    for _ in 0..60 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// The scripted language server (`tests/support/mock_lsp.rs`).
+fn mock_lsp() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_mojipad-mock-lsp"))
+}
+
+#[gpui_kit::test]
+async fn language_server_intelligence(cx: &mut TestAppContext) {
+    let server = mock_lsp();
+    assert!(server.exists(), "build the example first: {}", server.display());
+    let dir = scratch("intel");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let settings = serde_json::json!({ "language_servers": true, "language_server_paths": { "rust": server } });
+    std::fs::write(data.join("settings.json"), settings.to_string()).unwrap();
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "let x = 1;   \nTODO_ERR here\nfoo(foo)\n").unwrap();
+    let (h, view) = open(cx, &data, vec![file.clone()]).await;
+    let text = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).tabs(cx)[view.read(cx).active_index()].text.clone());
+
+    // Problems arrive from the server.
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).problems()).is_empty()), "no problems reported");
+    let p = cx.update(|cx| view.read(cx).problems());
+    assert_eq!((p[0].line, p[0].col, p[0].error), (1, 0, true));
+    assert_eq!(p[0].message, "TODO_ERR is not allowed");
+
+    // Quick fix (⌘.) on that line, first action.
+    cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(16, cx)));
+    cx.update_window(h, |_, window, cx| window.press("secondary-.", cx)).unwrap();
+    settle(cx);
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| text(cx).contains("fixed here")), "quick fix not applied: {:?}", text(cx));
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).problems()).is_empty()), "the fix clears the problem");
+
+    // Rename foo → bar everywhere in the file.
+    let at = text(cx).find("foo").unwrap() + 1;
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.rename_to(at, "bar", window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| text(cx).contains("bar(bar)")), "{:?}", text(cx));
+
+    // Format Document through the server: trailing spaces go.
+    cx.update_window(h, |_, window, cx| window.press("alt-shift-f", cx)).unwrap();
+    assert!(wait_for(cx, |cx| text(cx).starts_with("let x = 1;\n")), "{:?}", text(cx));
+
+    // Completion while typing: "al" offers alpha; Enter takes it.
+    let end = text(cx).len();
+    cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(end, cx)));
+    cx.update_window(h, |_, window, cx| window.input("al", cx)).unwrap();
+    settle(cx);
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| text(cx).ends_with("alpha")), "completion not accepted: {:?}", text(cx));
+}
+
+#[gpui_kit::test]
+async fn file_tree_operations(cx: &mut TestAppContext) {
+    let dir = scratch("treeops");
+    let proj = mojipad_core::file::canonical(&dir.join("proj"));
+    std::fs::create_dir_all(&proj).unwrap();
+    let proj = mojipad_core::file::canonical(&proj);
+    let (h, view) = open(cx, &dir.join("data"), vec![]).await;
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(proj.clone(), window, cx))).unwrap();
+
+    // New file (with a folder in its name): created and opened.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.tree_new(&proj, "src/new.rs", false, window, cx))).unwrap().unwrap();
+    assert!(proj.join("src/new.rs").is_file());
+    let active = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).tabs(cx)[view.read(cx).active_index()].path.clone());
+    assert_eq!(active(cx), Some(proj.join("src/new.rs")));
+    // Existing names and escapes are refused.
+    let dup = cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.tree_new(&proj, "src/new.rs", false, window, cx))).unwrap();
+    assert!(dup.is_err());
+    let esc = cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.tree_new(&proj, "../out.txt", false, window, cx))).unwrap();
+    assert!(esc.is_err() && !dir.join("out.txt").exists());
+
+    // New folder.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.tree_new(&proj, "docs", true, window, cx))).unwrap().unwrap();
+    assert!(proj.join("docs").is_dir());
+
+    // Rename the folder of the open file: the tab follows, and saves there.
+    let new = cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.tree_rename(&proj.join("src"), "code", window, cx))).unwrap().unwrap();
+    assert_eq!(new, proj.join("code"));
+    assert_eq!(active(cx), Some(proj.join("code/new.rs")));
+    cx.update_window(h, |_, window, cx| window.input("fn main() {}", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("secondary-s", cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(proj.join("code/new.rs")).unwrap(), "fn main() {}");
+    assert!(!proj.join("src").exists());
+}
+
+#[gpui_kit::test]
+async fn command_palette(cx: &mut TestAppContext) {
+    let dir = scratch("palette");
+    let (h, view) = open(cx, &dir.join("data"), vec![]).await;
+    let wrap = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).soft_wrap());
+    let before = wrap(cx);
+    // The label the palette shows for Word Wrap.
+    let label = mojipad::actions::commands().into_iter().find(|(_, a)| a.partial_eq(&mojipad::actions::ToggleSoftWrap)).unwrap().0;
+
+    cx.update_window(h, |_, window, cx| window.press("secondary-shift-p", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.input(&label, cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    cx.run_until_parked();
+    assert_ne!(wrap(cx), before, "Word Wrap ran from the palette");
+
+    // ">" in Go to File switches to commands.
+    cx.update_window(h, |_, window, cx| window.press("secondary-p", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.input(&format!(">{label}"), cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(wrap(cx), before, "and back again");
+}
+
+#[gpui_kit::test]
+async fn split_editors(cx: &mut TestAppContext) {
+    let dir = scratch("split");
+    let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&a, "aaa").unwrap();
+    std::fs::write(&b, "bbb").unwrap();
+    let (a, b) = (mojipad_core::file::canonical(&a), mojipad_core::file::canonical(&b));
+    let (h, view) = open(cx, &dir.join("data"), vec![a.clone(), b.clone()]).await;
+    let split = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).split_paths());
+    let active = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).tabs(cx)[view.read(cx).active_index()].path.clone());
+
+    // ⌘\: b (active) moves right, a shows on the left.
+    cx.update_window(h, |_, window, cx| window.press("secondary-\\", cx)).unwrap();
+    assert_eq!(split(cx), Some((Some(a.clone()), Some(b.clone()))));
+    assert_eq!(active(cx), Some(b.clone()));
+
+    // Click into the left pane: a becomes the active document; typing and
+    // saving go to it, and the panes stay where they are.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.focus_other_pane(window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(active(cx), Some(a.clone()));
+    assert_eq!(split(cx), Some((Some(a.clone()), Some(b.clone()))));
+    cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(3, cx)));
+    cx.update_window(h, |_, window, cx| window.input("!", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("secondary-s", cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "aaa!");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "bbb");
+
+    // ⌘\ again: one editor.
+    cx.update_window(h, |_, window, cx| window.press("secondary-\\", cx)).unwrap();
+    assert_eq!(split(cx), None);
+}
+
+#[gpui_kit::test]
+async fn closing_tabs_in_bulk(cx: &mut TestAppContext) {
+    use mojipad::workspace::CloseWhich;
+    let dir = scratch("tabsbulk");
+    let files: Vec<PathBuf> = ["a", "b", "c", "d", "e"].iter().map(|n| {
+        let p = dir.join(format!("{n}.txt"));
+        std::fs::write(&p, n).unwrap();
+        mojipad_core::file::canonical(&p)
+    }).collect();
+    let (h, view) = open(cx, &dir.join("data"), files.clone()).await;
+    let names = |cx: &mut TestAppContext| -> Vec<String> {
+        cx.update(|cx| view.read(cx).tabs(cx).iter().map(|t| t.title.trim_start_matches("● ").to_string()).collect())
+    };
+    let id_of = |cx: &mut TestAppContext, name: &str| cx.update(|cx| view.read(cx).tab_id(name).unwrap());
+    // d has unsaved changes.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(files[3].clone(), window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.input("!", cx)).unwrap();
+
+    let close = |cx: &mut TestAppContext, name: &str, which: CloseWhich| {
+        let id = id_of(cx, name);
+        cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.close_tabs(id, which, window, cx))).unwrap();
+    };
+    close(cx, "c.txt", CloseWhich::Right);
+    assert_eq!(names(cx), ["a.txt", "b.txt", "c.txt", "d.txt"], "e closed, d kept (unsaved)");
+    close(cx, "b.txt", CloseWhich::Others);
+    assert_eq!(names(cx), ["b.txt", "d.txt"]);
+    close(cx, "b.txt", CloseWhich::Saved);
+    assert_eq!(names(cx), ["d.txt"]);
+    // ⌥⌘T on the active tab.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(files[0].clone(), window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("secondary-alt-t", cx)).unwrap();
+    assert_eq!(names(cx), ["d.txt", "a.txt"], "the unsaved tab stays");
 }

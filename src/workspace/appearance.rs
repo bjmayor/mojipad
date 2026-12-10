@@ -670,7 +670,7 @@ fn chrono_stamp() -> String {
 }
 
 /// Show a file or folder in the Finder / Explorer / file manager.
-fn reveal(path: &std::path::Path) {
+pub(super) fn reveal(path: &std::path::Path) {
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
     #[cfg(target_os = "windows")]

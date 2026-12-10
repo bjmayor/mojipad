@@ -93,8 +93,8 @@ impl Workspace {
     /// Screenshots (`MOJIPAD_DEBUG_VIEW`): "split" or "preview" for the active tab.
     #[cfg(debug_assertions)]
     pub(super) fn debug_view(&mut self, what: &str, cx: &mut Context<Self>) {
-        if what == "timeline" {
-            self.sidebar.view = super::sidebar::SideView::Timeline;
+        if what == "timeline" || what == "problems" {
+            self.sidebar.view = if what == "timeline" { super::sidebar::SideView::Timeline } else { super::sidebar::SideView::Problems };
             cx.notify();
             return;
         }
@@ -341,6 +341,11 @@ impl Workspace {
     /// Edit → Format Document (⇧⌥F): JSON pretty-printed, Markdown tables
     /// aligned. `minify` puts JSON on one line.
     pub(super) fn format_document(&mut self, minify: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // The language server formats code it knows.
+        let editable = self.docs.get(self.active).is_some_and(|d| d.panel.is_none() && d.compare.is_none() && d.readonly.is_none());
+        if !minify && editable && self.lsp_format(window, cx) {
+            return;
+        }
         let Some(d) = self.docs.get(self.active) else { return };
         if d.panel.is_some() || d.compare.is_some() {
             return;

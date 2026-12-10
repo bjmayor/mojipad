@@ -112,6 +112,9 @@ Ctrl instead of ⌘ on Windows and Linux.
 | New / Open / Save / Save As | ⌘N / ⌘O / ⌘S / ⇧⌘S |
 | Open folder / Go to file / Sidebar | ⇧⌘O / ⌘P / ⌘B |
 | New window / close window | ⇧⌘N / ⇧⌘W |
+| Command palette / split editor | ⇧⌘P (F1) / ⌘\\ |
+| Close other tabs / copy path / reveal in Finder | ⌥⌘T / ⌥⌘C / ⌥⌘R |
+| Rename symbol / quick fix / problems / suggest | F2 / ⌘. / ⇧⌘M / ⌃Space |
 | Source Control / commit from the message box | ⌃⇧G / ⌘↩ |
 | Ask AI (on the selection) / accept the result | ⌘K / ⌘↩ |
 | Markdown / HTML preview beside the text | ⇧⌘V |
@@ -184,6 +187,18 @@ Control follow. Full colors, Chinese input, mouse selection (⌘C / ⌘V, ⌘K
 clears), scrollback, ⇧Enter for a new line in agent prompts; ⌘-click a
 `path:line` or a URL in the output to open it. Esc, ⌃C and the other
 control keys go to the program; ⌘ shortcuts stay with Mojipad.
+
+**Language servers, fully**: completion as you type (words of the file when
+there's no server), errors and warnings underlined and listed (Problems,
+⇧⌘M, or click the counts in the status bar), quick fixes (⌘.), rename
+(F2), Format Document through the server, inlay hints.
+
+**Everyday editing**: command palette (⇧⌘P, or `>` in Go to File) with every
+command and its shortcut; two editors side by side (⌘\\); right-click a tab
+for Close Others / to the Right / Saved / All, Copy Path, Reveal, Split,
+Move to New Window (unsaved tabs are never closed in bulk); middle-click
+closes a tab; right-click the file tree for New File / Folder, Rename, Move
+to Trash, Copy Path, Open in Terminal.
 
 **Claude Code connects to Mojipad** (`/ide`): run `claude` in Mojipad's
 terminal and it connects by itself — it sees the file and selection you're
@@ -289,7 +304,7 @@ the BOM, convert line endings.
 
 ## Status
 
-Version 0.10. Planned next:
+Version 0.11. Planned next:
 - **AI chat panel:** ask about the project and let it edit several files,
   each change shown for approval.
 - **Completion:** inline suggestions as you type (DeepSeek FIM and others).

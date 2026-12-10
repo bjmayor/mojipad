@@ -634,7 +634,12 @@ impl Workspace {
 
     /// Open a terminal in the folder (or the file's folder), maybe running an agent.
     pub(super) fn new_terminal(&mut self, agent: Option<Agent>, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = self.default_root().or_else(dirs::home_dir);
+        self.new_terminal_in(None, agent, window, cx);
+    }
+
+    /// A terminal in `dir` (the folder, or the file's folder, by default).
+    pub(super) fn new_terminal_in(&mut self, dir: Option<PathBuf>, agent: Option<Agent>, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = dir.or_else(|| self.default_root()).or_else(dirs::home_dir);
         let program = self.settings.terminal_shell.clone().filter(|s| !s.trim().is_empty()).map(|s| (s, Vec::new()));
         let style = self.term_style(cx);
         // A `claude` started here connects to Mojipad (`/ide`).

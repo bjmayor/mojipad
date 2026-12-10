@@ -10,6 +10,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::ContextMenuExt as _,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -27,6 +28,7 @@ pub(super) enum SideView {
     Files,
     Scm,
     Timeline,
+    Problems,
 }
 
 #[derive(Default)]
@@ -54,6 +56,8 @@ pub(super) enum QuickTarget {
     Loc { path: PathBuf, line: usize, col: usize, len: usize },
     /// A place in the active document (which may be unsaved).
     Here { line: usize, col: usize, len: usize },
+    /// A command of the command palette, by index.
+    Command(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,6 +78,8 @@ pub(super) struct QuickOpen {
     results: Vec<(usize, Vec<usize>)>,
     selected: usize,
     loading: bool,
+    /// The command palette's actions (`QuickTarget::Command` indexes them).
+    commands: Vec<Box<dyn Action>>,
     _task: Option<Task<()>>,
     _sub: Subscription,
 }
@@ -87,7 +93,16 @@ impl QuickOpen {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("输入文件名查找…", "Type a file name…")));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Change => this.quick_filter(cx),
+            InputEvent::Change => {
+                // ">" in Go to File: the commands, as in VS Code.
+                let q = this.quick.input.read(cx).value().to_string();
+                if this.quick.mode == QuickMode::Files && q.starts_with('>') {
+                    this.open_command_palette(window, cx);
+                    let input = this.quick.input.clone();
+                    input.update(cx, |i, cx| i.set_value(q[1..].to_string(), window, cx));
+                }
+                this.quick_filter(cx)
+            }
             InputEvent::PressEnter { .. } => this.quick_accept(window, cx),
             InputEvent::Blur => {
                 // Clicking elsewhere dismisses it (unless on a result).
@@ -107,6 +122,7 @@ impl QuickOpen {
             results: Vec::new(),
             selected: 0,
             loading: false,
+            commands: Vec::new(),
             _task: None,
             _sub: sub,
         }
@@ -292,7 +308,20 @@ impl Workspace {
             .border_color(cx.theme().border)
             .child(tab("side-files", tr("文件", "Files").to_string(), view == SideView::Files, SideView::Files, cx))
             .child(tab("side-scm", scm_label, view == SideView::Scm, SideView::Scm, cx))
-            .child(tab("side-timeline", tr("时间线", "Timeline").to_string(), view == SideView::Timeline, SideView::Timeline, cx));
+            .child(tab("side-timeline", tr("时间线", "Timeline").to_string(), view == SideView::Timeline, SideView::Timeline, cx))
+            .child(tab("side-problems", tr("问题", "Problems").to_string(), view == SideView::Problems, SideView::Problems, cx));
+        if view == SideView::Problems {
+            return Some(
+                v_flex()
+                    .size_full()
+                    .bg(cx.theme().sidebar)
+                    .border_r_1()
+                    .border_color(cx.theme().border)
+                    .child(tabs)
+                    .child(self.render_problems(cx))
+                    .into_any_element(),
+            );
+        }
         if view == SideView::Timeline {
             return Some(
                 v_flex()
@@ -334,6 +363,30 @@ impl Workspace {
                     .child(name.to_uppercase()),
             )
             .child(
+                Button::new("tree-new-file")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .tooltip(tr("新建文件…", "New File…"))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        if let Some(root) = this.sidebar.root.clone() {
+                            this.tree_ask(super::fileops::Ask::NewFile, root, w, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("tree-new-folder")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Folder)
+                    .tooltip(tr("新建文件夹…", "New Folder…"))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        if let Some(root) = this.sidebar.root.clone() {
+                            this.tree_ask(super::fileops::Ask::NewFolder, root, w, cx);
+                        }
+                    })),
+            )
+            .child(
                 Button::new("tree-refresh")
                     .ghost()
                     .xsmall()
@@ -350,6 +403,7 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
             );
         let active = self.docs.get(self.active).and_then(|d| d.path.clone());
+        let view = cx.entity();
         let list = uniform_list(
             "tree",
             self.sidebar.rows.len(),
@@ -393,6 +447,10 @@ impl Workspace {
                             .child(div().flex_1().overflow_hidden().whitespace_nowrap().when_some(color, |d, c| d.text_color(c)).child(r.entry.name.clone()))
                             .when_some(mark.zip(color), |d, (m, c)| d.child(div().text_xs().font_weight(FontWeight::BOLD).text_color(c).child(m.letter())))
                             .on_click(cx.listener(move |this, _, window, cx| this.click_row(i, window, cx)))
+                            .context_menu({
+                                let (p, is_dir, view) = (r.entry.path.clone(), r.entry.is_dir, view.clone());
+                                move |menu, window, _| super::fileops::tree_menu(menu, &p, is_dir, &view, window)
+                            })
                             .into_any_element()
                     })
                     .collect()
@@ -490,6 +548,7 @@ impl Workspace {
 
     fn quick_filter(&mut self, cx: &mut Context<Self>) {
         let q = self.quick.input.read(cx).value().to_string();
+
         self.quick.results = if q.trim().is_empty() {
             (0..self.quick.targets.len().min(QUICK_LIMIT)).map(|i| (i, Vec::new())).collect()
         } else {
@@ -506,8 +565,30 @@ impl Workspace {
             Some(QuickTarget::File(p)) => self.open_path(p, window, cx),
             Some(QuickTarget::Loc { path, line, col, len }) => self.show_location(&path, line, col, len, window, cx),
             Some(QuickTarget::Here { line, col, len }) => self.show_here(line, col, len, window, cx),
+            Some(QuickTarget::Command(i)) => {
+                if let Some(a) = self.quick.commands.get(i).map(|a| a.boxed_clone()) {
+                    // After the editor has the focus again, so the command
+                    // goes where it would from the menu.
+                    window.defer(cx, move |window, cx| window.dispatch_action(a, cx));
+                }
+            }
             None => {}
         }
+    }
+
+    /// ⇧⌘P: every command, searchable, with its shortcut.
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cmds = crate::actions::commands();
+        let items: Vec<(String, String, QuickTarget)> = cmds
+            .iter()
+            .enumerate()
+            .map(|(i, (label, a))| {
+                let keys = window.highest_precedence_binding_for_action(&**a).map(|b| b.keystrokes().iter().map(|k| k.display(cx.platform_info().os).to_string()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+                (label.clone(), keys, QuickTarget::Command(i))
+            })
+            .collect();
+        self.quick.commands = cmds.into_iter().map(|(_, a)| a).collect();
+        self.open_quick_list(tr("输入命令…", "Type a command…"), items, window, cx);
     }
 
     /// Show a list (symbols, definition candidates …) in the Quick Open box.
@@ -563,7 +644,8 @@ impl Workspace {
         if q.loading {
             list = list.child(div().px_3().py_1().text_sm().text_color(muted).child(tr("正在列出文件…", "Listing files…")));
         } else if q.results.is_empty() {
-            list = list.child(div().px_3().py_1().text_sm().text_color(muted).child(tr("没有匹配的文件", "No matching files")));
+            let none = if q.mode == QuickMode::List { tr("没有匹配的结果", "No matches") } else { tr("没有匹配的文件", "No matching files") };
+            list = list.child(div().px_3().py_1().text_sm().text_color(muted).child(none));
         }
         let list_mode = q.mode == QuickMode::List;
         for (row, (i, idx)) in q.results.iter().enumerate().take(14) {

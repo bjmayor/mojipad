@@ -87,6 +87,16 @@ pub fn project_root(file: &Path, lang: Lang, fallback: Option<&Path>) -> PathBuf
 
 type Pending = Arc<Mutex<HashMap<i64, mpsc::Sender<Result<Value, String>>>>>;
 
+/// Problems the server reported, per file, and a counter that moves with
+/// every report.
+#[derive(Default)]
+pub struct Diagnostics {
+    pub by_file: Mutex<HashMap<PathBuf, Vec<Value>>>,
+    pub version: AtomicI64,
+    /// Edits the server asked us to make (`workspace/applyEdit`).
+    pub edits: Mutex<Vec<Value>>,
+}
+
 /// A running language server.
 pub struct Client {
     pub server: Server,
@@ -99,6 +109,7 @@ pub struct Client {
     /// Work-in-progress the server reports ("Indexing 40%"), if any.
     progress: Arc<Mutex<HashMap<String, String>>>,
     pub capabilities: Value,
+    pub diagnostics: Arc<Diagnostics>,
 }
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -120,6 +131,7 @@ impl Client {
         let pending: Pending = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
         let progress: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+        let diagnostics: Arc<Diagnostics> = Arc::default();
         let stdin = Mutex::new(stdin);
         let client = Client {
             server,
@@ -131,12 +143,13 @@ impl Client {
             alive: alive.clone(),
             progress: progress.clone(),
             capabilities: Value::Null,
+            diagnostics: diagnostics.clone(),
         };
         // The reader thread needs to answer the server's own requests.
         let (reply_tx, reply_rx) = mpsc::channel::<Value>();
         std::thread::Builder::new()
             .name("lsp-reader".into())
-            .spawn(move || read_loop(stdout, pending, alive, progress, reply_tx))
+            .spawn(move || read_loop(stdout, pending, alive, progress, diagnostics, reply_tx))
             .map_err(|e| e.to_string())?;
         let mut client = client;
         let root_uri = file_uri(root);
@@ -149,9 +162,18 @@ impl Client {
             "capabilities": {
                 "general": { "positionEncodings": ["utf-16"] },
                 "window": { "workDoneProgress": true },
-                "workspace": { "workspaceFolders": true, "configuration": true, "symbol": {} },
+                "workspace": { "workspaceFolders": true, "configuration": true, "symbol": {}, "applyEdit": true, "workspaceEdit": { "documentChanges": true } },
                 "textDocument": {
                     "synchronization": { "didSave": true },
+                    "completion": {
+                        "completionItem": { "snippetSupport": false, "documentationFormat": ["markdown", "plaintext"], "labelDetailsSupport": true },
+                        "contextSupport": true
+                    },
+                    "publishDiagnostics": { "relatedInformation": false },
+                    "codeAction": { "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["", "quickfix", "refactor", "refactor.extract", "refactor.inline", "refactor.rewrite", "source", "source.organizeImports"] } } },
+                    "rename": { "prepareSupport": false },
+                    "formatting": {},
+                    "inlayHint": {},
                     "definition": { "linkSupport": true },
                     "references": {},
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
@@ -318,6 +340,7 @@ fn read_loop(
     pending: Pending,
     alive: Arc<AtomicBool>,
     progress: Arc<Mutex<HashMap<String, String>>>,
+    diagnostics: Arc<Diagnostics>,
     replies: mpsc::Sender<Value>,
 ) {
     let mut r = BufReader::new(stdout);
@@ -364,9 +387,28 @@ fn read_loop(
                         Value::Array(vec![Value::Null; n])
                     }
                     "workspace/workspaceFolders" => Value::Null,
+                    "workspace/applyEdit" => {
+                        if let (Some(e), Ok(mut q)) = (msg.pointer("/params/edit"), diagnostics.edits.lock()) {
+                            q.push(e.clone());
+                        }
+                        diagnostics.version.fetch_add(1, Ordering::AcqRel);
+                        json!({ "applied": true })
+                    }
                     _ => Value::Null,
                 };
                 let _ = replies.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+            }
+            (None, Some("textDocument/publishDiagnostics")) => {
+                let Some(path) = msg.pointer("/params/uri").and_then(Value::as_str).and_then(uri_path) else { continue };
+                let list = msg.pointer("/params/diagnostics").and_then(Value::as_array).cloned().unwrap_or_default();
+                if let Ok(mut m) = diagnostics.by_file.lock() {
+                    if list.is_empty() {
+                        m.remove(&path);
+                    } else {
+                        m.insert(path, list);
+                    }
+                }
+                diagnostics.version.fetch_add(1, Ordering::AcqRel);
             }
             // Notifications: only progress matters to us.
             (None, Some("$/progress")) => {
@@ -405,6 +447,87 @@ fn finish(pending: &Pending, alive: &AtomicBool) {
             let _ = tx.send(Err("server stopped".into()));
         }
     }
+}
+
+impl Client {
+    /// Whether the server offers `provider` ("renameProvider" …).
+    pub fn supports(&self, provider: &str) -> bool {
+        self.capabilities.get(provider).is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+    }
+
+    /// Characters that should open completion ("." "::" …).
+    pub fn completion_triggers(&self) -> Vec<String> {
+        self.capabilities
+            .pointer("/completionProvider/triggerCharacters")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Byte offset of an LSP position (UTF-16 columns), clamped to the text.
+pub fn utf16_offset(text: &str, line: u32, character: u32) -> usize {
+    let mut start = 0;
+    for _ in 0..line {
+        match text[start..].find('\n') {
+            Some(i) => start += i + 1,
+            None => return text.len(),
+        }
+    }
+    let end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+    let mut n = 0u32;
+    for (b, ch) in text[start..end].char_indices() {
+        if n >= character {
+            return start + b;
+        }
+        n += ch.len_utf16() as u32;
+    }
+    end
+}
+
+/// Apply LSP `TextEdit`s (all relative to the original text).
+pub fn apply_text_edits(text: &str, edits: &[Value]) -> String {
+    let pos = |v: &Value| utf16_offset(text, v["line"].as_u64().unwrap_or(0) as u32, v["character"].as_u64().unwrap_or(0) as u32);
+    let mut spans: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|e| {
+            let (s, t) = (pos(&e["range"]["start"]), pos(&e["range"]["end"]));
+            (s.min(t), s.max(t), e["newText"].as_str().unwrap_or(""))
+        })
+        .collect();
+    spans.sort_by_key(|(s, e, _)| (*s, *e));
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (s, e, new) in spans {
+        if s < at {
+            continue; // overlapping edits: keep the first
+        }
+        out.push_str(&text[at..s]);
+        out.push_str(new);
+        at = e;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// A `WorkspaceEdit`'s text edits, per file (`changes` and `documentChanges`).
+pub fn workspace_edits(edit: &Value) -> Vec<(PathBuf, Vec<Value>)> {
+    let mut out: Vec<(PathBuf, Vec<Value>)> = Vec::new();
+    if let Some(m) = edit.get("changes").and_then(Value::as_object) {
+        for (uri, edits) in m {
+            if let (Some(p), Some(e)) = (uri_path(uri), edits.as_array()) {
+                out.push((p, e.clone()));
+            }
+        }
+    }
+    if let Some(list) = edit.get("documentChanges").and_then(Value::as_array) {
+        for dc in list {
+            if let (Some(p), Some(e)) = (dc.pointer("/textDocument/uri").and_then(Value::as_str).and_then(uri_path), dc.get("edits").and_then(Value::as_array)) {
+                out.push((p, e.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// `file:///…` for a path (percent-encoded).
@@ -469,6 +592,25 @@ pub fn utf16_to_char_col(line_text: &str, utf16: u32) -> usize {
         units += c.len_utf16();
     }
     line_text.chars().count()
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    #[test]
+    fn edits() {
+        let t = "let 中文 = 1;\nfoo(x)\n";
+        assert_eq!(utf16_offset(t, 0, 4), 4);
+        assert_eq!(utf16_offset(t, 0, 6), "let 中文".len());
+        assert_eq!(utf16_offset(t, 9, 0), t.len(), "past the end clamps");
+        let e = |l1, c1, l2, c2, s: &str| json!({ "range": { "start": { "line": l1, "character": c1 }, "end": { "line": l2, "character": c2 } }, "newText": s });
+        assert_eq!(apply_text_edits(t, &[e(1, 4, 1, 5, "y"), e(0, 4, 0, 6, "name")]), "let name = 1;\nfoo(y)\n");
+        assert_eq!(apply_text_edits(t, &[e(0, 0, 99, 0, "all")]), "all");
+        let we = json!({ "changes": { file_uri(Path::new("/a/b.rs")): [e(0, 0, 0, 0, "x")] } });
+        let w = workspace_edits(&we);
+        assert_eq!(w[0].0, PathBuf::from("/a/b.rs"));
+    }
 }
 
 #[cfg(test)]
