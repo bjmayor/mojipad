@@ -115,6 +115,7 @@ Ctrl instead of ⌘ on Windows and Linux.
 | Command palette / split editor | ⇧⌘P (F1) / ⌘\\ |
 | Close other tabs / copy path / reveal in Finder | ⌥⌘T / ⌥⌘C / ⌥⌘R |
 | Rename symbol / quick fix / problems / suggest | F2 / ⌘. / ⇧⌘M / ⌃Space |
+| AI chat | ⌃⌘I (Ctrl+Alt+I) |
 | Source Control / commit from the message box | ⌃⇧G / ⌘↩ |
 | Ask AI (on the selection) / accept the result | ⌘K / ⌘↩ |
 | Markdown / HTML preview beside the text | ⇧⌘V |
@@ -187,6 +188,21 @@ Control follow. Full colors, Chinese input, mouse selection (⌘C / ⌘V, ⌘K
 clears), scrollback, ⇧Enter for a new line in agent prompts; ⌘-click a
 `path:line` or a URL in the output to open it. Esc, ⌃C and the other
 control keys go to the program; ⌘ shortcuts stay with Mojipad.
+
+**AI chat** (⌃⌘I, AI → AI Chat): ask about the project — the model lists,
+searches and reads files itself, and every change it wants to make opens
+side by side for you to Accept or Reject (nothing is written before you
+do). Works with DeepSeek, MiniMax, Claude or any OpenAI / Anthropic-style
+service, on your own key.
+
+**AI completion as you type** (AI → Suggest While Typing): pause and a grey
+suggestion appears at the cursor; Tab takes it. DeepSeek uses its
+fill-in-the-middle API; off by default, since each suggestion is a request.
+
+**Replace in folder**: Find in Folder (⇧⌘F) → Replace All; files keep their
+encoding (GBK stays GBK) and line endings, open files change in their
+editor (undoable). A path bar above the editor shows folders › file › the
+function you're in.
 
 **Language servers, fully**: completion as you type (words of the file when
 there's no server), errors and warnings underlined and listed (Problems,
@@ -304,7 +320,7 @@ the BOM, convert line endings.
 
 ## Status
 
-Version 0.11. Planned next:
+Version 0.12. Planned next:
 - **AI chat panel:** ask about the project and let it edit several files,
   each change shown for approval.
 - **Completion:** inline suggestions as you type (DeepSeek FIM and others).

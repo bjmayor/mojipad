@@ -136,7 +136,7 @@ fn job_label(job: Job) -> &'static str {
 }
 
 /// A failure in words.
-fn failure_text(f: &Failure, provider: &str) -> String {
+pub(super) fn failure_text(f: &Failure, provider: &str) -> String {
     let why = match f.status {
         0 => tr("连不上 AI 服务（网络或代理问题）", "Couldn't reach the AI service (network or proxy)"),
         401 | 403 => tr("API Key 无效或没有权限", "The API key is invalid or not allowed"),
@@ -160,8 +160,38 @@ impl Workspace {
         }
     }
 
+    /// Where completion-as-you-type goes, if it's on and set up (quietly).
+    pub(super) fn ai_inline_endpoint(&self) -> Option<Endpoint> {
+        if !self.settings.ai.inline_completion {
+            return None;
+        }
+        let id = self.settings.ai.provider.clone();
+        let target = self.settings.ai.target(&id);
+        let key = self.ai.store.find(&id).map(|(k, _)| k);
+        let local = id == ai::CUSTOM && !target.base_url.is_empty();
+        if target.base_url.is_empty() || target.model.is_empty() || (key.is_none() && !local) {
+            return None;
+        }
+        Some(Endpoint::new(target, key.unwrap_or_default(), &self.settings.ai.proxy))
+    }
+
+    /// AI → Suggest While Typing: on or off (asks for a key first).
+    pub(super) fn toggle_ai_inline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings.ai.inline_completion && self.ai_endpoint(window, cx).is_none() {
+            return;
+        }
+        self.settings.ai.inline_completion = !self.settings.ai.inline_completion;
+        let msg = if self.settings.ai.inline_completion {
+            tr("已打开 AI 边写边补全：停顿时在光标处给出灰色建议，按 Tab 采用。每次建议都会用你的 API Key 发一次请求。", "Suggest While Typing is on: pause and a grey suggestion appears at the cursor; Tab takes it. Each suggestion is one request on your API key.")
+        } else {
+            tr("已关闭 AI 边写边补全。", "Suggest While Typing is off.")
+        };
+        window.push_notification(Notification::info(msg), cx);
+        cx.notify();
+    }
+
     /// Where to send requests, or (having said why) `None`.
-    fn ai_endpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Endpoint> {
+    pub(super) fn ai_endpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Endpoint> {
         let id = self.settings.ai.provider.clone();
         let target = self.settings.ai.target(&id);
         let key = self.ai.store.find(&id).map(|(k, _)| k);
@@ -779,6 +809,11 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Suggest while typing on or off (tests).
+    pub fn set_ai_inline(&mut self, on: bool) {
+        self.settings.ai.inline_completion = on;
+    }
+
     /// Start a job by name ("polish", "translate", … or an instruction).
     pub fn run_ai(&mut self, job: &str, window: &mut Window, cx: &mut Context<Self>) {
         let j = match job {
@@ -1040,6 +1075,23 @@ impl Workspace {
             "Optional, e.g. http://127.0.0.1:7890. Empty: the https_proxy environment variable.",
         ));
 
+        let v = view.clone();
+        let v2 = view.clone();
+        let inline = SettingItem::new(
+            tr("边写边补全（代码）", "Suggest while typing (code)"),
+            SettingField::switch(move |cx| v.read(cx).settings.ai.inline_completion, move |on, cx| {
+                v2.update(cx, |w, cx| {
+                    w.settings.ai.inline_completion = on;
+                    w.schedule_persist(cx);
+                    cx.notify();
+                })
+            }),
+        )
+        .description(tr(
+            "写代码时停顿一下，光标处出现灰色建议，按 Tab 采用。每次建议都会把光标前后的代码发给上面的服务商（一次请求）。DeepSeek 用专门的补全接口，又快又便宜。",
+            "Pause while coding and a grey suggestion appears at the cursor; Tab takes it. Each suggestion sends the code around the cursor to the provider above (one request). DeepSeek uses its dedicated completion API: fast and cheap.",
+        ));
+
         let _ = muted;
         let group = SettingGroup::new()
             .title(tr("AI 助手", "AI assistant"))
@@ -1053,6 +1105,7 @@ impl Workspace {
             .item(model)
             .item(list)
             .item(key)
+            .item(inline)
             .item(test)
             .item(proxy);
         SettingPage::new("AI").group(group)

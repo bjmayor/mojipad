@@ -51,6 +51,28 @@ pub fn walk(root: &Path, include: &str, cancel: &AtomicBool) -> Result<Vec<PathB
     Ok(out)
 }
 
+/// Replace every match in a file on disk, keeping its encoding and line
+/// endings. Returns how many were replaced (0: untouched).
+pub fn replace_in_file(path: &Path, enc: crate::encoding::TextEncoding, query: &Query, replacement: &str) -> Result<usize, String> {
+    let finder = Finder::new(query)?.ok_or("empty query")?;
+    let loaded = crate::file::load_with(path, enc).map_err(|e| e.to_string())?;
+    let d = loaded.decoded;
+    if d.had_errors {
+        return Err(format!("{}: not all of it decodes as {}; left as it is", path.display(), d.encoding.encoding.name()));
+    }
+    let (new, n) = finder.replace_all(&d.text, replacement);
+    if n == 0 {
+        return Ok(0);
+    }
+    let out = crate::encoding::encode(&new, d.encoding, d.line_ending);
+    if !out.unmappable.is_empty() {
+        let chars: String = out.unmappable.iter().take(5).collect();
+        return Err(format!("{}: {} can't store “{chars}”; left as it is", path.display(), d.encoding.encoding.name()));
+    }
+    crate::file::write(path, &out.bytes).map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
 /// One matching line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
@@ -299,5 +321,28 @@ mod tests {
         assert_eq!(fs::read(&backup).unwrap(), original);
         // Converting again as GBK would garble it: refused.
         assert!(convert_to_utf8(&d.join("src/a.rs"), SHIFT_JIS, false, None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+    use crate::encoding::{LineEnding, TextEncoding};
+
+    #[test]
+    fn replaces_keeping_encoding() {
+        let d = std::env::temp_dir().join(format!("mojipad-repl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let gbk = TextEncoding { encoding: encoding_rs::GBK, bom: false };
+        let f = d.join("a.txt");
+        std::fs::write(&f, encoding_rs::GBK.encode("请联系管理员\r\n管理员在\r\n").0).unwrap();
+        let q = Query { pattern: "管理员".into(), ..Default::default() };
+        assert_eq!(replace_in_file(&f, gbk, &q, "老师").unwrap(), 2);
+        assert_eq!(std::fs::read(&f).unwrap(), encoding_rs::GBK.encode("请联系老师\r\n老师在\r\n").0.to_vec(), "GBK and CRLF kept");
+        // A character GBK can't store: the file is left alone.
+        assert!(replace_in_file(&f, gbk, &Query { pattern: "老师".into(), ..Default::default() }, "😀").unwrap_err().contains("can't store"));
+        let _ = LineEnding::Lf;
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

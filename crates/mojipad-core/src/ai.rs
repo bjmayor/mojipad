@@ -22,6 +22,9 @@ use serde_json::{Value, json};
 // ---------------------------------------------------------------------------
 // Providers
 
+pub mod agent;
+pub mod tools;
+
 /// How requests and replies look on the wire.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Format {
@@ -133,11 +136,13 @@ pub struct Settings {
     /// "http://host:port" for curl's `--proxy` ("" = curl's default, which
     /// reads `https_proxy`).
     pub proxy: String,
+    /// Suggest code at the cursor while typing (each suggestion is a request).
+    pub inline_completion: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { provider: PRESETS[0].id.into(), providers: BTreeMap::new(), proxy: String::new() }
+        Settings { provider: PRESETS[0].id.into(), providers: BTreeMap::new(), proxy: String::new(), inline_completion: false }
     }
 }
 
@@ -635,6 +640,126 @@ pub fn stream(ep: &Endpoint, ask: &Ask, cancel: &Arc<AtomicBool>, on: &mut dyn F
         return Err(Failure::new(status, "empty reply"));
     }
     Ok(Finish { truncated: parser.truncated, cancelled: false })
+}
+
+// -------------------------------------------------------------------------
+// Completion as you type
+
+const COMPLETE_SYSTEM: &str = "You are a code completion engine inside an editor. The user's file is given with the cursor marked ⟨CURSOR⟩. Reply with ONLY the text to insert at the cursor: no explanation, no markdown fences, and never repeat text that is already before or after the cursor. Complete the current statement or a few lines at most, and stop at a natural end. If nothing useful fits, reply with nothing.";
+
+/// The last `n` bytes of `s` (on a character boundary).
+fn tail(s: &str, n: usize) -> &str {
+    if s.len() <= n {
+        return s;
+    }
+    let mut i = s.len() - n;
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    &s[i..]
+}
+
+fn head(s: &str, n: usize) -> &str {
+    if s.len() <= n {
+        return s;
+    }
+    let mut i = n;
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    &s[..i]
+}
+
+/// Tidy a model's completion: no fences, no echo of the line typed so far
+/// or of what follows the cursor, a few lines at most.
+pub fn clean_completion(prefix: &str, suffix: &str, raw: &str) -> String {
+    let mut t = raw.replace("⟨CURSOR⟩", "");
+    // ```lang … ```
+    let trimmed = t.trim();
+    if trimmed.starts_with("```") {
+        let body = trimmed.split_once('\n').map_or("", |(_, b)| b);
+        t = body.strip_suffix("```").unwrap_or(body).trim_end_matches('\n').to_string();
+    }
+    // The model repeated the current line's start.
+    let line = prefix.rsplit('\n').next().unwrap_or("");
+    if !line.trim().is_empty() && t.starts_with(line) {
+        t = t[line.len()..].to_string();
+    } else if !line.trim().is_empty() && t.starts_with(line.trim_start()) && line.trim_start().len() > 2 {
+        t = t[line.trim_start().len()..].to_string();
+    }
+    // The cursor is after the line's indentation: the model's own copy of
+    // it would double it.
+    if !line.is_empty() && line.trim().is_empty() && t.starts_with(line) {
+        t = t[line.len()..].to_string();
+    }
+    // At a line's start, a leading newline is noise.
+    if line.is_empty() {
+        t = t.trim_start_matches('\n').to_string();
+    }
+    // Text that is already after the cursor.
+    let next = suffix.trim_start_matches([' ', '\t']);
+    let mut cut = 0;
+    for k in (1..=t.len().min(next.len())).rev() {
+        if t.is_char_boundary(t.len() - k) && next.is_char_boundary(k) && t[t.len() - k..] == next[..k] {
+            cut = k;
+            break;
+        }
+    }
+    t.truncate(t.len() - cut);
+    let lines: Vec<&str> = t.split('\n').take(12).collect();
+    lines.join("\n").trim_end().to_string()
+}
+
+fn complete_url(base: &str) -> String {
+    let b = base.trim_end_matches('/');
+    let b = b.strip_suffix("/v1").unwrap_or(b);
+    format!("{b}/beta/completions")
+}
+
+/// What to insert at the cursor between `prefix` and `suffix`. DeepSeek
+/// gets its fill-in-the-middle API; others (or DeepSeek when that fails)
+/// a short chat request. Blocks; run it off the UI thread.
+pub fn complete(ep: &Endpoint, prefix: &str, suffix: &str, file_name: &str, cancel: &Arc<AtomicBool>) -> Result<String, Failure> {
+    let fim = ep.format == Format::OpenAi && host(&ep.base_url).ends_with("deepseek.com");
+    complete_with(ep, prefix, suffix, file_name, fim, cancel)
+}
+
+fn complete_with(ep: &Endpoint, prefix: &str, suffix: &str, file_name: &str, fim: bool, cancel: &Arc<AtomicBool>) -> Result<String, Failure> {
+    let (prefix, suffix) = (tail(prefix, 6000), head(suffix, 2000));
+    if fim {
+        let body = json!({ "model": ep.model, "prompt": prefix, "suffix": suffix, "max_tokens": 160, "temperature": 0, "stream": false });
+        let mut headers = auth_headers(ep);
+        headers.push(("Content-Type".into(), "application/json".into()));
+        let config = curl_config(ep, &complete_url(&ep.base_url), &headers, Some(&body.to_string()), 20);
+        let mut raw = String::new();
+        let (status, stderr, cancelled) = run_curl(&config, cancel, &mut |l| {
+            raw.push_str(l);
+            raw.push('\n');
+        })?;
+        if cancelled {
+            return Ok(String::new());
+        }
+        if (200..300).contains(&status) {
+            let v: Value = serde_json::from_str(raw.trim()).map_err(|e| Failure::new(status, e.to_string()))?;
+            let text = v.pointer("/choices/0/text").and_then(Value::as_str).unwrap_or("");
+            return Ok(clean_completion(prefix, suffix, text));
+        }
+        if status == 0 {
+            return Err(http_failure(status, &raw, &stderr));
+        }
+        // The model or account can't do FIM: ask in chat instead.
+    }
+    let ask = Ask { system: COMPLETE_SYSTEM.into(), user: format!("File: {file_name}\n\n{prefix}⟨CURSOR⟩{suffix}"), quick: true };
+    let mut out = String::new();
+    let fin = stream(ep, &ask, cancel, &mut |c| {
+        if let Chunk::Text(t) = c {
+            out.push_str(&t);
+        }
+    })?;
+    if fin.cancelled {
+        return Ok(String::new());
+    }
+    Ok(clean_completion(prefix, suffix, &out))
 }
 
 /// The provider's model list.
@@ -1308,6 +1433,67 @@ mod tests {
     }
 
     /// A local server speaking both formats, through real curl.
+
+    #[test]
+    fn completion_cleanup() {
+        assert_eq!(clean_completion("let x = ", ";\n", "```rust\nlet x = compute();\n```"), "compute()");
+        assert_eq!(clean_completion("fn main() {\n    ", "\n}", "println!(\"hi\");"), "println!(\"hi\");");
+        assert_eq!(clean_completion("foo(", ")", "a, b)"), "a, b");
+        assert_eq!(clean_completion("fn f() {\n    ", "\n}", "    let a = 1;\n    a"), "let a = 1;\n    a");
+        assert_eq!(clean_completion("", "", "\n\nfirst\nsecond"), "first\nsecond");
+        let many: String = (0..30).map(|i| format!("l{i}\n")).collect();
+        assert_eq!(clean_completion("", "", &many).lines().count(), 12);
+    }
+
+    #[test]
+    fn completes_through_curl() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = s.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req);
+                    if let Some(h) = text.find("\r\n\r\n") {
+                        let len = text[..h].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                        if req.len() >= h + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&req).to_string();
+                let reply = if text.starts_with("POST /beta/completions") {
+                    if text.contains("\"model\":\"no-fim\"") {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"model does not support FIM\"}}".to_string()
+                    } else {
+                        assert!(text.contains("\"suffix\":\")\""), "{text}");
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"choices\":[{\"text\":\"a, b)\"}]}".to_string()
+                    }
+                } else {
+                    assert!(text.contains("⟨CURSOR⟩"));
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {}\n\ndata: [DONE]\n\n", r#"{"choices":[{"delta":{"content":"x + 1"}}]}"#)
+                };
+                s.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut e = ep(Format::OpenAi, &base, "fim-model");
+        e.key = "k".into();
+        // Fill in the middle, overlap with the suffix removed.
+        assert_eq!(complete_with(&e, "foo(", ")", "a.rs", true, &cancel).unwrap(), "a, b");
+        // FIM refused: the chat request instead (two connections).
+        e.model = "no-fim".into();
+        assert_eq!(complete_with(&e, "let y = ", ";", "a.rs", true, &cancel).unwrap(), "x + 1");
+        server.join().unwrap();
+    }
+
     #[test]
     fn streams_through_curl() {
         use std::io::Write as _;
@@ -1416,6 +1602,28 @@ mod live {
         match models(&ep) {
             Ok(m) => println!("models: {m:?}"),
             Err(e) => println!("models: {e}"),
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_complete() {
+        let id = std::env::var("MOJIPAD_LIVE_AI").unwrap_or_else(|_| "minimax".into());
+        let store = KeyStore::File(std::env::temp_dir().join("mojipad-live-none.json"));
+        let (key, _) = store.find(&id).expect("key in the environment");
+        let target = Settings { provider: id.clone(), ..Default::default() }.current();
+        let ep = Endpoint::new(target, key, "");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cases = [
+            ("fn fib(n: u64) -> u64 {\n    ", "\n}\n", "lib.rs"),
+            ("def is_even(n):\n    return ", "\n", "util.py"),
+            ("const total = items.reduce((sum, it) => ", ", 0);\n", "cart.js"),
+        ];
+        for (pre, suf, name) in cases {
+            let t = std::time::Instant::now();
+            let r = complete(&ep, pre, suf, name, &cancel);
+            println!("{name}: {:?} in {:?}", r, t.elapsed());
+            assert!(r.is_ok_and(|s| !s.trim().is_empty()));
         }
     }
 }

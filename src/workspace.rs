@@ -31,8 +31,11 @@ use crate::actions::*;
 
 mod ai;
 mod appearance;
+mod chat;
 mod code;
+pub use chat::{Item as ChatItem, ToolState as ChatToolState};
 mod compare;
+mod crumbs;
 mod drawing;
 mod fileops;
 mod find;
@@ -310,6 +313,7 @@ pub struct Workspace {
     /// Two editors side by side: the other pane's document, and which
     /// side the active one is on.
     split: Option<(u64, bool)>,
+    crumbs: crumbs::CrumbCache,
     /// The selection last reported to Claude Code.
     ide_selection: Option<(PathBuf, std::ops::Range<usize>)>,
     /// Where the window is, for the next launch.
@@ -328,6 +332,7 @@ pub struct Workspace {
     /// Archify is rendering.
     archify_busy: bool,
     terms: terminal::Terminals,
+    chat: chat::Chat,
     timeline: timeline::Timeline,
     quick: sidebar::QuickOpen,
     /// The pointer is over a Quick Open result (don't close on blur).
@@ -466,10 +471,11 @@ impl Workspace {
         let default_dir = dirs::data_dir().map(|d| d.join("Mojipad"));
         let key_store = mojipad_core::ai::KeyStore::new(dir.join("ai-keys.json"), default_dir.as_deref() != Some(dir.as_path()));
         let ai = ai::Ai::new(key_store, window, cx);
+        let chat = chat::Chat::new(window, cx);
         let weak = cx.weak_entity();
         let intercept = cx.intercept_keystrokes(move |ev, window, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if !this.term_intercept(ev, window, cx) && !this.quick_intercept(ev, cx) && !this.markdown_intercept(ev, window, cx) {
+                if !this.term_intercept(ev, window, cx) && !this.chat_intercept(ev, window, cx) && !this.quick_intercept(ev, cx) && !this.markdown_intercept(ev, window, cx) {
                     this.vim_intercept(ev, window, cx)
                 }
             });
@@ -492,6 +498,7 @@ impl Workspace {
             rendered_once: false,
             intel_poll: None,
             split: None,
+            crumbs: Default::default(),
             ide_selection: None,
             last_bounds: None,
             find,
@@ -506,6 +513,7 @@ impl Workspace {
             ai,
             archify_busy: false,
             terms: Default::default(),
+            chat,
             timeline: Default::default(),
             quick,
             quick_hovered: false,
@@ -540,6 +548,15 @@ impl Workspace {
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(800)).await;
                 let _ = this.update(cx, |this, cx| this.debug_view(&what, cx));
+            })
+            .detach();
+        }
+        // Screenshots: ask the chat panel something (after the folder opens).
+        #[cfg(debug_assertions)]
+        if let Ok(q) = std::env::var("MOJIPAD_DEBUG_CHAT") {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(900)).await;
+                let _ = this.update_in(cx, |this, window, cx| this.chat_ask(&q, window, cx));
             })
             .detach();
         }
@@ -928,8 +945,8 @@ impl Workspace {
     fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.doc_ix(id) else { return };
         // Closing Claude's proposal rejects it.
-        if let Some(call) = self.docs[ix].ide_diff.as_mut().and_then(|d| d.call.take()) {
-            call.reply_text("DIFF_REJECTED");
+        if let Some(asker) = self.docs[ix].ide_diff.as_mut().and_then(|d| d.call.take()) {
+            asker.answer(false);
         }
         self.lsp_closed(ix);
         self.docs.remove(ix);
@@ -2258,6 +2275,7 @@ impl Render for Workspace {
         let preview_pane = self.render_preview(cx);
         let doc_bar = self.render_doc_bar(cx);
         let ide_bar = self.render_ide_bar(cx);
+        let crumbs = self.render_crumbs(cx);
         // Before anything reads the active document: focus may have moved
         // to the other pane.
         let other_pane = self.render_other_pane(window, cx);
@@ -2324,6 +2342,7 @@ impl Render for Workspace {
         let tabs = self.render_tabs(cx);
         let column = v_flex()
             .size_full()
+            .children(crumbs)
             .children(banner)
             .children(doc_bar)
             .children(ide_bar)
@@ -2331,6 +2350,13 @@ impl Render for Workspace {
             .children(conflict_bar)
             .child(div().flex_1().min_h_0().child(lower));
         let quick = self.render_quick_open(cx);
+        let column = match self.render_chat(cx) {
+            Some(chat) => gpui_kit::component::resizable::h_resizable("chat-split")
+                .child(gpui_kit::component::resizable::resizable_panel().child(column))
+                .child(gpui_kit::component::resizable::resizable_panel().size(px(380.)).size_range(px(260.)..px(900.)).child(chat))
+                .into_any_element(),
+            None => column.into_any_element(),
+        };
         let main_area = match self.render_sidebar(cx) {
             Some(side) => gpui_kit::component::resizable::h_resizable("main")
                 .child(
@@ -2414,6 +2440,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| this.toggle_terminal(w, cx)))
             .on_action(cx.listener(|this, _: &RenameSymbol, w, cx| this.rename_symbol(w, cx)))
             .on_action(cx.listener(|this, _: &CommandPalette, w, cx| this.open_command_palette(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleAiInline, w, cx| this.toggle_ai_inline(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleChat, w, cx| this.toggle_chat(w, cx)))
+            .on_action(cx.listener(|this, _: &NewChat, _, cx| this.new_chat(cx)))
             .on_action(cx.listener(|this, _: &SplitEditor, w, cx| this.toggle_split(w, cx)))
             .on_action(cx.listener(|this, _: &CloseOtherTabs, w, cx| this.on_tab_action(CloseWhich::Others, w, cx)))
             .on_action(cx.listener(|this, _: &CloseSavedTabs, w, cx| this.on_tab_action(CloseWhich::Saved, w, cx)))

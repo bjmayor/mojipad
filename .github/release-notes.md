@@ -1,6 +1,17 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.12 / 新功能 — an AI that works on your project, on your own key
+
+- **AI Chat** (⌃⌘I): ask about the whole project; the model lists, searches and reads files itself, and every change it wants to make opens side by side for you to Accept or Reject. DeepSeek, MiniMax, Claude or any OpenAI / Anthropic-style service.
+  AI 对话（⌃⌘I）：就整个项目提问，模型自己列文件、搜索、读代码；它要改的每一处都并排显示，由你接受或拒绝。支持 DeepSeek、MiniMax、Claude 及任何兼容 OpenAI / Anthropic 接口的服务。
+- **AI completion as you type** (AI → Suggest While Typing): grey suggestions at the cursor, Tab to take; DeepSeek uses its fill-in-the-middle API. Off by default.
+  AI 边写边补全（AI → 边写边补全）：光标处灰色建议，Tab 采用；DeepSeek 用专门的补全接口。默认关闭。
+- **Replace in folder**: Find in Folder → Replace All, keeping each file's encoding (GBK stays GBK) and line endings.
+  在文件夹中替换：「在文件夹中查找」→「全部替换」，每个文件保持原编码（GBK 还是 GBK）和换行符。
+- **Path bar** above the editor: folders › file › the function you're in.
+  编辑器上方的路径栏：文件夹 › 文件 › 光标所在的函数。
+
 ### What's new in 0.11 / 新功能 — the everyday editing of a full IDE
 
 - **Language servers, fully**: completion as you type (⌃Space; words of the file when there's no server), errors and warnings underlined and listed in Problems (⇧⌘M or the status-bar counts), quick fixes (⌘.), rename (F2), Format Document through the server, inlay hints.

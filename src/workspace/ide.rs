@@ -17,13 +17,34 @@ use serde_json::{Value, json};
 use super::{Workspace, language_for};
 use crate::i18n::tr;
 
-/// A diff Claude proposed, waiting for the user.
+/// Who waits for the user's answer to a proposed change.
+pub(super) enum Asker {
+    /// Claude Code (`openDiff`).
+    Ide(Call),
+    /// The chat panel's tool call.
+    Chat(futures::channel::oneshot::Sender<bool>),
+}
+
+impl Asker {
+    pub fn answer(self, accepted: bool) {
+        match self {
+            Asker::Ide(call) => call.reply_text(if accepted { "FILE_SAVED" } else { "DIFF_REJECTED" }),
+            Asker::Chat(tx) => {
+                let _ = tx.send(accepted);
+            }
+        }
+    }
+}
+
+/// A change an AI proposed, waiting for the user.
 pub(super) struct IdeDiff {
     pub tab_name: String,
     pub path: PathBuf,
     pub contents: String,
+    /// "Claude Code", "AI" …
+    pub who: String,
     /// Answered once: accepted or rejected.
-    pub call: Option<Call>,
+    pub call: Option<Asker>,
 }
 
 fn file_uri(p: &Path) -> String {
@@ -54,21 +75,37 @@ impl Workspace {
     pub(super) fn ide_answer(&mut self, id: u64, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.doc_ix(id) else { return };
         let Some(mut diff) = self.docs[ix].ide_diff.take() else { return };
-        let mut answer = if accept { "FILE_SAVED" } else { "DIFF_REJECTED" };
+        let mut accepted = accept;
         if accept {
             if let Some(dir) = diff.path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
             if let Err(e) = mojipad_core::file::write(&diff.path, diff.contents.as_bytes()) {
                 self.notify_error(format!("{}{e}", tr("写入失败：", "Couldn't write: ")), window, cx);
-                answer = "DIFF_REJECTED";
+                accepted = false;
             }
         }
-        if let Some(call) = diff.call.take() {
-            call.reply_text(answer);
+        if let Some(asker) = diff.call.take() {
+            asker.answer(accepted);
         }
         self.remove_tab(id, window, cx);
         self.check_open_docs(window, cx);
+        cx.notify();
+    }
+
+    /// Show a proposed change side by side with Accept / Reject; `asker`
+    /// hears the answer. A new proposal under the same name replaces the old.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn propose_change(&mut self, tab_name: String, path: PathBuf, old: String, contents: String, who: &str, asker: Asker, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_ide_diffs(Some(&tab_name), window, cx);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let lang = language_for(Some(&path), old.len().max(contents.len()));
+        let new_text = mojipad_core::diff::normalize_newlines(&contents);
+        self.open_compare(format!("{name}（{}）", tr("当前", "current")), old, format!("{name}（{who}）"), new_text, lang, window, cx);
+        if let Some(d) = self.docs.get_mut(self.active) {
+            d.custom_title = Some(format!("✻ {name}"));
+            d.ide_diff = Some(IdeDiff { tab_name, path, contents, who: who.to_string(), call: Some(asker) });
+        }
         cx.notify();
     }
 
@@ -78,7 +115,8 @@ impl Workspace {
         let diff = d.ide_diff.as_ref()?;
         let id = d.id;
         let name = diff.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let msg = if crate::i18n::is_zh() { format!("Claude Code 想这样修改 {name}") } else { format!("Claude Code proposes these changes to {name}") };
+        let who = &diff.who;
+        let msg = if crate::i18n::is_zh() { format!("{who} 想这样修改 {name}") } else { format!("{who} proposes these changes to {name}") };
         Some(
             h_flex()
                 .px_3()
@@ -178,21 +216,11 @@ impl Workspace {
                 let path = self.abs(&path);
                 let old_path = s("old_file_path").map(|p| self.abs(&p)).unwrap_or(path.clone());
                 let tab_name = s("tab_name").unwrap_or_default();
-                // A new proposal under the same name replaces the old one.
-                self.close_ide_diffs(Some(&tab_name), window, cx);
                 let old = std::fs::read(&old_path).map(|b| super::scm::as_text(Some(b))).unwrap_or_default();
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let lang = language_for(Some(&path), old.len().max(contents.len()));
-                let new_text = mojipad_core::diff::normalize_newlines(&contents);
-                self.open_compare(format!("{name}（{}）", tr("当前", "current")), old, format!("{name}（Claude Code）"), new_text, lang, window, cx);
-                if let Some(d) = self.docs.get_mut(self.active) {
-                    d.custom_title = Some(format!("✻ {name}"));
-                    d.ide_diff = Some(IdeDiff { tab_name, path, contents, call: Some(call) });
-                }
+                self.propose_change(tab_name, path, old, contents, "Claude Code", Asker::Ide(call), window, cx);
                 if !crate::windows::background() {
                     window.activate_window();
                 }
-                cx.notify();
             }
             "getCurrentSelection" | "getLatestSelection" => match self.selection_info(cx) {
                 Some(mut v) => {

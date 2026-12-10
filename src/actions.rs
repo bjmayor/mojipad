@@ -77,6 +77,9 @@ actions!(
         NewWindow,
         RenameSymbol,
         CommandPalette,
+        ToggleAiInline,
+        ToggleChat,
+        NewChat,
         SplitEditor,
         CloseOtherTabs,
         CloseSavedTabs,
@@ -153,6 +156,14 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-g", ShowSourceControl, None),
         // Also in the editor, over its own Ctrl+K (delete to line end).
         KeyBinding::new(k!("k"), AiAsk, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-ctrl-i", ToggleChat, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-ctrl-i", ToggleChat, Some("Input")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-alt-i", ToggleChat, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-alt-i", ToggleChat, Some("Input")),
         KeyBinding::new(k!("k"), AiAsk, Some("Input")),
         KeyBinding::new(k!("shift-v"), TogglePreview, None),
         KeyBinding::new(k!("shift-v"), TogglePreview, Some("Input")),
@@ -405,6 +416,10 @@ fn menu_bar(recent: &[PathBuf]) -> Vec<Menu> {
         MenuItem::action(tr("总结", "Summarize"), AiSummarize),
         MenuItem::separator(),
         MenuItem::action(tr("写提交说明", "Write Commit Message"), AiCommitMessage),
+        MenuItem::separator(),
+        MenuItem::action(tr("AI 对话", "AI Chat"), ToggleChat),
+        MenuItem::action(tr("新对话", "New Chat"), NewChat),
+        MenuItem::action(tr("边写边补全（代码）", "Suggest While Typing (Code)"), ToggleAiInline),
         MenuItem::separator(),
         MenuItem::action(tr("AI 设置…", "AI Settings…"), AiSettings),
     ]));

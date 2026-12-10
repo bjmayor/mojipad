@@ -46,6 +46,7 @@ enum Row {
 pub(super) struct SearchPanel {
     root: Option<PathBuf>,
     pub(super) query: Entity<InputState>,
+    replace: Entity<InputState>,
     include: Entity<InputState>,
     regex: bool,
     case_sensitive: bool,
@@ -140,6 +141,7 @@ impl Workspace {
             let root = self.default_root();
             let query = cx.new(|cx| InputState::new(window, cx).placeholder(tr("要查找的文字", "Text to find")));
             let include = cx.new(|cx| InputState::new(window, cx).placeholder(tr("文件，例如 *.rs, *.txt（留空 = 全部）", "Files, e.g. *.rs, *.txt (empty = all)")));
+            let replace = cx.new(|cx| InputState::new(window, cx).placeholder(tr("替换为（正则可用 $1）", "Replace with ($1 with regex)")));
             let id_slot = Arc::new(std::sync::Mutex::new(0u64));
             let subs = [&query, &include]
                 .into_iter()
@@ -156,6 +158,7 @@ impl Workspace {
             let panel = SearchPanel {
                 root,
                 query,
+                replace,
                 include,
                 regex: false,
                 case_sensitive: false,
@@ -293,6 +296,89 @@ impl Workspace {
             });
         }));
         cx.notify();
+    }
+
+    /// Replace All, after saying how much will change.
+    fn confirm_folder_replace(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Panel::Search(p)) = self.doc_ix(id).and_then(|ix| self.docs[ix].panel.as_ref()) else { return };
+        if p.running || p.results.is_empty() {
+            return self.notify_error(tr("先查找，再替换。", "Find first, then replace."), window, cx);
+        }
+        let (files, hits) = (p.results.len(), p.results.iter().map(|f| f.hits.len()).sum::<usize>());
+        let with = p.replace.read(cx).value().to_string();
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let v = view.clone();
+            let msg = if crate::i18n::is_zh() { format!("在 {files} 个文件里替换 {hits} 处为「{with}」？") } else { format!("Replace {hits} matches in {files} files with \"{with}\"?") };
+            dialog
+                .title(msg)
+                .child(tr("打开着的文件改在编辑器里（可撤销，需保存）；其他文件直接写回，保持原来的编码。时间线里可以撤回。", "Open files change in their editor (undoable, then save); others are written back in their own encoding. The Timeline can revert them."))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(Button::new("ff-replace-cancel").label(tr("取消", "Cancel")).on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("ff-replace-ok").primary().label(tr("替换", "Replace")).on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            v.update(cx, |this, cx| this.folder_replace_all(id, window, cx));
+                        })),
+                )
+        });
+    }
+
+    /// Replace every match found: in the editor for open files, on disk
+    /// (same encoding) for the others; then search again.
+    pub fn folder_replace_all(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Panel::Search(p)) = self.doc_ix(id).and_then(|ix| self.docs[ix].panel.as_ref()) else { return };
+        let q = Query { pattern: p.query.read(cx).value().to_string(), regex: p.regex, case_sensitive: p.case_sensitive, whole_word: p.whole_word };
+        let with = p.replace.read(cx).value().to_string();
+        let targets: Vec<(PathBuf, &'static encoding_rs::Encoding)> = p.results.iter().map(|f| (f.path.clone(), f.encoding)).collect();
+        let Ok(Some(finder)) = mojipad_core::find::Finder::new(&q) else { return };
+        let (mut files, mut total, mut errors) = (0, 0, Vec::new());
+        for (path, enc) in targets {
+            let path = mojipad_core::file::canonical(&path);
+            if let Some(d) = self.docs.iter().find(|d| d.path.as_ref() == Some(&path) && d.panel.is_none() && d.compare.is_none()) {
+                let editor = d.editor.clone();
+                let text = editor.read(cx).text().to_string();
+                let (new, n) = finder.replace_all(&text, &with);
+                if n > 0 {
+                    editor.update(cx, |e, cx| {
+                        let cursor = e.cursor_position();
+                        e.replace_all(new, window, cx);
+                        e.set_cursor_position(cursor, window, cx);
+                    });
+                    files += 1;
+                    total += n;
+                }
+            } else {
+                match folder::replace_in_file(&path, mojipad_core::encoding::TextEncoding { encoding: enc, bom: false }, &q, &with) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        files += 1;
+                        total += n;
+                    }
+                    Err(e) => errors.push(e),
+                }
+            }
+        }
+        let msg = if crate::i18n::is_zh() { format!("在 {files} 个文件里替换了 {total} 处。") } else { format!("Replaced {total} matches in {files} files.") };
+        window.push_notification(gpui_kit::component::notification::Notification::info(msg), cx);
+        if !errors.is_empty() {
+            self.notify_error(errors.join("\n"), window, cx);
+        }
+        self.check_open_docs(window, cx);
+        self.start_search(id, window, cx);
+    }
+
+    /// Type the replacement and Replace All in the active Find in Folder tab (tests).
+    pub fn replace_in_folder(&mut self, with: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.docs.get(self.active).map(|d| d.id) else { return };
+        if let Some(Panel::Search(p)) = self.docs.get(self.active).and_then(|d| d.panel.as_ref()) {
+            let r = p.replace.clone();
+            r.update(cx, |i, cx| i.set_value(with.to_string(), window, cx));
+        }
+        self.folder_replace_all(id, window, cx);
     }
 
     /// Results of the active Find in Folder tab: (file, line, text) per hit.
@@ -537,6 +623,13 @@ impl Workspace {
                     .child(toggle("ff-word", "ab", tr("全字匹配", "Whole word"), p.whole_word, Toggle::Word))
                     .child(toggle("ff-regex", ".*", tr("正则表达式", "Regular expression"), p.regex, Toggle::Regex))
                     .child(div().w(px(260.)).child(Input::new(&p.include).small()))
+                    .child(div().w(px(220.)).child(Input::new(&p.replace).small()))
+                    .child(
+                        Button::new("ff-replace-all")
+                            .small()
+                            .label(tr("全部替换", "Replace All"))
+                            .on_click(cx.listener(move |this, _, window, cx| this.confirm_folder_replace(id, window, cx))),
+                    )
                     .child(
                         Button::new("ff-go")
                             .small()
