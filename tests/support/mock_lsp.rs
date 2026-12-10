@@ -91,7 +91,12 @@ fn main() {
         }
         let p = &msg["params"];
         let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
-        let reply = |out: &mut std::io::Stdout, result: Value| send(out, &json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+        let reply = |out: &mut std::io::Stdout, result: Value| {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("mock-lsp.log") {
+                let _ = writeln!(f, "  -> {}", if result.is_null() { "null".to_string() } else { result.to_string().chars().take(80).collect() });
+            }
+            send(out, &json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+        };
         match method {
             "initialize" => reply(
                 &mut out,

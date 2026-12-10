@@ -402,6 +402,7 @@ impl Workspace {
                 Ok(v) => {
                     let edits = v.as_array().cloned().unwrap_or_default();
                     let now = editor.read(cx).text().to_string();
+                    this.lsp_trace = format!("format: {} edit(s), text unchanged since asking: {}", edits.len(), now == text);
                     // Typed meanwhile: the edits no longer fit.
                     if now == text && !edits.is_empty() {
                         replace_keeping_view(&editor, lsp::apply_text_edits(&text, &edits), window, cx);
@@ -474,10 +475,17 @@ impl Workspace {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(v) if !v.is_null() => {
-                    this.apply_workspace_edit(&v, window, cx);
+                    let n = this.apply_workspace_edit(&v, window, cx);
+                    this.lsp_trace = format!("rename: {n} file(s) changed from {}", v.to_string().chars().take(120).collect::<String>());
                 }
-                Ok(_) => this.notify_error(tr("这里没有可以重命名的符号。", "Nothing to rename here."), window, cx),
-                Err(e) => this.notify_error(format!("{}{e}", tr("重命名失败：", "Rename failed: ")), window, cx),
+                Ok(_) => {
+                    this.lsp_trace = "rename: null".into();
+                    this.notify_error(tr("这里没有可以重命名的符号。", "Nothing to rename here."), window, cx)
+                }
+                Err(e) => {
+                    this.lsp_trace = format!("rename: error {e}");
+                    this.notify_error(format!("{}{e}", tr("重命名失败：", "Rename failed: ")), window, cx)
+                }
             });
         })
         .detach();
@@ -562,13 +570,14 @@ impl Workspace {
         let Some(d) = self.docs.get(self.active) else { return "no document".into() };
         let e = d.editor.read(cx);
         format!(
-            "focused={} completion(open={}, items={}) code_actions(open={}, items={}) cursor={}",
+            "focused={} completion(open={}, items={}) code_actions(open={}, items={}) cursor={} last={:?}",
             e.focus_handle(cx).is_focused(window),
             e.completion_menu_state().open,
             e.completion_menu_state().items.len(),
             e.code_action_menu_state().open,
             e.code_action_menu_state().items.len(),
-            e.cursor()
+            e.cursor(),
+            self.lsp_trace
         )
     }
 

@@ -314,6 +314,8 @@ pub struct Workspace {
     /// side the active one is on.
     split: Option<(u64, bool)>,
     crumbs: crumbs::CrumbCache,
+    /// What the last rename / format got back (test failure messages).
+    lsp_trace: String,
     /// The selection last reported to Claude Code.
     ide_selection: Option<(PathBuf, std::ops::Range<usize>)>,
     /// Where the window is, for the next launch.
@@ -499,6 +501,7 @@ impl Workspace {
             intel_poll: None,
             split: None,
             crumbs: Default::default(),
+            lsp_trace: String::new(),
             ide_selection: None,
             last_bounds: None,
             find,
