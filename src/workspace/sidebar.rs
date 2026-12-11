@@ -73,6 +73,8 @@ pub(super) struct QuickOpen {
     pub(super) open: bool,
     input: Entity<InputState>,
     mode: QuickMode,
+    /// Showing the project switcher.
+    pub(super) projects: bool,
     targets: Vec<QuickTarget>,
     /// What the query is matched against.
     labels: Vec<String>,
@@ -118,6 +120,7 @@ impl QuickOpen {
             open: false,
             input,
             mode: QuickMode::Files,
+            projects: false,
             targets: Vec::new(),
             labels: Vec::new(),
             details: Vec::new(),
@@ -129,6 +132,10 @@ impl QuickOpen {
             _sub: sub,
         }
     }
+}
+
+fn folder_name(d: &Path) -> String {
+    d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 fn label(root: Option<&Path>, p: &Path) -> String {
@@ -489,6 +496,7 @@ impl Workspace {
         self.quick.open = true;
         self.quick.selected = 0;
         self.quick.mode = QuickMode::Files;
+        self.quick.projects = false;
         self.quick.details.clear();
         let input = self.quick.input.clone();
         input.update(cx, |i, cx| {
@@ -594,38 +602,128 @@ impl Workspace {
         }
     }
 
-    /// ⌥⌘P: the projects open in other windows, then the folders opened
-    /// before; picking one brings up its window (or opens it).
+    /// ⌥⌘P: projects open in other windows, then saved projects (most
+    /// recently used first), folders opened before, and the Git
+    /// repositories under the saved base folders.
     pub fn open_project_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.import_vscode_projects_once(window, cx);
+        self.saved.borrow_mut().reload();
+        self.scan_git_projects(cx);
+        let items = self.project_items(cx);
+        let error = self.saved.borrow().error.clone();
+        self.open_quick_list(tr("切换到项目…", "Switch to project…"), items, window, cx);
+        self.quick.projects = true;
+        if let Some(e) = error {
+            self.notify_error(format!("{}{e}", tr("项目列表文件有错，先用上次的：", "The project list file has an error; using the last good one: ")), window, cx);
+        }
+    }
+
+    pub(super) fn quick_visible_rows(&self) -> Vec<(String, String)> {
+        self.quick.results.iter().map(|(i, _)| (self.quick.labels[*i].clone(), self.quick.details.get(*i).cloned().unwrap_or_default())).collect()
+    }
+
+    fn project_items(&self, cx: &Context<Self>) -> Vec<(String, String, QuickTarget)> {
+        use mojipad_core::file::canonical;
+        use mojipad_core::projects::{expand, tilde};
+        let home = dirs::home_dir();
+        let home = home.as_deref();
         let here = self.sidebar.root.clone();
         let me = cx.entity_id();
         let open: Vec<PathBuf> = crate::windows::workspaces(cx).iter().filter(|v| v.entity_id() != me).filter_map(|v| v.read(cx).folder()).collect();
-        let mut dirs: Vec<PathBuf> = open.clone();
-        for p in self.projects.borrow().paths() {
-            let p = mojipad_core::file::canonical(p);
-            if !dirs.contains(&p) && p.is_dir() {
-                dirs.push(p);
+        let history: Vec<PathBuf> = self.projects.borrow().paths().iter().map(|p| canonical(p)).collect();
+        let used = |p: &PathBuf| history.iter().position(|h| h == p).unwrap_or(usize::MAX);
+        let saved = self.saved.borrow();
+
+        // (name, path, tags, kind)
+        let mut rows: Vec<(String, PathBuf, Vec<String>, &str)> = Vec::new();
+        let mut seen: Vec<PathBuf> = here.iter().cloned().collect();
+        let mut named: Vec<(String, PathBuf, Vec<String>)> = saved
+            .list
+            .projects
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| (p.name.clone(), canonical(&expand(&p.root_path, home)), p.tags.clone()))
+            .filter(|(_, d, _)| d.is_dir())
+            .collect();
+        named.sort_by_key(|(n, d, _)| (used(d), n.to_lowercase()));
+        for (name, d, tags) in named {
+            if !seen.contains(&d) {
+                seen.push(d.clone());
+                rows.push((name, d, tags, ""));
             }
         }
-        let home = dirs::home_dir();
-        let items: Vec<(String, String, QuickTarget)> = dirs
-            .into_iter()
-            .filter(|d| Some(d) != here.as_ref())
-            .map(|d| {
-                let name = d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().into_owned());
-                let parent = d.parent().map(|p| match home.as_ref().and_then(|h| p.strip_prefix(h).ok()) {
-                    Some(rel) if rel.as_os_str().is_empty() => "~".to_string(),
-                    Some(rel) => format!("~/{}", rel.display()),
-                    None => p.display().to_string(),
-                });
-                let mut detail = parent.unwrap_or_default();
+        for d in history.iter().filter(|d| d.is_dir()) {
+            if !seen.contains(d) {
+                seen.push(d.clone());
+                rows.push((folder_name(d), d.clone(), Vec::new(), "recent"));
+            }
+        }
+        for d in &saved.git {
+            let d = canonical(d);
+            if !seen.contains(&d) {
+                seen.push(d.clone());
+                rows.push((folder_name(&d), d, Vec::new(), "git"));
+            }
+        }
+        // Open elsewhere: first.
+        rows.sort_by_key(|r| !open.contains(&r.1));
+        rows.into_iter()
+            .map(|(name, d, tags, kind)| {
+                let mut detail = tilde(&d, home);
+                for t in &tags {
+                    detail.push_str(&format!("  #{t}"));
+                }
                 if open.contains(&d) {
-                    detail = format!("{detail}  · {}", tr("已打开", "open"));
+                    detail.push_str(&format!("  · {}", tr("已打开", "open")));
+                } else if kind == "git" {
+                    detail.push_str("  · Git");
                 }
                 (name, detail, QuickTarget::Project(d))
             })
-            .collect();
-        self.open_quick_list(tr("切换到项目…", "Switch to project…"), items, window, cx);
+            .collect()
+    }
+
+    /// Look for repositories under the base folders (in the background,
+    /// at most every two minutes); the open switcher updates when done.
+    fn scan_git_projects(&mut self, cx: &mut Context<Self>) {
+        let (bases, depth) = {
+            let mut s = self.saved.borrow_mut();
+            let fresh = s.git_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(120));
+            if s.scanning || fresh {
+                return;
+            }
+            if s.list.git_base_folders.is_empty() {
+                s.git.clear();
+                return;
+            }
+            s.scanning = true;
+            let home = dirs::home_dir();
+            let bases: Vec<PathBuf> = s.list.git_base_folders.iter().map(|f| mojipad_core::projects::expand(f, home.as_deref())).collect();
+            (bases, s.list.git_max_depth)
+        };
+        let task = cx.background_executor().spawn(async move { mojipad_core::projects::scan_git(&bases, depth, &AtomicBool::new(false)) });
+        let saved = self.saved.clone();
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            {
+                let mut s = saved.borrow_mut();
+                s.git = found;
+                s.git_at = Some(std::time::Instant::now());
+                s.scanning = false;
+            }
+            let _ = this.update(cx, |w, cx| {
+                if w.quick.open && w.quick.projects {
+                    let items = w.project_items(cx);
+                    w.quick.labels = items.iter().map(|i| i.0.clone()).collect();
+                    w.quick.details = items.iter().map(|i| i.1.clone()).collect();
+                    w.quick.targets = items.into_iter().map(|i| i.2).collect();
+                    let selected = w.quick.selected;
+                    w.quick_filter(cx);
+                    w.quick.selected = selected.min(w.quick.results.len().saturating_sub(1));
+                }
+            });
+        })
+        .detach();
     }
 
     /// ⇧⌘P: every command, searchable, with its shortcut.
@@ -653,6 +751,7 @@ impl Workspace {
     ) {
         self.quick.open = true;
         self.quick.mode = QuickMode::List;
+        self.quick.projects = false;
         self.quick.loading = false;
         self.quick._task = None;
         self.quick.labels = items.iter().map(|i| i.0.clone()).collect();

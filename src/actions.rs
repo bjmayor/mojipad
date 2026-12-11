@@ -40,6 +40,9 @@ actions!(
         ToggleSidebar,
         QuickOpen,
         SwitchProject,
+        SaveProject,
+        EditProjects,
+        ImportProjects,
         GoToDef,
         FindReferences,
         ShowCallers,
@@ -330,6 +333,12 @@ fn menu_bar(recent: &[PathBuf]) -> Vec<Menu> {
             items
         })),
         MenuItem::action(tr("切换项目…", "Switch Project…"), SwitchProject),
+        MenuItem::submenu(Menu::new(tr("项目", "Projects")).items([
+            MenuItem::action(tr("存为项目…", "Save as Project…"), SaveProject),
+            MenuItem::action(tr("编辑项目列表", "Edit Project List"), EditProjects),
+            MenuItem::separator(),
+            MenuItem::action(tr("从 VS Code 导入项目", "Import Projects from VS Code"), ImportProjects),
+        ])),
         MenuItem::separator(),
         MenuItem::action(tr("保存", "Save"), SaveFile),
         MenuItem::action(tr("另存为…", "Save As…"), SaveFileAs),

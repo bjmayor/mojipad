@@ -1820,25 +1820,50 @@ async fn chat_box_takes_paste(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn switch_project(cx: &mut TestAppContext) {
     let dir = scratch("projects");
-    let (a, b) = (dir.join("alpha-site"), dir.join("beta-app"));
-    std::fs::create_dir_all(&a).unwrap();
-    std::fs::create_dir_all(&b).unwrap();
-    let (a, b) = (mojipad_core::file::canonical(&a), mojipad_core::file::canonical(&b));
+    let code = dir.join("code");
+    for p in ["alpha-site", "beta-app", "group/gamma/.git", "group/delta/.git", "vscode-api"] {
+        std::fs::create_dir_all(code.join(p)).unwrap();
+    }
+    let c = |p: &str| mojipad_core::file::canonical(&code.join(p));
+    let (a, b) = (c("alpha-site"), c("beta-app"));
     let (h, view) = open(cx, &dir.join("data"), vec![]).await;
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(a.clone(), window, cx))).unwrap();
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(b.clone(), window, cx))).unwrap();
     assert_eq!(cx.update(|cx| view.read(cx).folder()), Some(b.clone()));
 
+    // Save the open folder under a name; import a VS Code Project Manager list
+    // with a project and a Git base folder.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.save_project("Beta (work)", &b, window, cx))).unwrap();
+    let user = dir.join("vscode/User");
+    let store = user.join("globalStorage/alefragnani.project-manager");
+    std::fs::create_dir_all(&store).unwrap();
+    let api = c("vscode-api").to_string_lossy().replace('\\', "/");
+    std::fs::write(store.join("projects.json"), format!(r#"[{{"name":"go/api","rootPath":"{api}","paths":[],"tags":["work"],"enabled":true}}]"#)).unwrap();
+    let base = code.join("group").to_string_lossy().replace('\\', "\\\\");
+    std::fs::write(user.join("settings.json"), format!("{{ \"projectManager.git.baseFolders\": [\"{base}\"] }}")).unwrap();
+    let found = mojipad_core::projects::read_vscode("VS Code", &user).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.import_projects(&[found], true, window, cx))).unwrap();
+
     cx.update_window(h, |_, window, cx| window.press("secondary-alt-p", cx)).unwrap();
-    cx.run_until_parked();
+    let names = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).quick_rows()).into_iter().map(|r| r.0).collect::<Vec<_>>();
+    // Saved projects, then folders opened before, then repositories found (in the background).
+    assert!(wait_for(cx, |cx| names(cx).len() == 4), "{:?}", names(cx));
+    assert_eq!(names(cx), ["go/api", "alpha-site", "delta", "gamma"], "the current project isn't listed");
+    let rows = cx.update(|cx| view.read(cx).quick_rows());
+    assert!(rows[0].1.contains("#work"), "{rows:?}");
+    assert!(rows[2].1.ends_with("· Git"), "{rows:?}");
+
     cx.update_window(h, |_, window, cx| {
-        window.input("alph", cx);
+        window.input("gam", cx);
         window.press("enter", cx);
     })
     .unwrap();
-    assert_eq!(cx.update(|cx| view.read(cx).folder()), Some(a.clone()));
-    let saved = std::fs::read_to_string(dir.join("data/projects.json")).unwrap();
-    assert!(saved.contains("alpha-site") && saved.contains("beta-app"), "{saved}");
+    assert_eq!(cx.update(|cx| view.read(cx).folder()), Some(c("group/gamma")));
+    // Now Beta is a saved project that isn't open: listed by its name.
+    cx.update_window(h, |_, window, cx| window.press("secondary-alt-p", cx)).unwrap();
+    assert!(wait_for(cx, |cx| names(cx).contains(&"Beta (work)".to_string())), "{:?}", names(cx));
+    let saved = std::fs::read_to_string(dir.join("data/saved-projects.json")).unwrap();
+    assert!(saved.contains("\"Beta (work)\"") && saved.contains("\"go/api\"") && saved.contains("gitBaseFolders"), "{saved}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -22,6 +22,7 @@ pub mod recent;
 pub mod scm;
 pub mod terminal;
 pub mod pins;
+pub mod projects;
 pub mod servers;
 pub mod session;
 pub mod tree;

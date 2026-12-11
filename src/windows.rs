@@ -46,7 +46,61 @@ pub struct Shared {
     pub recent: Rc<RefCell<RecentFiles>>,
     /// Folders opened, most recent first (Switch Project).
     pub projects: Rc<RefCell<RecentFiles>>,
+    /// Saved projects and the Git repositories found for them.
+    pub saved: Rc<RefCell<SavedProjects>>,
     pub memory: Rc<RefCell<EncodingMemory>>,
+}
+
+/// The saved project list (Project Manager style), re-read when its file
+/// changes, and the repositories found under its Git base folders.
+pub struct SavedProjects {
+    pub file: PathBuf,
+    pub list: mojipad_core::projects::ProjectList,
+    /// The file couldn't be read (shown, the old list kept).
+    pub error: Option<String>,
+    stamp: Option<std::time::SystemTime>,
+    pub git: Vec<PathBuf>,
+    pub git_at: Option<std::time::Instant>,
+    pub scanning: bool,
+}
+
+impl SavedProjects {
+    fn new(file: PathBuf) -> Self {
+        let mut s = SavedProjects { file, list: Default::default(), error: None, stamp: None, git: Vec::new(), git_at: None, scanning: false };
+        s.reload();
+        s
+    }
+
+    /// Re-read the file if it changed (the user may edit it).
+    pub fn reload(&mut self) {
+        let stamp = std::fs::metadata(&self.file).and_then(|m| m.modified()).ok();
+        if stamp.is_some() && stamp == self.stamp {
+            return;
+        }
+        self.stamp = stamp;
+        match mojipad_core::projects::ProjectList::load(&self.file) {
+            Ok(l) => {
+                if l.git_base_folders != self.list.git_base_folders || l.git_max_depth != self.list.git_max_depth {
+                    self.git_at = None;
+                }
+                self.list = l;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        self.list.save(&self.file)?;
+        self.stamp = std::fs::metadata(&self.file).and_then(|m| m.modified()).ok();
+        self.git_at = None;
+        Ok(())
+    }
+
+    /// Whether the list was ever written (VS Code's is imported once).
+    pub fn exists(&self) -> bool {
+        self.file.exists()
+    }
 }
 
 struct Windows {
@@ -82,6 +136,7 @@ pub fn shared(data_dir: &Path, cx: &mut App) -> Shared {
     let s = Shared {
         recent: Rc::new(RefCell::new(recent)),
         projects: Rc::new(RefCell::new(projects)),
+        saved: Rc::new(RefCell::new(SavedProjects::new(data_dir.join("saved-projects.json")))),
         memory: Rc::new(RefCell::new(EncodingMemory::load(data_dir.join("encodings.json")))),
     };
     state.0.push((data_dir.to_path_buf(), s.clone()));

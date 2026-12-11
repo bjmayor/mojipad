@@ -207,9 +207,14 @@ provider than chat — DeepSeek's fill-in-the-middle API, or a local Ollama
 model (free, nothing leaves your computer). Off by default, since each
 suggestion is a request.
 
-**Switch project** (⌥⌘P, File → Switch Project, or click the project name
-above the file tree): the projects open in other windows and every folder
-you've opened, searchable; pick one and its window comes up (or it opens).
+**Projects** (⌥⌘P, File → Switch Project, or click the project name above
+the file tree), the way VS Code's Project Manager does them: save the open
+folder under a name (File → Projects → Save as Project…), edit the list as
+JSON with tags, and give Git base folders whose repositories all count as
+projects. The first ⌥⌘P imports Project Manager's list from VS Code, Cursor
+and the like. The switcher shows open projects, saved ones (most recently
+used first), folders opened before and the repositories found; pick one and
+its window comes up (or it opens).
 
 **Replace in folder**: Find in Folder (⇧⌘F) → Replace All; files keep their
 encoding (GBK stays GBK) and line endings, open files change in their

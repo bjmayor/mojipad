@@ -1,6 +1,15 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.13.1 / 新功能 — projects, the Project Manager way
+
+- **Saved projects**: File → Projects → Save as Project… names the open folder; Edit Project List opens the list (VS Code Project Manager's fields: name, rootPath, tags, enabled). Git base folders: every repository under them is a project too.
+  保存项目：「文件 → 项目 → 存为项目…」给当前文件夹起名；「编辑项目列表」直接改 JSON（字段和 VS Code Project Manager 一样：name、rootPath、tags、enabled）。Git 根目录下的每个仓库也自动算作项目。
+- **Import from VS Code**: the first ⌥⌘P imports Project Manager's projects and Git base folders from VS Code, Cursor, Insiders …; again any time from File → Projects. VS Code's files are only read.
+  从 VS Code 导入：第一次按 ⌥⌘P 自动导入 VS Code、Cursor、Insiders 等的 Project Manager 项目和 Git 根目录；之后可随时从「文件 → 项目」再导入。只读，不改 VS Code 的文件。
+- **Switch Project** lists open projects, saved projects (most recently used first, with #tags), folders opened before, then repositories found.
+  切换项目依次列出：已打开的项目、保存的项目（最近用过的在前，显示 #标签）、打开过的文件夹、自动找到的仓库。
+
 ### What's new in 0.13 / 新功能 — huge files, pictures in AI chat, quick project switching
 
 - **Large files**: files over 64 MB open in a read-only large-file view — a 1 GB log in milliseconds with about 2 MB of memory. Find (regex, case), go to line, select and copy lines, **Follow** a log that keeps growing; any ASCII-compatible encoding (GBK too). Open in Editor for full editing up to 1 GB.

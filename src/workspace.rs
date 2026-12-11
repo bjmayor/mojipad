@@ -32,6 +32,7 @@ use crate::actions::*;
 mod ai;
 mod appearance;
 mod bigview;
+mod projects;
 mod chat;
 mod code;
 pub use chat::{Item as ChatItem, ToolState as ChatToolState};
@@ -306,6 +307,7 @@ pub struct Workspace {
     memory: Rc<RefCell<EncodingMemory>>,
     recent: Rc<RefCell<RecentFiles>>,
     projects: Rc<RefCell<RecentFiles>>,
+    saved: Rc<RefCell<crate::windows::SavedProjects>>,
     /// The settings as last saved or received, to notice changes.
     settings_json: String,
     /// This window was closed: its session folder is gone, don't write it.
@@ -499,6 +501,7 @@ impl Workspace {
             memory: shared.memory,
             recent: shared.recent,
             projects: shared.projects,
+            saved: shared.saved,
             settings_json,
             closed: false,
             rendered_once: false,
@@ -2455,6 +2458,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &QuickOpen, w, cx| this.open_quick_open(w, cx)))
             .on_action(cx.listener(|this, _: &SwitchProject, w, cx| this.open_project_switcher(w, cx)))
+            .on_action(cx.listener(|this, _: &SaveProject, w, cx| this.save_project_dialog(w, cx)))
+            .on_action(cx.listener(|this, _: &EditProjects, w, cx| this.edit_projects(w, cx)))
+            .on_action(cx.listener(|this, _: &ImportProjects, w, cx| this.import_vscode_projects(w, cx)))
             .on_action(cx.listener(|this, _: &GoToDef, w, cx| this.go_to_definition(w, cx)))
             .on_action(cx.listener(|this, _: &FindReferences, w, cx| this.find_references(w, cx)))
             .on_action(cx.listener(|this, _: &ShowCallers, w, cx| this.show_callers(w, cx)))
