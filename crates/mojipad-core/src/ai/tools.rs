@@ -358,10 +358,15 @@ pub fn run_command(root: &Path, cmd: &str, max_secs: u64, cancel: &AtomicBool) -
     }
     let mut child = c.spawn().map_err(|e| e.to_string())?;
     let mut out = child.stdout.take().ok_or("no output")?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out.read_to_end(&mut buf);
-        buf
+    // Output in pieces, so a stopped command's leftovers can't hold us up.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 64 << 10];
+        while let Ok(n) = out.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
     });
     let start = std::time::Instant::now();
     let mut timed_out = false;
@@ -375,7 +380,10 @@ pub fn run_command(root: &Path, cmd: &str, max_secs: u64, cancel: &AtomicBool) -
             #[cfg(unix)]
             {
                 // The whole group: the shell and what it started.
-                let _ = Command::new("kill").arg("-TERM").arg(format!("-{}", child.id())).status();
+                let group = format!("-{}", child.id());
+                let _ = Command::new("kill").args(["-s", "TERM", "--", &group]).stderr(Stdio::null()).status();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let _ = Command::new("kill").args(["-s", "KILL", "--", &group]).stderr(Stdio::null()).status();
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -383,7 +391,17 @@ pub fn run_command(root: &Path, cmd: &str, max_secs: u64, cancel: &AtomicBool) -
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
-    let bytes = reader.join().unwrap_or_default();
+    // What's left: until the pipe closes, or briefly when stopped.
+    let mut bytes = Vec::new();
+    let patience = std::time::Duration::from_secs(if status.is_some() { 30 } else { 2 });
+    let until = std::time::Instant::now() + patience;
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(b) => bytes.extend_from_slice(&b),
+            Err(_) => break,
+        }
+    }
     let text = crate::encoding::decode_auto(&bytes, None).text;
     Ok(CmdResult { code: status.and_then(|s| s.code()), output: keep_ends(&text), timed_out })
 }
@@ -446,7 +464,7 @@ mod tests {
         if cfg!(unix) {
             assert!(r.output.contains("oops"), "stderr too: {}", r.output);
             let t0 = std::time::Instant::now();
-            let r = run_command(&root, "sleep 30", 1, &never).unwrap();
+            let r = run_command(&root, "sleep 30 & sleep 30\necho never", 1, &never).unwrap();
             assert!(r.timed_out && r.code.is_none() && t0.elapsed().as_secs() < 10);
         }
         let long = "x".repeat(50_000);
