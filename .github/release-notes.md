@@ -1,6 +1,13 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### 0.16.1
+
+- Fix: the large-file view's Open in Editor stays in reach (Replace All and Edit Selected Lines moved to the second row).
+  修复：大文件视图的「在编辑器中打开」不再被挤出窗口（「全部替换」「编辑选中行」移到第二行）。
+- Fix: stopping a command the AI ran also stops what it started (Linux).
+  修复：停止 AI 运行的命令时，它启动的子进程也会一起停止（Linux）。
+
 ### What's new in 0.16 / 新功能 — data files, big-file edits, an AI that checks its work
 
 - **Data files**: SQLite databases as tables with read-only SQL; Parquet rows and schema; JSON as a tree filtered with jq; Jupyter notebooks with their outputs.
