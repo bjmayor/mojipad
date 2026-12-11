@@ -1,6 +1,19 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.13 / 新功能 — huge files, pictures in AI chat, quick project switching
+
+- **Large files**: files over 64 MB open in a read-only large-file view — a 1 GB log in milliseconds with about 2 MB of memory. Find (regex, case), go to line, select and copy lines, **Follow** a log that keeps growing; any ASCII-compatible encoding (GBK too). Open in Editor for full editing up to 1 GB.
+  大文件：超过 64MB 的文件用只读大文件视图打开——1GB 日志几毫秒打开、只占约 2MB 内存。支持查找（正则、区分大小写）、跳到行、按行选择复制、「跟随末尾」看实时增长的日志；GBK 等编码都行。需要编辑时点「在编辑器中打开」（1GB 以内）。
+- **Pictures in AI chat**: paste a screenshot, a copied image or picture files into the chat box and ask about them (models that read pictures, e.g. Claude, MiniMax). Each reply has a Copy button.
+  AI 对话支持图片：截图、复制的图片或图片文件直接粘贴进输入框一起问（需要能看图的模型，比如 Claude、MiniMax）。每条回答都有「复制」按钮。
+- **Switch Project** (⌥⌘P, File → Switch Project, or click the project name above the file tree): open projects and every folder you've opened, searchable.
+  切换项目（⌥⌘P、「文件 → 切换项目」或点文件树上方的项目名）：开着的项目和打开过的所有文件夹，输入几个字就能切过去。
+- **Faster AI completion**: typing along with a suggestion keeps it without a new request; suggestions can use their own provider and model — DeepSeek's fill-in-the-middle API or a local **Ollama** model (free, no key, nothing leaves your computer); MiniMax uses its high-speed model; multi-line suggestions get the right indentation.
+  AI 补全更快：照着建议打字，建议跟着走、不再发请求；补全可单独选服务商和模型——DeepSeek 专门的补全接口，或本机 **Ollama**（免费、不要 Key、代码不出电脑）；MiniMax 默认用高速模型；多行建议的缩进修正。
+- Fixes: dimmed line numbers (except the current line) in every theme; no more false "repair garbled text" banner on documents that merely quote mojibake; language servers no longer receive older text from delayed inlay-hint requests.
+  修复：所有主题的行号变暗（当前行除外）；只是引用了乱码例子的文档不再误报「修复乱码」；延迟的内联提示请求不再把旧文本发给语言服务器。
+
 ### What's new in 0.12 / 新功能 — an AI that works on your project, on your own key
 
 - **AI Chat** (⌃⌘I): ask about the whole project; the model lists, searches and reads files itself, and every change it wants to make opens side by side for you to Accept or Reject. DeepSeek, MiniMax, Claude or any OpenAI / Anthropic-style service.

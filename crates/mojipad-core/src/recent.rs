@@ -8,14 +8,25 @@ const MAX_ENTRIES: usize = 20;
 pub struct RecentFiles {
     file: PathBuf,
     paths: Vec<PathBuf>,
+    limit: usize,
 }
 
 impl RecentFiles {
     /// Load from `file` (a JSON list); a missing or broken file is empty.
     pub fn load(file: impl Into<PathBuf>) -> Self {
+        Self::load_keeping(file, MAX_ENTRIES)
+    }
+
+    /// Like `load`, keeping at most `limit` entries.
+    pub fn load_keeping(file: impl Into<PathBuf>, limit: usize) -> Self {
         let file = file.into();
         let paths = fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { file, paths }
+        Self { file, paths, limit }
+    }
+
+    /// Whether the list has never been saved.
+    pub fn is_new(&self) -> bool {
+        !self.file.exists()
     }
 
     pub fn paths(&self) -> &[PathBuf] {
@@ -29,7 +40,7 @@ impl RecentFiles {
         }
         self.paths.retain(|p| p != path);
         self.paths.insert(0, path.to_path_buf());
-        self.paths.truncate(MAX_ENTRIES);
+        self.paths.truncate(self.limit);
         self.save();
         true
     }

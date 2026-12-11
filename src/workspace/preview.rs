@@ -93,6 +93,32 @@ impl Workspace {
     /// Screenshots (`MOJIPAD_DEBUG_VIEW`): "split" or "preview" for the active tab.
     #[cfg(debug_assertions)]
     pub(super) fn debug_view(&mut self, what: &str, cx: &mut Context<Self>) {
+        if let Some(q) = what.strip_prefix("big-find:")
+            && let Some(id) = self.active_big()
+        {
+            self.big_search_for(id, q.to_string(), cx);
+            return;
+        }
+        // "chat-pics:<file>,<file>": the chat with these pictures attached.
+        if let Some(files) = what.strip_prefix("chat-pics:") {
+            self.chat.open = true;
+            for f in files.split(',') {
+                if let Ok(p) = std::fs::read(f).map_err(|e| e.to_string()).and_then(|b| mojipad_core::ai::image::prepare(&b)) {
+                    self.chat_attach(p);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if what == "projects" {
+            if let Some(window) = cx.windows().first().copied() {
+                let this = cx.entity();
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| this.update(cx, |w, cx| w.open_project_switcher(window, cx)));
+                });
+            }
+            return;
+        }
         if what == "timeline" || what == "problems" {
             self.sidebar.view = if what == "timeline" { super::sidebar::SideView::Timeline } else { super::sidebar::SideView::Problems };
             cx.notify();

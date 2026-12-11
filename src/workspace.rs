@@ -31,6 +31,7 @@ use crate::actions::*;
 
 mod ai;
 mod appearance;
+mod bigview;
 mod chat;
 mod code;
 pub use chat::{Item as ChatItem, ToolState as ChatToolState};
@@ -60,7 +61,8 @@ use crate::i18n::{LOCALE, tr};
 
 /// Files above this size open without syntax highlighting.
 const HIGHLIGHT_MAX_BYTES: usize = 8 << 20;
-/// Until the large-file engine lands (M2), refuse files above this size.
+/// The editor takes files up to this size (bigger ones open only in the
+/// large-file view).
 const MAX_FILE_BYTES: u64 = 1 << 30;
 const DEFAULT_FONT_SIZE: f32 = 14.0;
 
@@ -303,6 +305,7 @@ pub struct Workspace {
     /// Encodings the user picked by hand, per file.
     memory: Rc<RefCell<EncodingMemory>>,
     recent: Rc<RefCell<RecentFiles>>,
+    projects: Rc<RefCell<RecentFiles>>,
     /// The settings as last saved or received, to notice changes.
     settings_json: String,
     /// This window was closed: its session folder is gone, don't write it.
@@ -495,6 +498,7 @@ impl Workspace {
             store,
             memory: shared.memory,
             recent: shared.recent,
+            projects: shared.projects,
             settings_json,
             closed: false,
             rendered_once: false,
@@ -818,14 +822,18 @@ impl Workspace {
             }
             return;
         }
-        if let Ok(m) = std::fs::metadata(&path)
-            && m.len() > MAX_FILE_BYTES
-        {
-            self.notify_error(
-                tr("文件超过 1GB，暂不支持（大文件模式开发中）。", "Files over 1 GB aren't supported yet."),
-                window,
-                cx,
-            );
+        self.open_path_with(path, false, window, cx);
+    }
+
+    /// Open a file; big ones in the large-file view unless `editor`.
+    fn open_path_with(&mut self, path: PathBuf, editor: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+        if len > bigview::BIG_FILE_BYTES && !editor {
+            self.open_big(path, 0, window, cx);
+            return;
+        }
+        if len > MAX_FILE_BYTES {
+            self.notify_error(tr("超过 1 GB 的文件只能用大文件查看方式打开。", "Files over 1 GB open only in the large-file view."), window, cx);
             return;
         }
         let remembered = self.memory.borrow().get(&path);
@@ -1347,6 +1355,10 @@ impl Workspace {
                 }
             } else {
                 let Some(path) = t.path.clone() else { continue };
+                if std::fs::metadata(&path).is_ok_and(|m| m.len() > bigview::BIG_FILE_BYTES) {
+                    self.open_big(path, t.cursor.0 as u64, window, cx);
+                    continue;
+                }
                 let remembered = self.memory.borrow().get(&path);
                 let loaded = file::load_preferring(&path, tld(), remembered);
                 let Ok(l) = loaded else { continue };
@@ -1363,6 +1375,21 @@ impl Workspace {
         let mut tabs = Vec::new();
         let mut buffers = Vec::new();
         for d in &mut self.docs {
+            // Large files come back in their view, at the same place.
+            if let Some(folder::Panel::Big(v)) = &d.panel {
+                tabs.push(SessionTab {
+                    id: d.id,
+                    path: Some(v.file.path.clone()),
+                    encoding: v.file.encoding.name().to_string(),
+                    bom: false,
+                    line_ending: "LF".into(),
+                    dirty: false,
+                    cursor: (v.top().min(u32::MAX as u64) as u32, 0),
+                    disk_len: None,
+                    disk_mtime_ms: None,
+                });
+                continue;
+            }
             let ed = d.editor.read(cx);
             if d.compare.is_some() || d.panel.is_some() || (d.path.is_none() && !d.dirty && ed.text().len() == 0) {
                 continue;
@@ -1561,6 +1588,7 @@ impl Workspace {
         let d = &self.docs[oix];
         let font_size = px(self.settings.font_size);
         let editor = Editor::new(&d.editor)
+            .gutter_style(gutter_style(cx))
             .bordered(false)
             .p_0()
             .h(relative(1.))
@@ -1612,6 +1640,25 @@ impl Workspace {
     }
 
     fn open_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_big() {
+            let input = self.go_to_line.clone();
+            input.update(cx, |st, cx| {
+                st.set_value("", window, cx);
+                st.set_placeholder(tr("行号", "Line number"), window, cx);
+            });
+            let ws = cx.entity().downgrade();
+            window.open_dialog(cx, move |dialog, window, cx| {
+                input.update(cx, |st, cx| st.focus(window, cx));
+                let (input2, ws) = (input.clone(), ws.clone());
+                dialog.title(tr("跳转到行", "Go to Line")).child(Input::new(&input)).on_ok(move |_, _, cx| {
+                    let q = input2.read(cx).value().replace([',', ' '], "");
+                    let Ok(line) = q.trim().parse::<u64>() else { return false };
+                    let _ = ws.update(cx, |w, cx| w.big_go_to(id, line, cx));
+                    true
+                })
+            });
+            return;
+        }
         let Some(doc) = self.docs.get(self.active) else { return };
         let editor = doc.editor.clone();
         let input = self.go_to_line.clone();
@@ -2294,6 +2341,7 @@ impl Render for Workspace {
         let status = self.render_status(doc, window, cx);
         let menu_state = doc.editor.clone();
         let editor = Editor::new(&doc.editor)
+            .gutter_style(gutter_style(cx))
             .context_menu(move |menu, _, cx| editor_menu(menu, &menu_state, cx))
             .bordered(false)
             .p_0()
@@ -2406,6 +2454,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CloseFolder, w, cx| this.close_folder(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &QuickOpen, w, cx| this.open_quick_open(w, cx)))
+            .on_action(cx.listener(|this, _: &SwitchProject, w, cx| this.open_project_switcher(w, cx)))
             .on_action(cx.listener(|this, _: &GoToDef, w, cx| this.go_to_definition(w, cx)))
             .on_action(cx.listener(|this, _: &FindReferences, w, cx| this.find_references(w, cx)))
             .on_action(cx.listener(|this, _: &ShowCallers, w, cx| this.show_callers(w, cx)))
@@ -2491,4 +2540,22 @@ impl Render for Workspace {
             .child(status)
             .children(quick)
     }
+}
+
+/// Line numbers dimmer than the code, the current one as bright. (The
+/// editor would use the UI's muted text, nearly as bright as the code in
+/// dark themes; gpui-kit 0.13 drops the themes' `editor.line_number`.)
+pub(crate) fn gutter_style(cx: &App) -> gpui_kit::component::input::GutterStyle {
+    let (dim, active) = line_number_colors(cx);
+    gpui_kit::component::input::GutterStyle::default().with_line_number_color(dim).with_active_line_number_color(active)
+}
+
+/// (Other lines', current line's) number colors.
+pub(crate) fn line_number_colors(cx: &App) -> (Hsla, Hsla) {
+    let theme = cx.theme();
+    let style = &theme.highlight_theme.style;
+    let bg = style.editor_background.unwrap_or(theme.background);
+    let fg = style.editor_foreground.unwrap_or(theme.foreground);
+    let dim = style.editor_line_number.unwrap_or_else(|| bg.blend(theme.muted_foreground.opacity(0.6)));
+    (dim, style.editor_active_line_number.unwrap_or(fg))
 }

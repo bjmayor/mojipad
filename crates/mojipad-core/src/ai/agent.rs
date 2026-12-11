@@ -31,6 +31,22 @@ impl Msg {
         Msg { role: Role::User, blocks: vec![json!({ "type": "text", "text": text })] }
     }
 
+    /// A user message with pictures (shown to the model before the text).
+    pub fn user_with(text: &str, pictures: &[super::image::Picture]) -> Msg {
+        let mut blocks: Vec<Value> = pictures
+            .iter()
+            .map(|p| json!({ "type": "image", "source": { "type": "base64", "media_type": p.mime, "data": p.base64() } }))
+            .collect();
+        if !text.is_empty() || blocks.is_empty() {
+            blocks.push(json!({ "type": "text", "text": text }));
+        }
+        Msg { role: Role::User, blocks }
+    }
+
+    pub fn has_pictures(&self) -> bool {
+        self.blocks.iter().any(|b| b["type"] == "image")
+    }
+
     /// The answers to a turn's tool calls: (tool_use id, result, is_error).
     pub fn tool_results(results: &[(String, String, bool)]) -> Msg {
         Msg {
@@ -124,14 +140,27 @@ fn openai_messages(m: &Msg, deepseek: bool) -> Vec<Value> {
         Role::User => {
             let mut out = Vec::new();
             let mut text = String::new();
+            let mut pictures = Vec::new();
             for b in &m.blocks {
                 match b["type"].as_str() {
                     Some("text") => text.push_str(b["text"].as_str().unwrap_or("")),
+                    Some("image") => {
+                        let s = &b["source"];
+                        let url = format!("data:{};base64,{}", s["media_type"].as_str().unwrap_or("image/png"), s["data"].as_str().unwrap_or(""));
+                        pictures.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+                    }
                     Some("tool_result") => out.push(json!({ "role": "tool", "tool_call_id": b["tool_use_id"], "content": b["content"] })),
                     _ => {}
                 }
             }
-            if !text.is_empty() {
+            if !pictures.is_empty() {
+                let mut parts = Vec::new();
+                if !text.is_empty() {
+                    parts.push(json!({ "type": "text", "text": text }));
+                }
+                parts.extend(pictures);
+                out.push(json!({ "role": "user", "content": parts }));
+            } else if !text.is_empty() {
                 out.push(json!({ "role": "user", "content": text }));
             }
             out
@@ -399,6 +428,21 @@ mod tests {
             seen
         });
         (base, h)
+    }
+
+    #[test]
+    fn pictures_in_both_formats() {
+        let pic = crate::ai::image::Picture { mime: "image/png", bytes: vec![1, 2, 3], width: 1, height: 1 };
+        let m = Msg::user_with("what is this?", std::slice::from_ref(&pic));
+        assert!(m.has_pictures() && !Msg::user("x").has_pictures());
+        let (_, _, a) = body(&ep(Format::Anthropic, "https://api.anthropic.com"), "s", std::slice::from_ref(&m), &[]);
+        let a: Value = serde_json::from_str(&a).unwrap();
+        assert_eq!(a["messages"][0]["content"][0], json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AQID" } }));
+        assert_eq!(a["messages"][0]["content"][1]["text"], "what is this?");
+        let (_, _, o) = body(&ep(Format::OpenAi, "https://x.y"), "s", &[m, Msg::user_with("", &[pic])], &[]);
+        let o: Value = serde_json::from_str(&o).unwrap();
+        assert_eq!(o["messages"][1]["content"], json!([{ "type": "text", "text": "what is this?" }, { "type": "image_url", "image_url": { "url": "data:image/png;base64,AQID" } }]));
+        assert_eq!(o["messages"][2]["content"], json!([{ "type": "image_url", "image_url": { "url": "data:image/png;base64,AQID" } }]));
     }
 
     #[test]

@@ -15,8 +15,10 @@ use gpui_kit::component::{
     text::TextView,
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mojipad_core::ai::agent::{self, Event, Msg, Stop};
+use mojipad_core::ai::image::{self as picture, Picture};
 use mojipad_core::ai::tools;
 use serde_json::Value;
 
@@ -36,6 +38,8 @@ pub enum ToolState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     User(String),
+    /// Pictures the user sent (before their text).
+    Pictures(Vec<Arc<gpui_kit::Image>>),
     Assistant(String),
     Thinking(String),
     Tool { label: String, state: ToolState },
@@ -54,12 +58,14 @@ pub(super) struct Chat {
     cancel: Arc<AtomicBool>,
     task: Option<Task<()>>,
     scroll: ScrollHandle,
+    /// Pasted pictures waiting to be sent, with their thumbnails.
+    pictures: Vec<(Picture, Arc<gpui_kit::Image>)>,
 }
 
 impl Chat {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
-        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 10).placeholder(tr("问问这个项目…（回车发送，⇧回车换行）", "Ask about this project… (Enter sends, ⇧Enter for a new line)")));
-        Chat { open: false, input, items: Vec::new(), msgs: Vec::new(), busy: false, status: None, cancel: Arc::default(), task: None, scroll: ScrollHandle::new() }
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 10).placeholder(tr("问问这个项目…（回车发送，⇧回车换行，可粘贴截图）", "Ask about this project… (Enter sends, ⇧Enter for a new line; paste screenshots too)")));
+        Chat { open: false, input, items: Vec::new(), msgs: Vec::new(), busy: false, status: None, cancel: Arc::default(), task: None, scroll: ScrollHandle::new(), pictures: Vec::new() }
     }
 }
 
@@ -122,6 +128,7 @@ impl Workspace {
         self.chat_stop(cx);
         self.chat.items.clear();
         self.chat.msgs.clear();
+        self.chat.pictures.clear();
         cx.notify();
     }
 
@@ -164,17 +171,78 @@ impl Workspace {
         true
     }
 
+    /// A paste into the chat box: pictures (an image, or picture files
+    /// copied in the Finder) are attached; anything else pastes as text.
+    pub fn chat_paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let mut raw: Vec<Vec<u8>> = Vec::new();
+        for e in item.entries() {
+            match e {
+                ClipboardEntry::Image(img) => raw.push(img.bytes.clone()),
+                ClipboardEntry::ExternalPaths(paths) => {
+                    for p in paths.paths() {
+                        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        if picture::is_picture_name(&name)
+                            && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= picture::MAX_FILE)
+                            && let Ok(b) = std::fs::read(p)
+                        {
+                            raw.push(b);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if raw.is_empty() {
+            return false;
+        }
+        let task = cx.background_executor().spawn(async move { raw.iter().map(|b| picture::prepare(b)).collect::<Vec<_>>() });
+        cx.spawn(async move |this, cx| {
+            let done = task.await;
+            let _ = this.update(cx, |w, cx| {
+                for r in done {
+                    match r {
+                        Ok(p) => w.chat_attach(p),
+                        Err(e) => w.chat.items.push(Item::Error(format!("{}{e}", tr("这张图片打不开：", "Couldn't read that picture: ")))),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    pub(super) fn chat_attach(&mut self, p: Picture) {
+        let format = if p.mime == "image/png" { ImageFormat::Png } else { ImageFormat::Jpeg };
+        let thumb = Arc::new(gpui_kit::Image::from_bytes(format, p.bytes.clone()));
+        self.chat.pictures.push((p, thumb));
+    }
+
     pub fn chat_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.chat.input.read(cx).value().trim().to_string();
-        if text.is_empty() || self.chat.busy {
+        if (text.is_empty() && self.chat.pictures.is_empty()) || self.chat.busy {
             return;
         }
         let Some(ep) = self.ai_endpoint(window, cx) else { return };
+        if !self.chat.pictures.is_empty() && ep.base_url.contains("deepseek.com") {
+            self.chat.items.push(Item::Error(
+                tr("DeepSeek 看不了图片。要问图片，请在 设置 → AI 里换成能看图的模型（比如 Claude），或者先把图片移除。", "DeepSeek can't read pictures. To ask about one, switch to a model that can (Claude, for example) in Settings → AI, or remove the picture.").into(),
+            ));
+            cx.notify();
+            return;
+        }
         let root = self.chat_root();
         let full = format!("{}{text}", self.chat_context(cx));
         self.chat.input.update(cx, |i, cx| i.set_value("", window, cx));
-        self.chat.items.push(Item::User(text));
-        self.chat.msgs.push(Msg::user(&full));
+        let pictures = std::mem::take(&mut self.chat.pictures);
+        if !pictures.is_empty() {
+            self.chat.items.push(Item::Pictures(pictures.iter().map(|p| p.1.clone()).collect()));
+        }
+        if !text.is_empty() {
+            self.chat.items.push(Item::User(text));
+        }
+        let pics: Vec<Picture> = pictures.into_iter().map(|p| p.0).collect();
+        self.chat.msgs.push(Msg::user_with(&full, &pics));
         self.chat.busy = true;
         self.chat.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.chat.cancel.clone();
@@ -197,7 +265,11 @@ impl Workspace {
                     Ok(r) => r,
                     Err(f) => {
                         let _ = this.update(cx, |w, cx| {
-                            w.chat.items.push(Item::Error(super::ai::failure_text(&f, &w.ai_provider_name())));
+                            let mut e = super::ai::failure_text(&f, &w.ai_provider_name());
+                            if f.status == 400 && w.chat.msgs.iter().any(Msg::has_pictures) {
+                                e.push_str(tr("\n这个模型可能看不了图片：试试 Claude 这类能看图的模型，或点「新对话」不带图片重问。", "\nThis model may not read pictures: try one that does (Claude, for example), or start a New chat without them."));
+                            }
+                            w.chat.items.push(Item::Error(e));
                             w.chat_done(cx);
                         });
                         return;
@@ -325,8 +397,32 @@ impl Workspace {
         }
         for (i, item) in self.chat.items.iter().enumerate() {
             let el = match item {
+                Item::Pictures(pics) => h_flex()
+                    .self_end()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_1()
+                    .children(pics.iter().map(|p| img(p.clone()).max_w(px(160.)).max_h(px(120.)).rounded(px(6.))))
+                    .into_any_element(),
                 Item::User(t) => div().self_end().max_w(relative(0.9)).px_2().py_1().rounded(px(8.)).bg(theme.accent).text_sm().child(t.clone()).into_any_element(),
-                Item::Assistant(t) => div().w_full().text_sm().child(TextView::markdown(("chat-md", i), t.clone()).selectable(true)).into_any_element(),
+                Item::Assistant(t) => {
+                    let copy = t.clone();
+                    v_flex()
+                        .w_full()
+                        .text_sm()
+                        .child(TextView::markdown(("chat-md", i), t.clone()).selectable(true))
+                        .child(
+                            h_flex().justify_end().child(
+                                Button::new(("chat-copy", i))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(gpui_kit::component::IconName::Copy)
+                                    .tooltip(tr("复制回答（Markdown）", "Copy reply (Markdown)"))
+                                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+                            ),
+                        )
+                        .into_any_element()
+                }
                 Item::Thinking(t) => {
                     let n = t.chars().count();
                     div().text_xs().text_color(theme.muted_foreground).italic().child(if crate::i18n::is_zh() { format!("思考了 {n} 字") } else { format!("Thought ({n} characters)") }).into_any_element()
@@ -368,7 +464,27 @@ impl Workspace {
             .gap_1()
             .border_t_1()
             .border_color(theme.border)
-            .child(Textarea::new(&self.chat.input).text_sm())
+            .when(!self.chat.pictures.is_empty(), |d| {
+                d.child(h_flex().flex_wrap().gap_1().children(self.chat.pictures.iter().enumerate().map(|(i, (_, thumb))| {
+                    div()
+                        .relative()
+                        .child(img(thumb.clone()).h(px(56.)).max_w(px(96.)).rounded(px(4.)).border_1().border_color(theme.border))
+                        .child(
+                            div().absolute().top(px(-4.)).right(px(-4.)).child(
+                                Button::new(("chat-unattach", i)).xsmall().icon(gpui_kit::component::IconName::Close).rounded(px(8.)).on_click(cx.listener(move |this, _, _, cx| {
+                                    if i < this.chat.pictures.len() {
+                                        this.chat.pictures.remove(i);
+                                    }
+                                    cx.notify();
+                                })),
+                            ),
+                        )
+                })))
+            })
+            .child({
+                let ws = cx.entity().downgrade();
+                Textarea::new(&self.chat.input).text_sm().on_paste(move |item, _, cx| ws.update(cx, |w, cx| w.chat_paste(item, cx)).unwrap_or(false))
+            })
             .child(
                 h_flex()
                     .justify_end()
@@ -395,6 +511,14 @@ impl Workspace {
 
     pub fn chat_items(&self) -> Vec<Item> {
         self.chat.items.clone()
+    }
+
+    pub fn chat_pictures(&self) -> usize {
+        self.chat.pictures.len()
+    }
+
+    pub fn chat_draft(&self, cx: &App) -> String {
+        self.chat.input.read(cx).value().to_string()
     }
 
     pub fn chat_busy(&self) -> bool {

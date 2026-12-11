@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod appearance;
+pub mod bigfile;
 pub mod code;
 pub mod declared;
 pub mod diagram;

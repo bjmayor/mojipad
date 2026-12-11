@@ -158,11 +158,22 @@ pub fn find_repair(text: &str) -> Option<Repair> {
     for (read_as, really) in PAIRS {
         let mut gain = 0.0;
         let mut example = None;
+        // Non-ASCII characters in lines this pair repairs, of all of them.
+        let (mut garbled_chars, mut all_chars) = (0, 0);
         for line in &garbled {
+            let n = line.chars().filter(|c| !c.is_ascii()).count();
+            all_chars += n;
             if let Some(fixed) = repair_line(line, read_as, really, Bar::Detect) {
                 gain += naturalness(&fixed) - naturalness(line);
+                garbled_chars += n;
                 example.get_or_insert_with(|| (line.to_string(), fixed));
             }
+        }
+        // A word or two that look garbled among plenty of intact text is an
+        // example quoted in a document about mojibake, not a wrong
+        // conversion (a garbled sentence pasted in still counts).
+        if garbled_chars * 10 < all_chars {
+            continue;
         }
         if let Some((before, after)) = example
             && best.as_ref().is_none_or(|(g, _)| gain > *g)
@@ -297,5 +308,20 @@ mod tests {
         assert_eq!(garbled, "锟斤拷");
         assert!(has_lost_text(&format!("标题：{garbled}{garbled}")));
         assert!(!has_lost_text("正常的文字"));
+    }
+}
+
+#[cfg(test)]
+mod docs_tests {
+    /// Text that shows mojibake as an example (our README) isn't mojibake.
+    #[test]
+    fn docs_about_mojibake_are_left_alone() {
+        for f in ["../../README.md", "../../README.zh-CN.md"] {
+            let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(f)).unwrap();
+            let r = super::find_repair(&text);
+            assert!(r.is_none(), "{f}: {:?}", r.map(|r| (r.read_as.name(), r.really.name(), r.before, r.after)));
+        }
+        let r = super::find_repair("- \"cafÃ©\" — UTF-8 read as Latin-1.\n").unwrap();
+        assert_eq!(r.after, "- \"café\" — UTF-8 read as Latin-1.");
     }
 }

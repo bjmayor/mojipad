@@ -39,6 +39,7 @@ actions!(
         CloseFolder,
         ToggleSidebar,
         QuickOpen,
+        SwitchProject,
         GoToDef,
         FindReferences,
         ShowCallers,
@@ -147,6 +148,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(k!("o"), OpenFile, None),
         KeyBinding::new(k!("shift-o"), OpenFolder, None),
         KeyBinding::new(k!("p"), QuickOpen, None),
+        KeyBinding::new(k!("alt-p"), SwitchProject, None),
+        KeyBinding::new(k!("alt-p"), SwitchProject, Some("Input")),
         KeyBinding::new(k!("shift-p"), CommandPalette, None),
         KeyBinding::new(k!("\\"), SplitEditor, None),
         KeyBinding::new(k!("\\"), SplitEditor, Some("Input")),
@@ -326,6 +329,7 @@ fn menu_bar(recent: &[PathBuf]) -> Vec<Menu> {
             items.push(MenuItem::action(tr("清除列表", "Clear Menu"), ClearRecent));
             items
         })),
+        MenuItem::action(tr("切换项目…", "Switch Project…"), SwitchProject),
         MenuItem::separator(),
         MenuItem::action(tr("保存", "Save"), SaveFile),
         MenuItem::action(tr("另存为…", "Save As…"), SaveFileAs),

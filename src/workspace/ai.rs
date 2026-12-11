@@ -165,11 +165,10 @@ impl Workspace {
         if !self.settings.ai.inline_completion {
             return None;
         }
-        let id = self.settings.ai.provider.clone();
-        let target = self.settings.ai.target(&id);
+        let id = self.settings.ai.completion_id().to_string();
+        let target = self.settings.ai.completion_target();
         let key = self.ai.store.find(&id).map(|(k, _)| k);
-        let local = id == ai::CUSTOM && !target.base_url.is_empty();
-        if target.base_url.is_empty() || target.model.is_empty() || (key.is_none() && !local) {
+        if target.base_url.is_empty() || target.model.is_empty() || (key.is_none() && !ai::keyless(&id, &target)) {
             return None;
         }
         Some(Endpoint::new(target, key.unwrap_or_default(), &self.settings.ai.proxy))
@@ -177,10 +176,20 @@ impl Workspace {
 
     /// AI → Suggest While Typing: on or off (asks for a key first).
     pub(super) fn toggle_ai_inline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings.ai.inline_completion && self.ai_endpoint(window, cx).is_none() {
+        self.settings.ai.inline_completion = !self.settings.ai.inline_completion;
+        // Its provider may not be the one chat uses: check that one.
+        if self.settings.ai.inline_completion && self.ai_inline_endpoint().is_none() {
+            self.settings.ai.inline_completion = false;
+            window.push_notification(
+                Notification::info(tr(
+                    "边写边补全还没设置好：在 设置 → AI 里选好补全用的服务商，并给它填上 API Key（Ollama 不需要）。",
+                    "Suggest While Typing isn't set up: in Settings → AI, pick the provider for suggestions and add its API key (Ollama needs none).",
+                )),
+                cx,
+            );
+            self.open_ai_settings(window, cx);
             return;
         }
-        self.settings.ai.inline_completion = !self.settings.ai.inline_completion;
         let msg = if self.settings.ai.inline_completion {
             tr("已打开 AI 边写边补全：停顿时在光标处给出灰色建议，按 Tab 采用。每次建议都会用你的 API Key 发一次请求。", "Suggest While Typing is on: pause and a grey suggestion appears at the cursor; Tab takes it. Each suggestion is one request on your API key.")
         } else {
@@ -195,8 +204,7 @@ impl Workspace {
         let id = self.settings.ai.provider.clone();
         let target = self.settings.ai.target(&id);
         let key = self.ai.store.find(&id).map(|(k, _)| k);
-        let local = id == ai::CUSTOM && !target.base_url.is_empty();
-        if target.base_url.is_empty() || target.model.is_empty() || (key.is_none() && !local) {
+        if target.base_url.is_empty() || target.model.is_empty() || (key.is_none() && !ai::keyless(&id, &target)) {
             window.push_notification(
                 Notification::info(tr(
                     "先在 设置 → AI 里选好服务商并填上 API Key。没填之前 Mojipad 不会联网。",
@@ -1006,6 +1014,7 @@ impl Workspace {
                 }
             }
             Some(KeySource::Env(var)) => format!("{}{var}", tr("正在使用环境变量 ", "Using the environment variable ")),
+            None if env.is_empty() => tr("不需要 Key：请求只发到这台电脑上的服务。", "No key needed: requests stay on this computer.").to_string(),
             None => format!("{}{env}{}", tr("还没有 Key。也可以设置环境变量 ", "No key yet. You can also set "), tr("。", ".")),
         };
         let console = preset.map(|p| p.console);
@@ -1088,9 +1097,51 @@ impl Workspace {
             }),
         )
         .description(tr(
-            "写代码时停顿一下，光标处出现灰色建议，按 Tab 采用。每次建议都会把光标前后的代码发给上面的服务商（一次请求）。DeepSeek 用专门的补全接口，又快又便宜。",
-            "Pause while coding and a grey suggestion appears at the cursor; Tab takes it. Each suggestion sends the code around the cursor to the provider above (one request). DeepSeek uses its dedicated completion API: fast and cheap.",
+            "写代码时停顿一下，光标处出现灰色建议，按 Tab 采用；照着建议往下打字，建议会跟着走，不再发请求。每次新建议都会把光标前后的代码发给下面选的服务商（一次请求）。",
+            "Pause while coding and a grey suggestion appears at the cursor; Tab takes it. Type along with it and it follows without a new request. Each new suggestion sends the code around the cursor to the provider below (one request).",
         ));
+
+        let mut sources: Vec<(SharedString, SharedString)> = vec![("".into(), tr("与上面相同", "Same as above").into())];
+        sources.extend(ai::PRESETS.iter().map(|p| (SharedString::from(p.id), SharedString::from(tr(p.name_zh, p.name)))));
+        sources.push((ai::CUSTOM.into(), tr("自定义", "Custom").into()));
+        let v = view.clone();
+        let v2 = view.clone();
+        let completion_provider = SettingItem::new(
+            tr("补全用的服务商", "Suggestions from"),
+            SettingField::dropdown(sources, move |cx| v.read(cx).settings.ai.completion_provider.clone().into(), move |val, cx| {
+                v2.update(cx, |w, cx| {
+                    w.settings.ai.completion_provider = val.to_string();
+                    w.settings.ai.completion_model.clear();
+                    w.schedule_persist(cx);
+                    cx.notify();
+                })
+            }),
+        )
+        .description(tr(
+            "补全要快：DeepSeek 和 Ollama（本机，免费）用专门的“填中间”接口，通常不到一秒；会先思考的对话模型常要两三秒。用别的服务商时，它的 Key 在上面选中它时保存。",
+            "Suggestions need speed: DeepSeek and Ollama (local, free) use a dedicated fill-in-the-middle API, usually under a second; chat models that think first often take two or three. For another provider, save its key by choosing it above once.",
+        ));
+
+        let completion_default = self.settings.ai.completion_target().model;
+        let v = view.clone();
+        let v2 = view.clone();
+        let completion_model = SettingItem::new(
+            tr("补全用的模型", "Suggestion model"),
+            SettingField::input(move |cx| v.read(cx).settings.ai.completion_model.clone().into(), move |val, cx| {
+                v2.update(cx, |w, cx| {
+                    if w.settings.ai.completion_model != val.trim() {
+                        w.settings.ai.completion_model = val.trim().to_string();
+                        w.schedule_persist(cx);
+                        cx.notify();
+                    }
+                })
+            }),
+        )
+        .description(if self.settings.ai.completion_model.trim().is_empty() {
+            format!("{}{completion_default}", tr("留空：", "Empty: "))
+        } else {
+            tr("留空则用服务商的默认补全模型。", "Empty: the provider's default for suggestions.").to_string()
+        });
 
         let _ = muted;
         let group = SettingGroup::new()
@@ -1106,6 +1157,8 @@ impl Workspace {
             .item(list)
             .item(key)
             .item(inline)
+            .item(completion_provider)
+            .item(completion_model)
             .item(test)
             .item(proxy);
         SettingPage::new("AI").group(group)

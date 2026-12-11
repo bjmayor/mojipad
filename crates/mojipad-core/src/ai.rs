@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 // Providers
 
 pub mod agent;
+pub mod image;
 pub mod tools;
 
 /// How requests and replies look on the wire.
@@ -63,10 +64,13 @@ pub struct Preset {
     pub format: Format,
     pub base_url: &'static str,
     pub model: &'static str,
-    /// Environment variable read when no key is saved.
+    /// Environment variable read when no key is saved ("" = no key needed).
     pub key_env: &'static str,
     /// Where to get a key.
     pub console: &'static str,
+    /// The model completion-as-you-type uses unless the user picked one
+    /// ("" = [`Preset::model`]): a faster or fill-in-the-middle one.
+    pub completion_model: &'static str,
 }
 
 pub const PRESETS: &[Preset] = &[
@@ -79,6 +83,7 @@ pub const PRESETS: &[Preset] = &[
         model: "deepseek-flash",
         key_env: "DEEPSEEK_API_KEY",
         console: "https://platform.deepseek.com/api_keys",
+        completion_model: "",
     },
     Preset {
         id: "minimax",
@@ -89,6 +94,9 @@ pub const PRESETS: &[Preset] = &[
         model: "MiniMax-M4",
         key_env: "MINIMAX_API_KEY",
         console: "https://platform.minimaxi.com",
+        // The reasoning flagship thinks for seconds (or a minute) before a
+        // one-line answer; the speed tier is the one for the cursor.
+        completion_model: "MiniMax-M2.7-highspeed",
     },
     Preset {
         id: "minimax-intl",
@@ -99,6 +107,7 @@ pub const PRESETS: &[Preset] = &[
         model: "MiniMax-M4",
         key_env: "MINIMAX_API_KEY",
         console: "https://platform.minimax.io",
+        completion_model: "MiniMax-M2.7-highspeed",
     },
     Preset {
         id: "anthropic",
@@ -109,6 +118,19 @@ pub const PRESETS: &[Preset] = &[
         model: "claude-opus-5-5",
         key_env: "ANTHROPIC_API_KEY",
         console: "https://console.anthropic.com/settings/keys",
+        completion_model: "claude-haiku-5-5",
+    },
+    Preset {
+        id: "ollama",
+        name: "Ollama (on this computer)",
+        name_zh: "Ollama（本机）",
+        format: Format::OpenAi,
+        base_url: "http://localhost:11434/v1",
+        model: "qwen3",
+        key_env: "",
+        console: "https://ollama.com/download",
+        // Small coder models fill in the middle in a fraction of a second.
+        completion_model: "qwen2.5-coder:1.5b",
     },
 ];
 
@@ -125,6 +147,12 @@ pub fn key_env(id: &str) -> &'static str {
     preset(id).map_or(CUSTOM_KEY_ENV, |p| p.key_env)
 }
 
+/// Requests to `id` at `target` work without a key: a local server, or a
+/// custom address (which may not want one).
+pub fn keyless(id: &str, target: &Target) -> bool {
+    !target.base_url.is_empty() && preset(id).is_none_or(|p| p.key_env.is_empty())
+}
+
 /// AI settings (part of settings.json). No keys here: see [`KeyStore`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -138,11 +166,22 @@ pub struct Settings {
     pub proxy: String,
     /// Suggest code at the cursor while typing (each suggestion is a request).
     pub inline_completion: bool,
+    /// Where those suggestions come from ("" = [`Settings::provider`]).
+    pub completion_provider: String,
+    /// Their model ("" = the provider's completion default).
+    pub completion_model: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { provider: PRESETS[0].id.into(), providers: BTreeMap::new(), proxy: String::new(), inline_completion: false }
+        Settings {
+            provider: PRESETS[0].id.into(),
+            providers: BTreeMap::new(),
+            proxy: String::new(),
+            inline_completion: false,
+            completion_provider: String::new(),
+            completion_model: String::new(),
+        }
     }
 }
 
@@ -176,6 +215,28 @@ impl Settings {
 
     pub fn current(&self) -> Target {
         self.target(&self.provider)
+    }
+
+    /// The provider completion-as-you-type uses.
+    pub fn completion_id(&self) -> &str {
+        let p = self.completion_provider.trim();
+        if p.is_empty() { &self.provider } else { p }
+    }
+
+    /// Where completion-as-you-type goes: its provider, with the model the
+    /// user picked for it, else the preset's completion model (unless the
+    /// user changed that provider's model, which then serves both).
+    pub fn completion_target(&self) -> Target {
+        let id = self.completion_id();
+        let mut t = self.target(id);
+        let picked = self.completion_model.trim();
+        let changed = self.providers.get(id).is_some_and(|o| !o.model.trim().is_empty());
+        if !picked.is_empty() {
+            t.model = picked.to_string();
+        } else if let Some(m) = preset(id).map(|p| p.completion_model).filter(|m| !m.is_empty() && !changed) {
+            t.model = m.to_string();
+        }
+        t
     }
 }
 
@@ -610,8 +671,13 @@ fn run_curl(config: &str, cancel: &Arc<AtomicBool>, line: &mut dyn FnMut(&str)) 
 
 /// Ask and stream the reply to `on`. Blocks; run it off the UI thread.
 pub fn stream(ep: &Endpoint, ask: &Ask, cancel: &Arc<AtomicBool>, on: &mut dyn FnMut(Chunk)) -> Result<Finish, Failure> {
+    stream_for(ep, ask, 900, cancel, on)
+}
+
+/// [`stream`], giving up after `max_secs`.
+fn stream_for(ep: &Endpoint, ask: &Ask, max_secs: u64, cancel: &Arc<AtomicBool>, on: &mut dyn FnMut(Chunk)) -> Result<Finish, Failure> {
     let (url, headers, body) = request(ep, ask);
-    let config = curl_config(ep, &url, &headers, Some(&body), 900);
+    let config = curl_config(ep, &url, &headers, Some(&body), max_secs);
     let mut parser = Parser::new(ep.format);
     let mut raw = String::new();
     let (status, stderr, cancelled) = run_curl(&config, cancel, &mut |l| {
@@ -707,30 +773,126 @@ pub fn clean_completion(prefix: &str, suffix: &str, raw: &str) -> String {
     }
     t.truncate(t.len() - cut);
     let lines: Vec<&str> = t.split('\n').take(12).collect();
-    lines.join("\n").trim_end().to_string()
+    let t = lines.join("\n").trim_end().to_string();
+    reindent(line, t)
 }
 
-fn complete_url(base: &str) -> String {
-    let b = base.trim_end_matches('/');
-    let b = b.strip_suffix("/v1").unwrap_or(b);
-    format!("{b}/beta/completions")
+/// Models often write the lines after the first as if the code started
+/// at column 0; under an indented cursor those need its indentation.
+fn reindent(cursor_line: &str, t: String) -> String {
+    let base = &cursor_line[..cursor_line.len() - cursor_line.trim_start().len()];
+    let mut lines = t.split('\n');
+    let (Some(first), Some(second)) = (lines.next(), lines.clone().find(|l| !l.trim().is_empty())) else { return t };
+    if base.is_empty() {
+        return t;
+    }
+    let width = |l: &str| l.len() - l.trim_start().len();
+    let opens = first.trim_end().ends_with(['{', '(', '[', ':']);
+    let closes = second.trim_start().starts_with(['}', ')', ']']);
+    let flat = if opens { width(second) <= base.len() } else { width(second) < base.len() && !closes };
+    if !flat {
+        return t;
+    }
+    std::iter::once(first.to_string())
+        .chain(lines.map(|l| if l.trim().is_empty() { l.to_string() } else { format!("{base}{l}") }))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
+
+/// The fill-in-the-middle endpoint of `ep`, if it has one: DeepSeek's
+/// beta API, and the OpenAI-style `/v1/completions` (with `suffix`) of a
+/// local Ollama.
+fn fim_url(ep: &Endpoint) -> Option<String> {
+    if ep.format != Format::OpenAi {
+        return None;
+    }
+    let b = ep.base_url.trim().trim_end_matches('/');
+    if host(b).ends_with("deepseek.com") {
+        let b = b.strip_suffix("/v1").unwrap_or(b);
+        return Some(format!("{b}/beta/completions"));
+    }
+    let authority = b.split_once("://").map_or(b, |(_, r)| r).split(['/', '?']).next().unwrap_or("");
+    if authority.ends_with(":11434") {
+        let b = b.strip_suffix("/v1").unwrap_or(b);
+        return Some(format!("{b}/v1/completions"));
+    }
+    None
+}
+
+/// `ep` has a fill-in-the-middle API (answers in well under a second).
+pub fn fills_in_the_middle(ep: &Endpoint) -> bool {
+    fim_url(ep).is_some()
+}
+
+/// Text kept on each side of the cursor with a [`Shown`] suggestion.
+pub const SHOWN_CONTEXT: usize = 256;
+
+/// A suggestion on screen, kept so that typing along with it (or
+/// backspacing a little) shows the rest at once, with no request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    /// The cursor when it was asked for.
+    pub offset: usize,
+    /// Up to [`SHOWN_CONTEXT`] bytes before and after the cursor then.
+    pub before: String,
+    pub after: String,
+    pub text: String,
+}
+
+impl Shown {
+    /// What's left to suggest with the cursor at `offset`, if the document
+    /// around it still agrees. `text_in(a, b)` is the document's bytes
+    /// `a..b` (`None` when out of range or not on character boundaries).
+    pub fn follow(&self, offset: usize, text_in: &dyn Fn(usize, usize) -> Option<String>) -> Option<String> {
+        let start = self.offset.checked_sub(self.before.len())?;
+        let rest = if offset >= self.offset {
+            // Typed the suggestion's start.
+            let typed = offset - self.offset;
+            if typed >= self.text.len() || !self.text.is_char_boundary(typed) {
+                return None;
+            }
+            if text_in(start, offset)? != format!("{}{}", self.before, &self.text[..typed]) {
+                return None;
+            }
+            self.text[typed..].to_string()
+        } else {
+            // Deleted a little of the same line.
+            let cut = self.before.len().checked_sub(self.offset - offset)?;
+            if !self.before.is_char_boundary(cut) || self.before[cut..].contains('\n') {
+                return None;
+            }
+            if text_in(start, offset)? != self.before[..cut] {
+                return None;
+            }
+            format!("{}{}", &self.before[cut..], self.text)
+        };
+        (text_in(offset, offset + self.after.len())? == self.after).then_some(rest)
+    }
+}
+
+/// (FIM URL, model) pairs that refused fill-in-the-middle this session: go
+/// straight to chat for them.
+static NO_FIM: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Longest a chat-style suggestion may take: past this the user has moved
+/// on, and a reasoning model may be thinking for a minute.
+const COMPLETE_SECS: u64 = 10;
 
 /// What to insert at the cursor between `prefix` and `suffix`. DeepSeek
-/// gets its fill-in-the-middle API; others (or DeepSeek when that fails)
-/// a short chat request. Blocks; run it off the UI thread.
+/// and Ollama get their fill-in-the-middle API; others (or those, when it
+/// fails) a short chat request. Blocks; run it off the UI thread.
 pub fn complete(ep: &Endpoint, prefix: &str, suffix: &str, file_name: &str, cancel: &Arc<AtomicBool>) -> Result<String, Failure> {
-    let fim = ep.format == Format::OpenAi && host(&ep.base_url).ends_with("deepseek.com");
+    let fim = fim_url(ep).filter(|u| !NO_FIM.lock().is_ok_and(|l| l.iter().any(|(x, m)| x == u && *m == ep.model)));
     complete_with(ep, prefix, suffix, file_name, fim, cancel)
 }
 
-fn complete_with(ep: &Endpoint, prefix: &str, suffix: &str, file_name: &str, fim: bool, cancel: &Arc<AtomicBool>) -> Result<String, Failure> {
+fn complete_with(ep: &Endpoint, prefix: &str, suffix: &str, file_name: &str, fim: Option<String>, cancel: &Arc<AtomicBool>) -> Result<String, Failure> {
     let (prefix, suffix) = (tail(prefix, 6000), head(suffix, 2000));
-    if fim {
+    if let Some(url) = fim {
         let body = json!({ "model": ep.model, "prompt": prefix, "suffix": suffix, "max_tokens": 160, "temperature": 0, "stream": false });
-        let mut headers = auth_headers(ep);
+        let mut headers = if ep.key.is_empty() { Vec::new() } else { auth_headers(ep) };
         headers.push(("Content-Type".into(), "application/json".into()));
-        let config = curl_config(ep, &complete_url(&ep.base_url), &headers, Some(&body.to_string()), 20);
+        let config = curl_config(ep, &url, &headers, Some(&body.to_string()), 20);
         let mut raw = String::new();
         let (status, stderr, cancelled) = run_curl(&config, cancel, &mut |l| {
             raw.push_str(l);
@@ -744,14 +906,18 @@ fn complete_with(ep: &Endpoint, prefix: &str, suffix: &str, file_name: &str, fim
             let text = v.pointer("/choices/0/text").and_then(Value::as_str).unwrap_or("");
             return Ok(clean_completion(prefix, suffix, text));
         }
-        if status == 0 {
+        // Down, or a key problem: the chat request would fail the same way.
+        if status == 0 || status == 401 || status == 403 || status == 429 || status >= 500 {
             return Err(http_failure(status, &raw, &stderr));
         }
-        // The model or account can't do FIM: ask in chat instead.
+        // The model or account can't do FIM: ask in chat instead, from now on.
+        if let Ok(mut l) = NO_FIM.lock() {
+            l.push((url, ep.model.clone()));
+        }
     }
     let ask = Ask { system: COMPLETE_SYSTEM.into(), user: format!("File: {file_name}\n\n{prefix}⟨CURSOR⟩{suffix}"), quick: true };
     let mut out = String::new();
-    let fin = stream(ep, &ask, cancel, &mut |c| {
+    let fin = stream_for(ep, &ask, COMPLETE_SECS, cancel, &mut |c| {
         if let Chunk::Text(t) = c {
             out.push_str(&t);
         }
@@ -1245,6 +1411,68 @@ mod tests {
     }
 
     #[test]
+    fn completion_has_its_own_provider_and_model() {
+        let mut s = Settings { provider: "minimax".into(), ..Settings::default() };
+        // The preset's fast model, not the reasoning flagship.
+        assert_eq!(s.completion_target().model, "MiniMax-M2.7-highspeed");
+        assert_eq!(s.current().model, "MiniMax-M4");
+        // A model the user chose for the provider serves both…
+        s.providers.insert("minimax".into(), Overrides { model: "MiniMax-M3".into(), ..Overrides::default() });
+        assert_eq!(s.completion_target().model, "MiniMax-M3");
+        // …unless they chose one for completion.
+        s.completion_model = "MiniMax-M2.5-highspeed".into();
+        assert_eq!(s.completion_target().model, "MiniMax-M2.5-highspeed");
+        // Chat with one provider, complete with another.
+        s.completion_model.clear();
+        s.completion_provider = "ollama".into();
+        assert_eq!(s.completion_id(), "ollama");
+        assert_eq!(s.completion_target(), Target { format: Format::OpenAi, base_url: "http://localhost:11434/v1".into(), model: "qwen2.5-coder:1.5b".into() });
+        assert_eq!(s.current().model, "MiniMax-M3");
+        // Ollama and custom addresses need no key; hosted presets do.
+        assert!(keyless("ollama", &s.completion_target()));
+        assert!(keyless(CUSTOM, &Target { format: Format::OpenAi, base_url: "http://x".into(), model: "m".into() }));
+        assert!(!keyless("deepseek", &s.target("deepseek")));
+        // Older settings files have neither field.
+        let old: Settings = serde_json::from_str(r#"{"provider":"deepseek","inline_completion":true}"#).unwrap();
+        assert_eq!(old.completion_id(), "deepseek");
+    }
+
+    #[test]
+    fn suggestions_follow_typing() {
+        let doc = |d: &'static str| move |a: usize, b: usize| d.get(a..b).map(str::to_string);
+        // "let x = |;" with "compute()" suggested.
+        let s = Shown { offset: 8, before: "let x = ".into(), after: ";".into(), text: "compute()".into() };
+        assert_eq!(s.follow(8, &doc("let x = ;")).as_deref(), Some("compute()"));
+        assert_eq!(s.follow(10, &doc("let x = co;")).as_deref(), Some("mpute()"));
+        // Typed something else, or all of it.
+        assert_eq!(s.follow(10, &doc("let x = cx;")), None);
+        assert_eq!(s.follow(17, &doc("let x = compute();")), None);
+        // What follows the cursor changed.
+        assert_eq!(s.follow(10, &doc("let x = co);")), None);
+        // Backspace: the deleted text comes back in the suggestion.
+        assert_eq!(s.follow(7, &doc("let x =;")).as_deref(), Some(" compute()"));
+        let two = Shown { offset: 5, before: "a\nb =".into(), after: String::new(), text: " 1".into() };
+        assert_eq!(two.follow(1, &doc("a")), None, "not across lines");
+        // Something earlier changed.
+        assert_eq!(s.follow(10, &doc("var x = co;")), None);
+        // Multi-byte text: never mid-character.
+        let z = Shown { offset: 0, before: String::new(), after: String::new(), text: "你好".into() };
+        assert_eq!(z.follow(3, &doc("你")).as_deref(), Some("好"));
+        assert_eq!(z.follow(1, &doc("你")), None);
+    }
+
+    #[test]
+    fn fill_in_the_middle_endpoints() {
+        let url = |b: &str| fim_url(&ep(Format::OpenAi, b, "m"));
+        assert_eq!(url("https://api.deepseek.com").as_deref(), Some("https://api.deepseek.com/beta/completions"));
+        assert_eq!(url("https://api.deepseek.com/v1/").as_deref(), Some("https://api.deepseek.com/beta/completions"));
+        assert_eq!(url("http://localhost:11434/v1").as_deref(), Some("http://localhost:11434/v1/completions"));
+        assert_eq!(url("http://127.0.0.1:11434").as_deref(), Some("http://127.0.0.1:11434/v1/completions"));
+        assert_eq!(url("https://api.openai.com/v1"), None);
+        assert_eq!(fim_url(&ep(Format::Anthropic, "https://api.deepseek.com/anthropic", "m")), None);
+    }
+
+    #[test]
     fn urls() {
         assert_eq!(chat_url(Format::OpenAi, "https://api.deepseek.com"), "https://api.deepseek.com/chat/completions");
         assert_eq!(chat_url(Format::OpenAi, "https://api.openai.com/v1/"), "https://api.openai.com/v1/chat/completions");
@@ -1441,6 +1669,15 @@ mod tests {
         assert_eq!(clean_completion("foo(", ")", "a, b)"), "a, b");
         assert_eq!(clean_completion("fn f() {\n    ", "\n}", "    let a = 1;\n    a"), "let a = 1;\n    a");
         assert_eq!(clean_completion("", "", "\n\nfirst\nsecond"), "first\nsecond");
+        // Lines after the first written from column 0 get the cursor's indent…
+        assert_eq!(
+            clean_completion("fn fib(n: u64) -> u64 {\n    ", "\n}\n", "if n < 2 {\n    n\n} else {\n    fib(n - 1)"),
+            "if n < 2 {\n        n\n    } else {\n        fib(n - 1)"
+        );
+        assert_eq!(clean_completion("def f():\n    ", "\n", "a = 1\nreturn a"), "a = 1\n    return a");
+        // …already indented ones, or a closing brace, are left alone.
+        assert_eq!(clean_completion("fn f() {\n    ", "\n", "if x {\n        y\n    }"), "if x {\n        y\n    }");
+        assert_eq!(clean_completion("fn f() {\n    ", "\n", "g();\n}"), "g();\n}");
         let many: String = (0..30).map(|i| format!("l{i}\n")).collect();
         assert_eq!(clean_completion("", "", &many).lines().count(), 12);
     }
@@ -1487,10 +1724,12 @@ mod tests {
         let mut e = ep(Format::OpenAi, &base, "fim-model");
         e.key = "k".into();
         // Fill in the middle, overlap with the suffix removed.
-        assert_eq!(complete_with(&e, "foo(", ")", "a.rs", true, &cancel).unwrap(), "a, b");
+        let fim = Some(format!("{base}/beta/completions"));
+        assert_eq!(complete_with(&e, "foo(", ")", "a.rs", fim.clone(), &cancel).unwrap(), "a, b");
         // FIM refused: the chat request instead (two connections).
         e.model = "no-fim".into();
-        assert_eq!(complete_with(&e, "let y = ", ";", "a.rs", true, &cancel).unwrap(), "x + 1");
+        assert_eq!(complete_with(&e, "let y = ", ";", "a.rs", fim, &cancel).unwrap(), "x + 1");
+        assert!(NO_FIM.lock().unwrap().iter().any(|(u, m)| u.ends_with("/beta/completions") && m == "no-fim"));
         server.join().unwrap();
     }
 
@@ -1611,7 +1850,8 @@ mod live {
         let id = std::env::var("MOJIPAD_LIVE_AI").unwrap_or_else(|_| "minimax".into());
         let store = KeyStore::File(std::env::temp_dir().join("mojipad-live-none.json"));
         let (key, _) = store.find(&id).expect("key in the environment");
-        let target = Settings { provider: id.clone(), ..Default::default() }.current();
+        let target = Settings { provider: id.clone(), ..Default::default() }.completion_target();
+        println!("model: {}", target.model);
         let ep = Endpoint::new(target, key, "");
         let cancel = Arc::new(AtomicBool::new(false));
         let cases = [

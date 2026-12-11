@@ -306,6 +306,7 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, window, cx| this.compare_step(true, window, cx))),
             );
         let left = gpui_kit::component::input::Editor::new(&c.left)
+            .gutter_style(super::gutter_style(cx))
             .bordered(false)
             .p_0()
             .h(relative(1.))

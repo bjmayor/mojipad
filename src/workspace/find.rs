@@ -112,6 +112,10 @@ pub(super) enum FindOption {
 impl Workspace {
     /// ⌘F / ⇧⌘F: show the bar, seeded with the selected text.
     pub(super) fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_big() {
+            self.big_focus_find(id, window, cx);
+            return;
+        }
         let Some(doc) = self.docs.get(self.active).filter(|d| d.panel.is_none()) else { return };
         let selected = doc.editor.read(cx).selected_text().to_string();
         // The selection is what the bar itself selected: keep the query
@@ -311,6 +315,10 @@ impl Workspace {
 
     /// Next (or previous) match from the selection, wrapping around.
     pub(super) fn find_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_big() {
+            self.big_step(id, forward, cx);
+            return;
+        }
         self.compute_matches(cx);
         let ranges = &self.find.matches.ranges;
         if ranges.is_empty() {

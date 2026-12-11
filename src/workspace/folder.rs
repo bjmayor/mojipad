@@ -35,6 +35,8 @@ pub(super) enum Panel {
     History(super::scm::HistoryPanel),
     Blame(super::scm::BlamePanel),
     MindMap(super::drawing::MindMap),
+    /// A file too big for the editor.
+    Big(Box<super::bigview::BigView>),
 }
 
 #[derive(Clone, Copy)]
@@ -224,7 +226,7 @@ impl Workspace {
         let Some(ix) = self.doc_ix(id) else { return };
         match self.docs[ix].panel.as_mut() {
             Some(Panel::Search(p)) => p.root = Some(root),
-            Some(Panel::Refs(_) | Panel::Settings(_) | Panel::History(_) | Panel::Blame(_) | Panel::MindMap(_)) => {}
+            Some(Panel::Refs(_) | Panel::Settings(_) | Panel::History(_) | Panel::Blame(_) | Panel::MindMap(_) | Panel::Big(_)) => {}
             Some(Panel::Convert(p)) => {
                 p.root = Some(root);
                 p.items.clear();
@@ -392,7 +394,7 @@ impl Workspace {
         match self.docs.get(self.active).and_then(|d| d.panel.as_ref()) {
             Some(Panel::Search(p)) => p.running,
             Some(Panel::Convert(p)) => p.running,
-            Some(Panel::Refs(_) | Panel::Settings(_) | Panel::History(_) | Panel::Blame(_) | Panel::MindMap(_)) | None => false,
+            Some(Panel::Refs(_) | Panel::Settings(_) | Panel::History(_) | Panel::Blame(_) | Panel::MindMap(_) | Panel::Big(_)) | None => false,
         }
     }
 
@@ -559,6 +561,7 @@ impl Workspace {
             Panel::History(p) => self.render_history(id, p, cx),
             Panel::Blame(p) => self.render_blame(id, p, cx),
             Panel::MindMap(m) => self.render_mind_map(id, m, cx),
+            Panel::Big(v) => self.render_big(id, v, cx),
         })
     }
 

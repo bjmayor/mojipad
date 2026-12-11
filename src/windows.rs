@@ -44,6 +44,8 @@ struct Entry {
 #[derive(Clone)]
 pub struct Shared {
     pub recent: Rc<RefCell<RecentFiles>>,
+    /// Folders opened, most recent first (Switch Project).
+    pub projects: Rc<RefCell<RecentFiles>>,
     pub memory: Rc<RefCell<EncodingMemory>>,
 }
 
@@ -69,8 +71,17 @@ pub fn shared(data_dir: &Path, cx: &mut App) -> Shared {
     if let Some((_, s)) = state.0.iter().find(|(d, _)| d == data_dir) {
         return s.clone();
     }
+    let recent = RecentFiles::load(data_dir.join("recent.json"));
+    let mut projects = RecentFiles::load_keeping(data_dir.join("projects.json"), 60);
+    if projects.is_new() {
+        // Start from the folders in Open Recent.
+        for p in recent.paths().iter().rev().filter(|p| p.is_dir()) {
+            projects.add(p);
+        }
+    }
     let s = Shared {
-        recent: Rc::new(RefCell::new(RecentFiles::load(data_dir.join("recent.json")))),
+        recent: Rc::new(RefCell::new(recent)),
+        projects: Rc::new(RefCell::new(projects)),
         memory: Rc::new(RefCell::new(EncodingMemory::load(data_dir.join("encodings.json")))),
     };
     state.0.push((data_dir.to_path_buf(), s.clone()));

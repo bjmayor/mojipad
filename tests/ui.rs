@@ -1728,6 +1728,13 @@ async fn ai_suggests_while_typing(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    // Typing along with it keeps the rest on screen: no second request
+    // (the server is gone), and Tab takes what's left.
+    cx.update_window(h, |_, window, cx| window.input("co", cx)).unwrap();
+    for _ in 0..5 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+    }
     cx.update_window(h, |_, window, cx| window.press("tab", cx)).unwrap();
     let text = cx.update(|cx| view.read(cx).tabs(cx)[0].text.clone());
     assert_eq!(text, "fn main() {\n    let x = compute()\n}\n");
@@ -1763,6 +1770,72 @@ fn mock_model(replies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<Stri
         seen
     });
     (base, h)
+}
+
+#[gpui_kit::test]
+async fn chat_box_takes_paste(cx: &mut TestAppContext) {
+    let dir = scratch("chatpaste");
+    let (h, view) = open(cx, &dir.join("data"), vec![]).await;
+    cx.simulate_keystrokes(h, "cmd-ctrl-i");
+    cx.run_until_parked();
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("pasted words".into()));
+    cx.simulate_keystrokes(h, "cmd-v");
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| view.read(cx).chat_draft(cx)), "pasted words");
+    cx.simulate_keystrokes(h, "cmd-a cmd-c");
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("pasted words"));
+
+    // A picture (a screenshot, say) is attached, not pasted as text …
+    const PNG: [u8; 68] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 96, 0, 0, 0, 6, 0, 2, 48, 129, 208, 47, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec())));
+    cx.simulate_keystrokes(h, "cmd-v");
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).chat_pictures()) == 1), "picture not attached");
+    assert_eq!(cx.update(|cx| view.read(cx).chat_draft(cx)), "pasted words");
+    // … and so is a picture file copied in the Finder.
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("shot.png");
+    std::fs::write(&file, PNG).unwrap();
+    cx.write_to_clipboard(gpui_kit::ClipboardItem { entries: vec![gpui_kit::ClipboardEntry::ExternalPaths(gpui_kit::ExternalPaths(vec![file].into()))] });
+    cx.simulate_keystrokes(h, "cmd-v");
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).chat_pictures()) == 2), "picture file not attached");
+
+    // Sent with the question, as an image part.
+    let d = |v: serde_json::Value| format!("data: {v}\n\n");
+    let (base, server) = mock_model(vec![d(serde_json::json!({"choices":[{"delta":{"content":"A dot."},"finish_reason":"stop"}]})) + "data: [DONE]\n\n"]);
+    cx.update(|cx| view.update(cx, |w, cx| w.set_ai_endpoint("openai", &base, "m", "good", cx)));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.chat_ask("What is this?", window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).chat_busy())), "chat didn't finish");
+    let seen = server.join().unwrap();
+    assert_eq!(seen[0].matches("data:image/png;base64,").count(), 2, "{}", &seen[0][..seen[0].len().min(600)]);
+    assert_eq!(cx.update(|cx| view.read(cx).chat_pictures()), 0, "attachments go with the message");
+    let items = cx.update(|cx| view.read(cx).chat_items());
+    assert!(matches!(&items[0], mojipad::workspace::ChatItem::Pictures(p) if p.len() == 2), "{items:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+async fn switch_project(cx: &mut TestAppContext) {
+    let dir = scratch("projects");
+    let (a, b) = (dir.join("alpha-site"), dir.join("beta-app"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let (a, b) = (mojipad_core::file::canonical(&a), mojipad_core::file::canonical(&b));
+    let (h, view) = open(cx, &dir.join("data"), vec![]).await;
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(a.clone(), window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(b.clone(), window, cx))).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).folder()), Some(b.clone()));
+
+    cx.update_window(h, |_, window, cx| window.press("secondary-alt-p", cx)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(h, |_, window, cx| {
+        window.input("alph", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).folder()), Some(a.clone()));
+    let saved = std::fs::read_to_string(dir.join("data/projects.json")).unwrap();
+    assert!(saved.contains("alpha-site") && saved.contains("beta-app"), "{saved}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[gpui_kit::test]
@@ -1850,3 +1923,113 @@ async fn path_bar_symbols(cx: &mut TestAppContext) {
     assert_eq!(cx.update(|cx| view.update(cx, |w, cx| w.crumb_symbols(cx))), vec!["main"]);
 }
 
+
+#[gpui_kit::test]
+async fn large_files_open_in_their_own_view(cx: &mut TestAppContext) {
+    let dir = scratch("bigview");
+    let file = dir.join("server.log");
+    // ~70 MB: over the editor's limit.
+    let line = "2026-12-10T10:00:00Z INFO request handled in 12 ms 中文日志\n";
+    let n = 70 * 1024 * 1024 / line.len();
+    let mut body = String::with_capacity(n * line.len());
+    for i in 0..n {
+        if i % 250_000 == 123 {
+            body.push_str("2026-12-10T10:00:01Z ERROR disk full\n");
+        } else {
+            body.push_str(line);
+        }
+    }
+    std::fs::write(&file, &body).unwrap();
+    drop(body);
+    let (h, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    let state = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).big_view_state());
+    assert!(state(cx).is_some(), "not in the large-file view");
+    assert!(wait_for(cx, |cx| state(cx).is_some_and(|s| s.1 == n as u64 + 1)), "indexing didn't finish: {:?}", state(cx));
+    let rows = cx.update(|cx| view.read(cx).big_view_rows(2));
+    assert_eq!(rows[0], line.trim_end());
+    cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap();
+
+    // Go to a line deep in the file.
+    cx.update(|cx| view.update(cx, |w, cx| w.big_view_go_to(1_000_000, cx)));
+    let top = state(cx).unwrap().0;
+    assert!(top > 900_000 && top < 1_000_000, "{top}");
+    cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap();
+
+    // Find: every ERROR, the view jumps to the first.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.big_view_find("error", window, cx))).unwrap();
+    let errors = n.div_ceil(250_000) as u64;
+    assert!(wait_for(cx, |cx| state(cx).is_some_and(|s| s.2 == errors)), "{:?}", state(cx));
+    assert!(wait_for(cx, |cx| state(cx).is_some_and(|s| s.0 <= 123)), "didn't jump to the first match: {:?}", state(cx));
+    cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap();
+
+    // Copy two rows.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.big_view_copy(123, 124, window, cx))).unwrap();
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text())).unwrap_or_default();
+    assert_eq!(copied, format!("2026-12-10T10:00:01Z ERROR disk full\n{}", line.trim_end()));
+
+    // Follow the end while the log grows.
+    cx.update_window(h, |_, window, cx| window.click("big-follow", cx)).unwrap();
+    std::fs::OpenOptions::new().append(true).open(&file).and_then(|mut f| std::io::Write::write_all(&mut f, b"appended 1\nappended 2\n")).unwrap();
+    assert!(wait_for(cx, |cx| state(cx).is_some_and(|s| s.1 == n as u64 + 3)), "growth not seen: {:?}", state(cx));
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).big_view_rows(60)).iter().any(|r| r == "appended 2")), "not at the end");
+
+    // Open in the editor after all.
+    cx.update_window(h, |_, window, cx| window.click("big-edit", cx)).unwrap();
+    assert!(state(cx).is_none());
+    let text_len = cx.update(|cx| view.read(cx).tabs(cx).last().map(|t| t.text.len()).unwrap_or(0));
+    assert_eq!(text_len as u64, std::fs::metadata(&file).unwrap().len());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Bytes the allocator has handed out and not got back (macOS).
+#[cfg(target_os = "macos")]
+fn heap_mb() -> i64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Stats {
+        blocks_in_use: u32,
+        size_in_use: usize,
+        max_size_in_use: usize,
+        size_allocated: usize,
+    }
+    unsafe extern "C" {
+        fn malloc_zone_statistics(zone: *mut std::ffi::c_void, stats: *mut Stats);
+    }
+    let mut st = Stats::default();
+    // SAFETY: a null zone means all zones; `st` is a valid out-pointer.
+    unsafe { malloc_zone_statistics(std::ptr::null_mut(), &mut st) };
+    (st.size_in_use / (1 << 20)) as i64
+}
+
+#[cfg(target_os = "macos")]
+/// Memory and time to open a big file (run by hand:
+/// `cargo test --release --test ui big_file_cost -- --ignored --nocapture`).
+#[gpui_kit::test]
+#[ignore]
+async fn big_file_cost(cx: &mut TestAppContext) {
+    let rss = heap_mb;
+    let mb: usize = std::env::var("MOJIPAD_BIG_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let dir = scratch("bigcost");
+    let file = dir.join("big.log");
+    let line = "2026-12-10T10:00:00Z INFO request handled in 12 ms 中文日志 some more text here\n";
+    std::fs::write(&file, line.repeat(mb * 1024 * 1024 / line.len())).unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![]).await;
+    let base = rss();
+    let t = std::time::Instant::now();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(file.clone(), window, cx))).unwrap();
+    let opened = t.elapsed();
+    let after_open = rss();
+    for _ in 0..3 {
+        cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.run_until_parked();
+    }
+    let first_frame = t.elapsed();
+    let after_frame = rss();
+    for _ in 0..20 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    println!("file {mb} MB: open {opened:?}, first frame {first_frame:?}; heap base {base} MB, +{} after open, +{} after frame, +{} settled", after_open - base, after_frame - base, rss() - base);
+    let _ = std::fs::remove_dir_all(&dir);
+}

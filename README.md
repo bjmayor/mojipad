@@ -56,6 +56,9 @@ recovered exactly in 89–100% of cases.
   if you have unsaved edits.
 
 **Fast.** A 100 MB log opens in about half a second and stays responsive.
+Bigger files (over 64 MB) open in a read-only large-file view: a 1 GB log
+opens in a few milliseconds using about 2 MB of memory, with find (regex),
+go to line, copy and Follow for logs that keep growing.
 
 **Trustworthy.** No telemetry, no account. Nothing goes online unless you
 ask for it (AI with your own key, Git fetch/push, installing a language
@@ -111,6 +114,7 @@ Ctrl instead of ⌘ on Windows and Linux.
 |---|---|
 | New / Open / Save / Save As | ⌘N / ⌘O / ⌘S / ⇧⌘S |
 | Open folder / Go to file / Sidebar | ⇧⌘O / ⌘P / ⌘B |
+| Switch project | ⌥⌘P |
 | New window / close window | ⇧⌘N / ⇧⌘W |
 | Command palette / split editor | ⇧⌘P (F1) / ⌘\\ |
 | Close other tabs / copy path / reveal in Finder | ⌥⌘T / ⌥⌘C / ⌥⌘R |
@@ -192,12 +196,20 @@ control keys go to the program; ⌘ shortcuts stay with Mojipad.
 **AI chat** (⌃⌘I, AI → AI Chat): ask about the project — the model lists,
 searches and reads files itself, and every change it wants to make opens
 side by side for you to Accept or Reject (nothing is written before you
-do). Works with DeepSeek, MiniMax, Claude or any OpenAI / Anthropic-style
-service, on your own key.
+do). Paste screenshots or pictures into the box to ask about them (models
+that read pictures, such as Claude or MiniMax). Works with DeepSeek, MiniMax,
+Claude or any OpenAI / Anthropic-style service, on your own key.
 
 **AI completion as you type** (AI → Suggest While Typing): pause and a grey
-suggestion appears at the cursor; Tab takes it. DeepSeek uses its
-fill-in-the-middle API; off by default, since each suggestion is a request.
+suggestion appears at the cursor; Tab takes it, and typing along with it
+keeps it without a new request. Suggestions can come from a different
+provider than chat — DeepSeek's fill-in-the-middle API, or a local Ollama
+model (free, nothing leaves your computer). Off by default, since each
+suggestion is a request.
+
+**Switch project** (⌥⌘P, File → Switch Project, or click the project name
+above the file tree): the projects open in other windows and every folder
+you've opened, searchable; pick one and its window comes up (or it opens).
 
 **Replace in folder**: Find in Folder (⇧⌘F) → Replace All; files keep their
 encoding (GBK stays GBK) and line endings, open files change in their
@@ -320,12 +332,10 @@ the BOM, convert line endings.
 
 ## Status
 
-Version 0.12. Planned next:
-- **AI chat panel:** ask about the project and let it edit several files,
-  each change shown for approval.
-- **Completion:** inline suggestions as you type (DeepSeek FIM and others).
-- **Command palette** (⇧⌘P) and split editors.
-- **Large files:** files over 1 GB (today's limit) opened instantly.
+Version 0.13. Planned next:
+- **Large files, editable:** today files over 64 MB open read-only (Open in
+  Editor works up to 1 GB).
+- **Polish:** faster start-up, built-in frame-time measurement.
 
 
 Not planned: plugins, debugging/building/running code.

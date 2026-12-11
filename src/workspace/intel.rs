@@ -17,6 +17,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use mojipad_core::ai;
 use mojipad_core::lsp::{self, Client};
 use serde_json::{Value, json};
 
@@ -31,6 +32,18 @@ struct Completion {
     lsp: LspDocRef,
     ws: WeakEntity<Workspace>,
     name: String,
+    /// The last AI suggestion, followed as the user types along with it.
+    shown: std::sync::Arc<std::sync::Mutex<Option<ai::Shown>>>,
+}
+
+/// The rope's bytes `a..b`, when that's a valid range.
+fn rope_text(rope: &Rope, a: usize, b: usize) -> Option<String> {
+    (a <= b && b <= rope.len() && rope.is_char_boundary(a) && rope.is_char_boundary(b)).then(|| rope.slice(a..b).to_string())
+}
+
+/// The nearest character boundary at or after `i`.
+fn boundary_after(rope: &Rope, i: usize) -> usize {
+    (i.min(rope.len())..=rope.len()).find(|&i| rope.is_char_boundary(i)).unwrap_or(rope.len())
 }
 
 /// Cancels a request when the editor drops it (typing on).
@@ -84,35 +97,55 @@ impl CompletionProvider for Completion {
         })
     }
 
-    /// AI: grey text at the cursor after a pause (Tab takes it).
+    /// AI: grey text at the cursor after a pause (Tab takes it). Typing
+    /// along with a suggestion shows the rest at once, without a request.
     fn inline_completion(&self, rope: &Rope, offset: usize, _: lsp_types::InlineCompletionContext, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<lsp_types::InlineCompletionResponse>> {
         let empty = || Ok(lsp_types::InlineCompletionResponse::Array(Vec::new()));
+        let item = |text: String| {
+            Ok(lsp_types::InlineCompletionResponse::Array(vec![lsp_types::InlineCompletionItem { insert_text: text, filter_text: None, range: None, command: None, insert_text_format: None }]))
+        };
         let Some(ep) = self.ws.upgrade().and_then(|w| w.read(cx).ai_inline_endpoint()) else { return Task::ready(empty()) };
         let offset = offset.min(rope.len());
-        let prefix = rope.slice(..offset).to_string();
-        let end = (offset + 4000).min(rope.len());
-        let end = (end..=rope.len()).find(|&i| rope.is_char_boundary(i)).unwrap_or(rope.len());
-        let suffix = rope.slice(offset..end).to_string();
+        let last = self.shown.lock().ok().and_then(|s| s.clone());
+        if let Some(rest) = last.and_then(|s| s.follow(offset, &|a, b| rope_text(rope, a, b))) {
+            return Task::ready(item(rest));
+        }
+        // Only the text near the cursor: this runs at every keystroke.
+        let start = (0..=offset.saturating_sub(6000)).rev().find(|&i| rope.is_char_boundary(i)).unwrap_or(0);
+        let prefix = rope.slice(start..offset).to_string();
+        let suffix = rope.slice(offset..boundary_after(rope, offset + 4000)).to_string();
         // Nothing typed on this line yet after a blank: don't guess.
         if prefix.trim().is_empty() {
             return Task::ready(empty());
         }
+        let keep = |n: usize| (offset.saturating_sub(n)..=offset).find(|&i| rope.is_char_boundary(i)).unwrap_or(offset);
+        let before = rope.slice(keep(ai::SHOWN_CONTEXT)..offset).to_string();
+        let after = rope.slice(offset..boundary_after(rope, offset + ai::SHOWN_CONTEXT)).to_string();
         let name = self.name.clone();
+        let shown = self.shown.clone();
+        // The real pause: the editor asks at every keystroke (so a followed
+        // suggestion is instant) and drops this task when typing goes on.
+        let pause = Duration::from_millis(if ai::fills_in_the_middle(&ep) { 250 } else { 500 });
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let guard = CancelOnDrop(cancel.clone());
+        let executor = cx.background_executor().clone();
         cx.background_executor().spawn(async move {
             let _guard = guard;
-            let text = mojipad_core::ai::complete(&ep, &prefix, &suffix, &name, &cancel).unwrap_or_default();
+            executor.timer(pause).await;
+            let text = ai::complete(&ep, &prefix, &suffix, &name, &cancel).unwrap_or_default();
             if text.trim().is_empty() {
                 return empty();
             }
-            Ok(lsp_types::InlineCompletionResponse::Array(vec![lsp_types::InlineCompletionItem { insert_text: text, filter_text: None, range: None, command: None, insert_text_format: None }]))
+            if let Ok(mut s) = shown.lock() {
+                *s = Some(ai::Shown { offset, before, after, text: text.clone() });
+            }
+            item(text)
         })
     }
 
     fn inline_completion_debounce(&self) -> Duration {
-        // Each suggestion costs a request: wait for a real pause.
-        Duration::from_millis(650)
+        // The pause is in `inline_completion`, after the type-along check.
+        Duration::ZERO
     }
 
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
@@ -261,7 +294,7 @@ impl Workspace {
         let name = doc.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         doc.editor.update(cx, |e, _| {
             let l = e.lsp_mut();
-            l.completion_provider = Some(Rc::new(Completion { lsp: lsp.clone(), ws: ws.clone(), name }));
+            l.completion_provider = Some(Rc::new(Completion { lsp: lsp.clone(), ws: ws.clone(), name, shown: Default::default() }));
             l.code_action_providers = vec![Rc::new(Actions { lsp: lsp.clone(), ws })];
             l.inlay_hint_provider = Some(Rc::new(Inlays { lsp }));
         });

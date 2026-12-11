@@ -58,6 +58,8 @@ pub(super) enum QuickTarget {
     Here { line: usize, col: usize, len: usize },
     /// A command of the command palette, by index.
     Command(usize),
+    /// A project folder (Switch Project).
+    Project(PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,6 +153,7 @@ impl Workspace {
         }
         self.sidebar.hidden = false;
         self.add_recent(&dir, cx);
+        self.projects.borrow_mut().add(&dir);
         self.rebuild_tree();
         self.start_index(cx);
         self.scm_refresh(cx);
@@ -354,13 +357,20 @@ impl Workspace {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
-                div()
+                h_flex()
+                    .id("tree-project")
                     .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(name.to_uppercase()),
+                    .cursor_pointer()
+                    .child(name.to_uppercase())
+                    .child(gpui_kit::component::Icon::new(IconName::ChevronDown).xsmall().text_color(cx.theme().muted_foreground))
+                    .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(tr("切换项目…", "Switch Project…")).action(&crate::actions::SwitchProject, None).build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_project_switcher(window, cx))),
             )
             .child(
                 Button::new("tree-new-file")
@@ -565,6 +575,14 @@ impl Workspace {
             Some(QuickTarget::File(p)) => self.open_path(p, window, cx),
             Some(QuickTarget::Loc { path, line, col, len }) => self.show_location(&path, line, col, len, window, cx),
             Some(QuickTarget::Here { line, col, len }) => self.show_here(line, col, len, window, cx),
+            Some(QuickTarget::Project(dir)) => {
+                if dir.is_dir() {
+                    self.open_folder(dir, window, cx);
+                } else {
+                    self.projects.borrow_mut().remove(&dir);
+                    self.notify_error(tr("这个文件夹已经不在了。", "That folder is gone."), window, cx);
+                }
+            }
             Some(QuickTarget::Command(i)) => {
                 if let Some(a) = self.quick.commands.get(i).map(|a| a.boxed_clone()) {
                     // After the editor has the focus again, so the command
@@ -574,6 +592,40 @@ impl Workspace {
             }
             None => {}
         }
+    }
+
+    /// ⌥⌘P: the projects open in other windows, then the folders opened
+    /// before; picking one brings up its window (or opens it).
+    pub fn open_project_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let here = self.sidebar.root.clone();
+        let me = cx.entity_id();
+        let open: Vec<PathBuf> = crate::windows::workspaces(cx).iter().filter(|v| v.entity_id() != me).filter_map(|v| v.read(cx).folder()).collect();
+        let mut dirs: Vec<PathBuf> = open.clone();
+        for p in self.projects.borrow().paths() {
+            let p = mojipad_core::file::canonical(p);
+            if !dirs.contains(&p) && p.is_dir() {
+                dirs.push(p);
+            }
+        }
+        let home = dirs::home_dir();
+        let items: Vec<(String, String, QuickTarget)> = dirs
+            .into_iter()
+            .filter(|d| Some(d) != here.as_ref())
+            .map(|d| {
+                let name = d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().into_owned());
+                let parent = d.parent().map(|p| match home.as_ref().and_then(|h| p.strip_prefix(h).ok()) {
+                    Some(rel) if rel.as_os_str().is_empty() => "~".to_string(),
+                    Some(rel) => format!("~/{}", rel.display()),
+                    None => p.display().to_string(),
+                });
+                let mut detail = parent.unwrap_or_default();
+                if open.contains(&d) {
+                    detail = format!("{detail}  · {}", tr("已打开", "open"));
+                }
+                (name, detail, QuickTarget::Project(d))
+            })
+            .collect();
+        self.open_quick_list(tr("切换到项目…", "Switch to project…"), items, window, cx);
     }
 
     /// ⇧⌘P: every command, searchable, with its shortcut.
