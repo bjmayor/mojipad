@@ -176,6 +176,27 @@ async fn binary_files_open_read_only(cx: &mut TestAppContext) {
 
     let (handle, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
     cx.update(|cx| assert!(view.read(cx).tabs(cx)[0].read_only));
+    // Shown as bytes.
+    let rows = cx.update(|cx| view.read(cx).hex_view_rows(2));
+    assert_eq!(rows[0], "00000000  7f 45 4c 46 02 01 01 00  00 01 02 03 04 05 06 07  .ELF............", "{rows:?}");
+    assert!(cx.update(|cx| view.update(cx, |w, cx| w.hex_view_go_to("0x7d0", cx))));
+    assert!(cx.update(|cx| view.read(cx).hex_view_rows(40)).iter().any(|r| r.starts_with("000007d0")));
+    assert!(!cx.update(|cx| view.update(cx, |w, cx| w.hex_view_go_to("zz", cx))));
+    cx.update_window(handle, |_, window, cx| view.update(cx, |w, cx| w.hex_view_copy(0, 1, window, cx))).unwrap();
+    let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    assert_eq!(copied.lines().count(), 2);
+    assert!(copied.starts_with("00000000  7f 45 4c 46"));
+    cx.update_window(handle, |_, window, cx| window.input("x", cx)).unwrap();
+    cx.update_window(handle, |_, window, cx| window.press("secondary-s", cx)).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "binary file untouched");
+
+    // Open as Text: read-only too.
+    cx.update_window(handle, |_, window, cx| window.click("hex-text", cx)).unwrap();
+    cx.update(|cx| {
+        let w = view.read(cx);
+        let t = &w.tabs(cx)[w.active_index()];
+        assert!(t.read_only && t.title == "blob.bin");
+    });
     cx.update_window(handle, |_, window, cx| window.input("x", cx)).unwrap();
     cx.update_window(handle, |_, window, cx| window.press("secondary-s", cx)).unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), bytes, "binary file untouched");
@@ -1707,6 +1728,41 @@ async fn closing_tabs_in_bulk(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn ai_predicts_the_next_edit(cx: &mut TestAppContext) {
+    let dir = scratch("next-edit");
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "fn save(user_id: u32) {\n    check(1);\n    store(user_id);\n}\n").unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    let d = |v: serde_json::Value| format!("data: {v}\n\n");
+    let answer = r#"{"line": 3, "old": "user_id", "new": "account_id"}"#;
+    let (base, server) = mock_model(vec![d(serde_json::json!({"choices":[{"delta":{"content": answer},"finish_reason":"stop"}]})) + "data: [DONE]\n\n"]);
+    cx.update(|cx| view.update(cx, |w, cx| {
+        w.set_ai_endpoint("openai", &base, "m", "good", cx);
+        w.set_ai_next_edit(true, cx);
+    }));
+    // Rename the parameter: select "user_id" on line 1, type the new name.
+    cx.update(|cx| view.update(cx, |w, cx| w.select_range_for_test(8..15, cx)));
+    cx.update_window(h, |_, window, cx| window.input("account_id", cx)).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).next_edit_shown()).is_some()), "no prediction");
+    assert_eq!(cx.update(|cx| view.read(cx).next_edit_shown()), Some((3, "user_id".into(), "account_id".into(), false)));
+    let seen = server.join().unwrap();
+    assert!(seen[0].contains("fn save(account_id: u32)") && seen[0].contains("user_id"), "{}", seen[0]);
+
+    // Tab goes there (selects it), Tab again makes it.
+    cx.update_window(h, |_, window, cx| window.press("tab", cx)).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).selected_text(cx)), "user_id");
+    assert!(cx.update(|cx| view.read(cx).next_edit_shown()).is_some_and(|s| s.3));
+    cx.update_window(h, |_, window, cx| window.press("tab", cx)).unwrap();
+    let text = cx.update(|cx| view.read(cx).tabs(cx)[0].text.clone());
+    assert_eq!(text, "fn save(account_id: u32) {\n    check(1);\n    store(account_id);\n}\n");
+    assert!(cx.update(|cx| view.read(cx).next_edit_shown()).is_none());
+    // One undo takes the predicted change back.
+    cx.update_window(h, |_, window, cx| window.press("secondary-z", cx)).unwrap();
+    assert!(cx.update(|cx| view.read(cx).tabs(cx)[0].text.clone()).contains("store(user_id)"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
 async fn ai_suggests_while_typing(cx: &mut TestAppContext) {
     let dir = scratch("inline-ai");
     let file = dir.join("a.rs");
@@ -1814,6 +1870,184 @@ async fn chat_box_takes_paste(cx: &mut TestAppContext) {
     assert_eq!(cx.update(|cx| view.read(cx).chat_pictures()), 0, "attachments go with the message");
     let items = cx.update(|cx| view.read(cx).chat_items());
     assert!(matches!(&items[0], mojipad::workspace::ChatItem::Pictures(p) if p.len() == 2), "{items:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Files on a server, with a stand-in for ssh that runs commands here.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn remote_files_over_ssh(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("remote");
+    let server = dir.join("server");
+    std::fs::create_dir_all(&server).unwrap();
+    let fake = dir.join("fake-ssh");
+    std::fs::write(&fake, "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift 2\nexec sh -c \"$1\"\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // SAFETY: only this test runs ssh.
+    unsafe { std::env::set_var("MOJIPAD_SSH", &fake) };
+    let conf = server.join("app.conf");
+    std::fs::write(&conf, "port = 80\n").unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![]).await;
+
+    // Open ssh://web1/…: read from the server, the tab says where from.
+    let url = format!("ssh://web1{}", conf.display());
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(PathBuf::from(&url), window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).tabs(cx).iter().any(|t| t.title == "app.conf — web1"))), "{:?}", cx.update(|cx| view.read(cx).tabs(cx).iter().map(|t| t.title.clone()).collect::<Vec<_>>()));
+    // Edit and save: it goes back to the server.
+    cx.update_window(h, |_, window, cx| {
+        window.press("secondary-a", cx);
+        window.input("port = 8080\n", cx);
+        window.press("secondary-s", cx);
+    })
+    .unwrap();
+    assert!(wait_for(cx, |cx| { cx.run_until_parked(); std::fs::read_to_string(&conf).unwrap() == "port = 8080\n" }), "not uploaded: {:?}", std::fs::read_to_string(&conf));
+
+    // Someone changes it on the server: saving asks before overwriting.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(&conf, "port = 9090\n").unwrap();
+    cx.update_window(h, |_, window, cx| {
+        window.input("# mine\n", cx);
+        window.press("secondary-s", cx);
+    })
+    .unwrap();
+    assert!(wait_for(cx, |cx| cx.update_window(h, |_, window, cx| window.has_active_dialog(cx)).unwrap()), "no conflict question");
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), "port = 9090\n", "the server's change is kept");
+    cx.update_window(h, |_, window, cx| window.click("remote-overwrite", cx)).unwrap();
+    assert!(wait_for(cx, |cx| { cx.run_until_parked(); std::fs::read_to_string(&conf).unwrap().contains("# mine") }), "overwrite didn't happen");
+
+    // A log on the server: the log view, and following it streams new lines.
+    let log = server.join("app.log");
+    let body: String = (0..60_000).map(|i| format!("2026-12-11 10:00:00 INFO request {i} handled\n")).collect();
+    std::fs::write(&log, &body).unwrap();
+    let url = format!("ssh://web1{}", log.display());
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(PathBuf::from(&url), window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).big_view_state()).is_some_and(|(_, rows, _)| rows > 60_000)), "remote log not in the log view");
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.big_view_toggle_follow(window, cx))).unwrap();
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(f, "2026-12-11 10:00:01 ERROR from the server").unwrap();
+    }
+    assert!(
+        wait_for(cx, |cx| cx.update(|cx| view.read(cx).big_view_rows(80)).iter().any(|t| t.contains("from the server"))),
+        "{:?}",
+        cx.update(|cx| view.read(cx).big_view_rows(80)).last()
+    );
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.big_view_toggle_follow(window, cx))).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+async fn logs_filter_by_level_and_jump_to_a_time(cx: &mut TestAppContext) {
+    use mojipad_core::logline::Level;
+    let dir = scratch("logview");
+    std::fs::create_dir_all(&dir).unwrap();
+    // ~3 MB: a log this size opens in the log view (other files wait for 64 MB).
+    let mut body = String::new();
+    for i in 0..50_000u32 {
+        let (h, m, s) = (8 + i / 3600, (i / 60) % 60, i % 60);
+        let level = match i % 100 {
+            7 => "ERROR",
+            20 | 21 => "WARN",
+            50 => "DEBUG",
+            _ => "INFO",
+        };
+        body.push_str(&format!("2026-12-11 {h:02}:{m:02}:{s:02} {level} request {i} {}\n", if i % 200 == 7 { "healthcheck" } else { "served" }));
+        if level == "ERROR" {
+            body.push_str("    at handler(app.rs:42)\n");
+        }
+    }
+    let log = dir.join("app.log");
+    std::fs::write(&log, &body).unwrap();
+    assert!(body.len() > 2 << 20);
+    let (h, view) = open(cx, &dir.join("data"), vec![log.clone()]).await;
+    let lines = |cx: &mut TestAppContext, n: usize| cx.update(|cx| view.read(cx).big_view_lines(n));
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).big_view_state()).is_some_and(|(_, rows, _)| rows > 50_000)), "not in the log view");
+
+    // Errors only, without the health checks: each error with its stack line.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.big_view_filter("", "healthcheck", &[Level::Error], window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).big_view_filtering())), "filter didn't finish");
+    let shown = lines(cx, 4);
+    assert_eq!(shown[0].1, "2026-12-11 08:01:47 ERROR request 107 served", "{shown:?}");
+    assert_eq!(shown[1], (shown[0].0 + 1, "    at handler(app.rs:42)".to_string()), "line numbers are the file's");
+    let (_, total, _) = cx.update(|cx| view.read(cx).big_view_state()).unwrap();
+    assert_eq!(total, 250 * 2, "500 errors, half of them health checks, two lines each");
+
+    // Matching text, and back to everything.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.big_view_filter("request 3999", "", &[], window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).big_view_filtering())));
+    // "request 3999" and "request 39990" … "request 39999".
+    let (_, total, _) = cx.update(|cx| view.read(cx).big_view_state()).unwrap();
+    assert_eq!(total, 11);
+    assert!(lines(cx, 1)[0].1.contains("request 3999 "), "{:?}", lines(cx, 1));
+
+    // Jump to a time (the date comes from the log).
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.big_view_filter("", "", &[], window, cx))).unwrap();
+    assert!(cx.update(|cx| view.update(cx, |w, cx| w.big_view_go_to_time("10:00", cx))));
+    cx.run_until_parked();
+    let at = lines(cx, 40);
+    assert!(at.iter().any(|(_, t)| t.starts_with("2026-12-11 10:00:00")), "{:?}", &at[..3]);
+    assert!(!cx.update(|cx| view.update(cx, |w, cx| w.big_view_go_to_time("not a time", cx))));
+
+    // Following the end with a filter: new errors show up.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.big_view_filter("", "", &[Level::Error], window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).big_view_filtering())));
+    cx.update(|cx| view.update(cx, |w, cx| w.big_view_follow(true, cx)));
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(f, "2026-12-11 23:59:59 ERROR the newest failure").unwrap();
+    }
+    assert!(
+        wait_for(cx, |cx| lines(cx, 400).iter().any(|(_, t)| t.contains("the newest failure"))),
+        "{:?}",
+        lines(cx, 400).last()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+async fn projects_reopen_with_their_files(cx: &mut TestAppContext) {
+    let dir = scratch("layout");
+    let proj = dir.join("shop");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join("src/a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(proj.join("b.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    let proj = mojipad_core::file::canonical(&proj);
+    let data = dir.join("data");
+
+    let (h, view) = open(cx, &data, vec![]).await;
+    cx.update_window(h, |_, window, cx| {
+        view.update(cx, |w, cx| {
+            w.open_folder(proj.clone(), window, cx);
+            w.toggle_tree_dir(&proj.join("src"), cx);
+            w.open_path(proj.join("src/a.rs"), window, cx);
+            w.open_path(proj.join("b.txt"), window, cx);
+            w.set_cursor_offset(8, cx);
+        })
+    })
+    .unwrap();
+    // Unsaved text isn't kept with the project.
+    cx.update_window(h, |_, window, cx| window.input("draft ", cx)).unwrap();
+    cx.run_until_parked();
+    // The window closes (its own session goes with it) …
+    cx.update(|cx| view.update(cx, |w, cx| w.close_window_for_test(cx)));
+    let _ = std::fs::remove_dir_all(data.join("session"));
+
+    // … and the project opens again in a new one: its files come back.
+    let (_, again) = open(cx, &data, vec![proj.clone()]).await;
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let w = again.read(cx);
+        let titles: Vec<String> = w.tabs(cx).iter().map(|t| t.title.clone()).collect();
+        assert_eq!(titles, ["a.rs", "b.txt"], "the empty start tab makes way");
+        assert_eq!(w.tabs(cx)[w.active_index()].title, "b.txt");
+        assert_eq!(w.cursor_line(cx), 2);
+        assert!(!w.tabs(cx)[1].text.contains("draft"), "unsaved text isn't brought back");
+        assert_eq!(w.tree_rows(), ["src/", "  a.rs", "b.txt"], "expanded folders too");
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 

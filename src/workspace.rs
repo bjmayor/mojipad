@@ -32,7 +32,10 @@ use crate::actions::*;
 mod ai;
 mod appearance;
 mod bigview;
+mod hexview;
+mod nextedit;
 mod projects;
+mod remote;
 mod chat;
 mod code;
 pub use chat::{Item as ChatItem, ToolState as ChatToolState};
@@ -178,6 +181,8 @@ struct Doc {
     find_marks: Option<Marks>,
     /// Tab title instead of the file name (compare tabs).
     custom_title: Option<String>,
+    /// The last AI suggestion at the cursor (shared with its provider).
+    ai_shown: std::sync::Arc<std::sync::Mutex<Option<mojipad_core::ai::Shown>>>,
     compare: Option<compare::Compare>,
     /// A change Claude Code proposed (`openDiff`), waiting for an answer.
     ide_diff: Option<ide::IdeDiff>,
@@ -342,6 +347,8 @@ pub struct Workspace {
     chat: chat::Chat,
     timeline: timeline::Timeline,
     quick: sidebar::QuickOpen,
+    /// Predict Next Edit.
+    next: nextedit::State,
     /// The pointer is over a Quick Open result (don't close on blur).
     quick_hovered: bool,
     persist_task: Option<Task<()>>,
@@ -481,8 +488,9 @@ impl Workspace {
         let chat = chat::Chat::new(window, cx);
         let weak = cx.weak_entity();
         let intercept = cx.intercept_keystrokes(move |ev, window, cx| {
+            crate::trace::key_pressed();
             let _ = weak.update(cx, |this, cx| {
-                if !this.term_intercept(ev, window, cx) && !this.chat_intercept(ev, window, cx) && !this.quick_intercept(ev, cx) && !this.markdown_intercept(ev, window, cx) {
+                if !this.term_intercept(ev, window, cx) && !this.next_edit_intercept(ev, window, cx) && !this.chat_intercept(ev, window, cx) && !this.quick_intercept(ev, cx) && !this.markdown_intercept(ev, window, cx) {
                     this.vim_intercept(ev, window, cx)
                 }
             });
@@ -526,6 +534,7 @@ impl Workspace {
             chat,
             timeline: Default::default(),
             quick,
+            next: Default::default(),
             quick_hovered: false,
             persist_task: None,
             go_to_line,
@@ -552,6 +561,21 @@ impl Workspace {
         // Screenshots: open the find bar with a query (debug builds only;
         // "re:" prefix = regex, "|" separates the replacement).
         // Screenshots: "scm", "history", "file-history" or "blame".
+        // Screenshots (`shots` builds, release too): MOJIPAD_PERF_TYPE=1
+        // types into the editor, then shows Help → Performance.
+        #[cfg(feature = "shots")]
+        if std::env::var_os("MOJIPAD_PERF_TYPE").is_some() {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(800)).await;
+                for i in 0..40 {
+                    let key = if i % 10 == 9 { "enter" } else { "a" };
+                    let _ = cx.update(|window, cx| window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx));
+                    cx.background_executor().timer(Duration::from_millis(40)).await;
+                }
+                let _ = this.update_in(cx, |this, window, cx| this.show_performance(window, cx));
+            })
+            .detach();
+        }
         #[cfg(debug_assertions)]
         if let Ok(what) = std::env::var("MOJIPAD_DEBUG_VIEW") {
             // After the folders given at launch are open.
@@ -680,6 +704,13 @@ impl Workspace {
             .collect()
     }
 
+    /// Select bytes `r` in the active tab (tests).
+    pub fn select_range_for_test(&mut self, r: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        if let Some(d) = self.docs.get(self.active) {
+            d.editor.update(cx, |e, cx| e.set_selected_range(r, cx));
+        }
+    }
+
     /// Put the caret at `offset` in the active tab (tests, scripting).
     pub fn set_cursor_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
         if let Some(d) = self.docs.get(self.active) {
@@ -752,6 +783,7 @@ impl Workspace {
                 this.schedule_vcs_marks(id, cx);
                 this.schedule_conflict_scan(id, false, cx);
                 this.schedule_lsp_sync(id, cx);
+                this.next_edit_changed(id, cx);
             }
             cx.notify();
         });
@@ -776,6 +808,7 @@ impl Workspace {
             lost_text: di.lost_text,
             find_marks: None,
             custom_title: None,
+            ai_shown: Default::default(),
             compare: None,
             ide_diff: None,
             diag_version: 0,
@@ -808,9 +841,19 @@ impl Workspace {
     }
 
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // ssh://host/path (from the command line, Open Recent …).
+        if let Some(t) = path.to_str().filter(|s| s.starts_with("ssh://")).and_then(mojipad_core::remote::Target::parse) {
+            self.open_remote(t, window, cx);
+            return;
+        }
         let path = mojipad_core::file::canonical(&path);
         if let Some(ix) = self.docs.iter().position(|d| d.path.as_ref() == Some(&path)) {
             self.activate(ix, window, cx);
+            return;
+        }
+        // A remote file's local copy: read it from the server again.
+        if let Some(t) = self.remote_of(&path) {
+            self.open_remote(t, window, cx);
             return;
         }
         if path.is_dir() {
@@ -831,7 +874,12 @@ impl Workspace {
     /// Open a file; big ones in the large-file view unless `editor`.
     fn open_path_with(&mut self, path: PathBuf, editor: bool, window: &mut Window, cx: &mut Context<Self>) {
         let len = std::fs::metadata(&path).map_or(0, |m| m.len());
-        if len > bigview::BIG_FILE_BYTES && !editor {
+        // Binary files: bytes, not garbled text.
+        if !editor && hexview::looks_binary(&path) {
+            self.open_hex(path, window, cx);
+            return;
+        }
+        if bigview::opens_big(&path, len) && !editor {
             self.open_big(path, 0, window, cx);
             return;
         }
@@ -887,6 +935,7 @@ impl Workspace {
     }
 
     fn after_tab_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.next_edit_tab_changed(cx);
         let Some(doc) = self.docs.get(self.active) else { return };
         let title = match self.sidebar.root.as_ref().and_then(|r| r.file_name()) {
             Some(f) => format!("{} — {} — Mojipad", doc.title(), f.to_string_lossy()),
@@ -1036,6 +1085,9 @@ impl Workspace {
         }
         match file::write(&path, &out.bytes) {
             Ok(st) => {
+                if self.remote_of(&path).is_some() {
+                    self.upload_remote(path.clone(), out.bytes.clone(), false, window, cx);
+                }
                 self.add_recent(&path, cx);
                 let doc = &mut self.docs[ix];
                 let path_changed = doc.path.as_ref() != Some(&path);
@@ -1357,21 +1409,66 @@ impl Workspace {
                     lost_text: false,
                 }
             } else {
-                let Some(path) = t.path.clone() else { continue };
-                if std::fs::metadata(&path).is_ok_and(|m| m.len() > bigview::BIG_FILE_BYTES) {
-                    self.open_big(path, t.cursor.0 as u64, window, cx);
-                    continue;
-                }
-                let remembered = self.memory.borrow().get(&path);
-                let loaded = file::load_preferring(&path, tld(), remembered);
-                let Ok(l) = loaded else { continue };
-                let mut di = DocInit::from_loaded(path, l);
-                di.cursor = Some(t.cursor);
-                di
+                self.reopen_tab(&t, window, cx);
+                continue;
             };
             self.add_doc(di, window, cx);
         }
         self.active = session.active.min(self.docs.len().saturating_sub(1));
+    }
+
+    /// A saved tab, from its file on disk, at its cursor.
+    fn reopen_tab(&mut self, t: &SessionTab, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(path) = t.path.clone() else { return false };
+        // A remote file: fresh from its server.
+        if let Some(target) = self.remote_of(&path) {
+            self.open_remote(target, window, cx);
+            return true;
+        }
+        if std::fs::metadata(&path).is_ok_and(|m| bigview::opens_big(&path, m.len())) {
+            self.open_big(path, t.cursor.0 as u64, window, cx);
+            return true;
+        }
+        let remembered = self.memory.borrow().get(&path);
+        let Ok(l) = file::load_preferring(&path, tld(), remembered) else { return false };
+        let mut di = DocInit::from_loaded(path, l);
+        di.cursor = Some(t.cursor);
+        self.add_doc(di, window, cx);
+        true
+    }
+
+    /// Keep this project's layout for the next time it opens (its window
+    /// is closing, or the folder is).
+    pub(crate) fn remember_project_layout(&mut self, cx: &mut App) {
+        if self.sidebar.root.is_none() {
+            return;
+        }
+        let (session, _) = self.snapshot(cx);
+        let _ = mojipad_core::session::save_project_layout(&self.data_dir, &session);
+    }
+
+    /// A project opening in an empty window: its files from last time.
+    pub(super) fn restore_project_layout(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(layout) = mojipad_core::session::load_project_layout(&self.data_dir, dir) else { return };
+        self.sidebar.expanded = layout.expanded.iter().filter(|p| p.starts_with(dir) && p.is_dir()).cloned().collect();
+        self.sidebar.hidden = layout.sidebar_hidden;
+        let blank = self.docs.first().map(|d| d.id);
+        let before = self.docs.len();
+        let mut active = None;
+        for (i, t) in layout.tabs.iter().enumerate() {
+            if self.reopen_tab(t, window, cx) && i == layout.active {
+                active = Some(self.docs.len() - 1);
+            }
+        }
+        if self.docs.len() == before {
+            return;
+        }
+        let target = active.map(|a| self.docs[a].id);
+        if let Some(id) = blank {
+            self.close_tab(id, window, cx);
+        }
+        let ix = target.and_then(|id| self.docs.iter().position(|d| d.id == id)).unwrap_or(0);
+        self.activate(ix, window, cx);
     }
 
     fn snapshot(&mut self, cx: &App) -> (Session, Vec<(u64, String)>) {
@@ -1519,6 +1616,12 @@ impl Workspace {
         self.sidebar.root.is_none() && self.docs.iter().all(|d| d.path.is_none() && !d.dirty && d.panel.is_none() && d.editor.read(cx).text().len() == 0)
     }
 
+    /// What closing this window does to its state (tests).
+    pub fn close_window_for_test(&mut self, cx: &mut App) {
+        self.remember_project_layout(cx);
+        self.stop_persisting();
+    }
+
     pub(crate) fn stop_persisting(&mut self) {
         self.closed = true;
         self.persist_task = None;
@@ -1622,6 +1725,50 @@ impl Workspace {
     // ---------------------------------------------------------------------
     // Misc UI helpers
 
+    /// Help → Performance: how fast this copy of Mojipad is, measured.
+    fn show_performance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let r = crate::trace::report();
+        let mem = crate::trace::memory_mb();
+        let ms = |v: f64| format!("{v:.1} ms");
+        let mut lines: Vec<(String, String)> = vec![(
+            tr("启动到第一帧画出", "Start to first frame").into(),
+            r.first_frame_ms.map_or("—".into(), ms),
+        )];
+        if r.keys > 0 {
+            lines.push((format!("{}（{} {}）", tr("按键到画面更新", "Keystroke to frame"), r.keys, tr("次按键", "keys")), format!("{} {} · p95 {} · {} {}", tr("中位数", "median"), ms(r.median_ms), ms(r.p95_ms), tr("最慢", "max"), ms(r.max_ms))));
+        } else {
+            lines.push((tr("按键到画面更新", "Keystroke to frame").into(), tr("打几个字再来看", "type a little, then look again").into()));
+        }
+        if let Some(m) = mem {
+            lines.push((tr("内存（整个程序）", "Memory (whole app)").into(), format!("{m:.0} MB")));
+        }
+        lines.push((tr("打开的标签页", "Open tabs").into(), self.docs.len().to_string()));
+        let report: String = std::iter::once(format!("Mojipad {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS))
+            .chain(lines.iter().map(|(k, v)| format!("{k}: {v}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let muted = cx.theme().muted_foreground;
+            let mut body = v_flex().gap_2();
+            for (k, v) in &lines {
+                body = body.child(h_flex().gap_4().items_start().child(div().w(px(180.)).flex_none().text_sm().text_color(muted).child(k.clone())).child(div().flex_1().min_w_0().text_sm().child(v.clone())));
+            }
+            body = body.child(div().text_xs().text_color(muted).child(tr(
+                "「按键到画面更新」从按下键算到显示结果的那一帧画完（不含显示器本身的刷新）。",
+                "\"Keystroke to frame\" runs from the key press to the end of painting the frame that shows it (the display's own refresh not included).",
+            )));
+            let report = report.clone();
+            dialog.title(tr("性能", "Performance")).w(px(560.)).child(body).footer(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .justify_end()
+                    .child(Button::new("perf-copy").label(tr("复制报告", "Copy Report")).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(report.clone()))))
+                    .child(Button::new("perf-close").primary().label(tr("关闭", "Close")).on_click(|_, window, cx| window.close_dialog(cx))),
+            )
+        });
+    }
+
     fn notify_error(&self, msg: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
         window.push_notification(Notification::error(msg.into()), cx);
     }
@@ -1643,18 +1790,39 @@ impl Workspace {
     }
 
     fn open_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.active_big() {
+        if let Some(id) = self.active_hex() {
             let input = self.go_to_line.clone();
             input.update(cx, |st, cx| {
                 st.set_value("", window, cx);
-                st.set_placeholder(tr("行号", "Line number"), window, cx);
+                st.set_placeholder(tr("偏移，比如 0x1f00 或 7936", "Offset, like 0x1f00 or 7936"), window, cx);
             });
             let ws = cx.entity().downgrade();
             window.open_dialog(cx, move |dialog, window, cx| {
                 input.update(cx, |st, cx| st.focus(window, cx));
                 let (input2, ws) = (input.clone(), ws.clone());
-                dialog.title(tr("跳转到行", "Go to Line")).child(Input::new(&input)).on_ok(move |_, _, cx| {
-                    let q = input2.read(cx).value().replace([',', ' '], "");
+                dialog.title(tr("跳转到偏移", "Go to Offset")).child(Input::new(&input)).on_ok(move |_, _, cx| {
+                    let q = input2.read(cx).value().to_string();
+                    ws.update(cx, |w, cx| w.hex_go_to(id, &q, cx)).unwrap_or(false)
+                })
+            });
+            return;
+        }
+        if let Some(id) = self.active_big() {
+            let input = self.go_to_line.clone();
+            input.update(cx, |st, cx| {
+                st.set_value("", window, cx);
+                st.set_placeholder(tr("行号，或时间（如 15:30、12-11 09:00）", "Line, or a time (15:30, 12-11 09:00)"), window, cx);
+            });
+            let ws = cx.entity().downgrade();
+            window.open_dialog(cx, move |dialog, window, cx| {
+                input.update(cx, |st, cx| st.focus(window, cx));
+                let (input2, ws) = (input.clone(), ws.clone());
+                dialog.title(tr("跳转到行或时间", "Go to Line or Time")).child(Input::new(&input)).on_ok(move |_, _, cx| {
+                    let raw = input2.read(cx).value().to_string();
+                    if raw.contains(':') {
+                        return ws.update(cx, |w, cx| w.big_go_to_time(id, &raw, cx)).unwrap_or(false);
+                    }
+                    let q = raw.replace([',', ' '], "");
                     let Ok(line) = q.trim().parse::<u64>() else { return false };
                     let _ = ws.update(cx, |w, cx| w.big_go_to(id, line, cx));
                     true
@@ -2329,6 +2497,7 @@ impl Render for Workspace {
         let doc_bar = self.render_doc_bar(cx);
         let ide_bar = self.render_ide_bar(cx);
         let crumbs = self.render_crumbs(cx);
+        let next_edit = self.render_next_edit(cx);
         // Before anything reads the active document: focus may have moved
         // to the other pane.
         let other_pane = self.render_other_pane(window, cx);
@@ -2397,6 +2566,7 @@ impl Render for Workspace {
         let column = v_flex()
             .size_full()
             .children(crumbs)
+            .children(next_edit)
             .children(banner)
             .children(doc_bar)
             .children(ide_bar)
@@ -2458,6 +2628,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &QuickOpen, w, cx| this.open_quick_open(w, cx)))
             .on_action(cx.listener(|this, _: &SwitchProject, w, cx| this.open_project_switcher(w, cx)))
+            .on_action(cx.listener(|this, _: &OpenAsLog, w, cx| this.open_as_log(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleNextEdit, w, cx| this.toggle_next_edit(w, cx)))
+            .on_action(cx.listener(|this, _: &ShowPerformance, w, cx| this.show_performance(w, cx)))
+            .on_action(cx.listener(|this, _: &ViewAsHex, w, cx| this.view_as_hex(w, cx)))
+            .on_action(cx.listener(|this, _: &OpenRemote, w, cx| this.open_remote_dialog(w, cx)))
             .on_action(cx.listener(|this, _: &SaveProject, w, cx| this.save_project_dialog(w, cx)))
             .on_action(cx.listener(|this, _: &EditProjects, w, cx| this.edit_projects(w, cx)))
             .on_action(cx.listener(|this, _: &ImportProjects, w, cx| this.import_vscode_projects(w, cx)))
@@ -2545,6 +2720,8 @@ impl Render for Workspace {
             .child(div().flex_1().min_h_0().child(main_area))
             .child(status)
             .children(quick)
+            // Painted last: the frame is done (Help → Performance).
+            .child(canvas(|_, _, _| {}, |_, _, _, _| crate::trace::painted()).absolute().size_0())
     }
 }
 

@@ -355,7 +355,10 @@ pub fn forget(handle: AnyWindowHandle, cx: &mut App) {
     if let Some(ix) = w.entries.iter().position(|e| e.handle == handle) {
         let e = w.entries.remove(ix);
         if let Some(v) = e.view.upgrade() {
-            v.update(cx, |w, _| w.stop_persisting());
+            v.update(cx, |w, cx| {
+                w.remember_project_layout(cx);
+                w.stop_persisting();
+            });
         }
         let dir = cx.global::<Windows>().data_dir.join(&e.slot);
         let _ = std::fs::remove_dir_all(dir);
@@ -424,6 +427,19 @@ pub fn route(paths: Vec<PathBuf>, cx: &mut App) {
     }
     let mut new_folders: Vec<PathBuf> = Vec::new();
     for p in paths {
+        // ssh://host/path: the front window reads it from the server.
+        if p.to_str().is_some_and(|s| s.starts_with("ssh://")) {
+            match wins.first().and_then(|v| Some((v.clone(), handle_of(v, cx)?))) {
+                Some((v, h)) => {
+                    let _ = h.update(cx, |_, window, cx| {
+                        bring_to_front(window);
+                        v.update(cx, |w, cx| w.open_path(p, window, cx));
+                    });
+                }
+                None => open_new(vec![p], cx).detach(),
+            }
+            continue;
+        }
         let p = mojipad_core::file::canonical(&p);
         let target = if p.is_dir() {
             wins.iter().find(|v| v.read(cx).folder().as_ref() == Some(&p)).or_else(|| wins.iter().find(|v| v.read(cx).is_blank(cx)))

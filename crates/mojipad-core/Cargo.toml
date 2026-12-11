@@ -1,6 +1,6 @@
 [package]
 name = "mojipad-core"
-version = "0.13.2"
+version = "0.14.0"
 edition = "2024"
 license = "MIT"
 description = "UI-independent core of Mojipad: encoding detection, buffers, search"

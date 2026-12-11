@@ -11,6 +11,7 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use crate::logline::{Entry, LineFilter, timestamp};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -337,6 +338,141 @@ impl BigFile {
         }
     }
 
+    /// Calls `f(row, bytes)` for each row from `first` on (the line break
+    /// left out), reading in large chunks, while it returns true. Stops at
+    /// what the index has covered; returns the row after the last one seen.
+    pub fn scan_rows(&self, first: u64, cancel: &AtomicBool, mut f: impl FnMut(u64, &[u8]) -> bool) -> u64 {
+        let (from, mut row, limit, rows) = {
+            let i = self.index.lock().unwrap();
+            if first >= i.rows {
+                return first;
+            }
+            let k = ((first / STRIDE) as usize).min(i.starts.len() - 1);
+            (i.starts[k], k as u64 * STRIDE, i.scanned, i.rows)
+        };
+        let utf8 = self.utf8();
+        let mut sp = Splitter::default();
+        let mut buf = vec![0u8; CHUNK];
+        // A row that started in an earlier chunk.
+        let mut carry: Vec<u8> = Vec::new();
+        let mut off = from;
+        let strip = |b: &[u8]| -> usize {
+            let mut n = b.len();
+            if n > 0 && b[n - 1] == b'\n' {
+                n -= 1;
+            }
+            if n > 0 && b[n - 1] == b'\r' {
+                n -= 1;
+            }
+            n
+        };
+        while off < limit && row < rows {
+            if cancel.load(Ordering::Relaxed) || self.closed.load(Ordering::Relaxed) {
+                return row;
+            }
+            let want = buf.len().min((limit - off) as usize);
+            let Ok(n) = read_at(&self.file, &mut buf[..want], off) else { return row };
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n];
+            let mut p = 0;
+            while let Some(q) = sp.next(chunk, p, utf8) {
+                if row >= first {
+                    let ok = if carry.is_empty() {
+                        let b = &chunk[p..q];
+                        f(row, &b[..strip(b)])
+                    } else {
+                        carry.extend_from_slice(&chunk[p..q]);
+                        let n = strip(&carry);
+                        let ok = f(row, &carry[..n]);
+                        carry.clear();
+                        ok
+                    };
+                    if !ok {
+                        return row + 1;
+                    }
+                } else {
+                    carry.clear();
+                }
+                row += 1;
+                p = q;
+            }
+            if row >= first {
+                carry.extend_from_slice(&chunk[p..]);
+            }
+            off += n as u64;
+        }
+        // The last row runs to the end of what was scanned.
+        if row < rows && row >= first {
+            let n = strip(&carry);
+            f(row, &carry[..n]);
+            row += 1;
+        }
+        row
+    }
+
+    /// The rows from `first` on that `filter` shows, handed to `on_rows`
+    /// in batches. `entry`: the log entry going on (see
+    /// [`LineFilter::shows`]). Returns the row to continue from: the last
+    /// row is looked at but not passed, as a growing log adds to it (a
+    /// caller going on from there drops what it got for that row).
+    pub fn filter(&self, first: u64, filter: &LineFilter, entry: &mut Entry, cancel: &AtomicBool, mut on_rows: impl FnMut(&[u64])) -> u64 {
+        let mut batch = Vec::with_capacity(4096);
+        let utf8 = self.utf8();
+        let tail = self.progress().rows.saturating_sub(1);
+        let mut stopped_at = None;
+        let next = self.scan_rows(first, cancel, |row, bytes| {
+            let text = if utf8 { String::from_utf8_lossy(bytes) } else { self.encoding.decode_without_bom_handling(bytes).0 };
+            if row >= tail {
+                let mut e = *entry;
+                if filter.shows(&text, &mut e) {
+                    batch.push(row);
+                }
+                stopped_at = Some(row);
+                return false;
+            }
+            if filter.shows(&text, entry) {
+                batch.push(row);
+                if batch.len() >= 4096 {
+                    on_rows(&batch);
+                    batch.clear();
+                }
+            }
+            true
+        });
+        if !batch.is_empty() {
+            on_rows(&batch);
+        }
+        stopped_at.unwrap_or(next)
+    }
+
+    /// The first row at or after time `key` (see [`crate::logline::timestamp`]),
+    /// for a log in time order. None: no timestamps found.
+    pub fn row_at_time(&self, key: u64) -> Option<u64> {
+        let rows = self.progress().rows;
+        // The time on the first stamped row at or after `r`.
+        let stamp_from = |r: u64| -> Option<(u64, u64)> { self.rows(r, 64).iter().enumerate().find_map(|(i, row)| timestamp(&row.text).map(|t| (r + i as u64, t))) };
+        stamp_from(0)?;
+        let (mut lo, mut hi) = (0u64, rows);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match stamp_from(mid) {
+                Some((at, t)) if t < key => lo = at + 1,
+                Some(_) => hi = mid,
+                // No stamp from here on: the answer is before.
+                None => hi = mid,
+            }
+        }
+        // The stamped row at or after lo.
+        Some(stamp_from(lo).map_or(rows.saturating_sub(1), |(at, _)| at))
+    }
+
+    /// A timestamp near row `r` (for times typed without a date).
+    pub fn timestamp_near(&self, r: u64) -> Option<u64> {
+        self.rows(r, 64).iter().find_map(|row| timestamp(&row.text)).or_else(|| self.rows(0, 64).iter().find_map(|row| timestamp(&row.text)))
+    }
+
     /// The text of rows `a..=b`, if it's no longer than `cap` bytes.
     pub fn text(&self, a: u64, b: u64, cap: usize) -> Option<String> {
         let mut row = a;
@@ -476,6 +612,7 @@ impl BigFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logline::Level;
 
     fn file(name: &str, bytes: &[u8]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mojipad-big-{}-{name}", std::process::id()));
@@ -493,6 +630,63 @@ mod tests {
 
     fn texts(f: &BigFile, first: u64, n: usize) -> Vec<String> {
         f.rows(first, n).into_iter().map(|r| r.text).collect()
+    }
+
+    #[test]
+    fn scanning_rows_across_chunks() {
+        // Rows of varied length, several megabytes, so rows straddle reads;
+        // and one endless line that comes in pieces.
+        let mut body = String::new();
+        for i in 0..60_000 {
+            body.push_str(&format!("{i} {}\r\n", "x".repeat(i % 97)));
+        }
+        body.push_str(&"y".repeat(MAX_ROW * 2 + 5));
+        body.push_str("\nlast");
+        let f = scanned(&file("scanrows", body.as_bytes()));
+        let all = f.progress().rows;
+        let mut seen = Vec::new();
+        let next = f.scan_rows(0, &AtomicBool::new(false), |row, b| {
+            seen.push((row, String::from_utf8(b.to_vec()).unwrap()));
+            true
+        });
+        assert_eq!(next, all);
+        assert_eq!(seen.len() as u64, all);
+        for (row, text) in seen.iter().step_by(997).chain(seen.iter().rev().take(5)) {
+            assert_eq!(*text, texts(&f, *row, 1)[0], "row {row}");
+        }
+        // From the middle, and stopping early.
+        let mut from = Vec::new();
+        let next = f.scan_rows(12_345, &AtomicBool::new(false), |row, b| {
+            from.push((row, b.to_vec()));
+            from.len() < 3
+        });
+        assert_eq!(next, 12_348);
+        assert_eq!(from[0], (12_345, format!("12345 {}", "x".repeat(12_345 % 97)).into_bytes()));
+    }
+
+    #[test]
+    fn filtering_and_times() {
+        let body = "2026-12-11 10:00:00 INFO start\n\
+                    2026-12-11 10:00:05 ERROR boom\n\
+                    \tat Foo.bar(Foo.java:1)\n\
+                    2026-12-11 10:01:00 WARN slow\n\
+                    2026-12-11 10:02:00 ERROR healthcheck\n\
+                    2026-12-11 11:30:00 INFO later\n";
+        let f = scanned(&file("filter", body.as_bytes()));
+        let filter = LineFilter { levels: Level::Error.bit(), exclude: crate::logline::pattern("health", false, false).unwrap(), ..Default::default() };
+        let mut rows = Vec::new();
+        let mut entry = Entry::default();
+        let next = f.filter(0, &filter, &mut entry, &AtomicBool::new(false), |r| rows.extend_from_slice(r));
+        assert_eq!(rows, [1, 2], "the stack trace goes with its error");
+        assert_eq!(next, f.progress().rows - 1, "the last row may grow: looked at again next time");
+        let k = |h, m| crate::logline::key(2026, 12, 11, h, m, 0);
+        assert_eq!(f.row_at_time(k(10, 1)), Some(3));
+        assert_eq!(f.row_at_time(k(10, 0)), Some(0));
+        assert_eq!(f.row_at_time(k(11, 0)), Some(5));
+        assert_eq!(f.row_at_time(k(23, 0)), Some(6), "after the end: the last row");
+        assert_eq!(f.timestamp_near(2), Some(k(10, 1)));
+        let plain = scanned(&file("notimes", b"a\nb\n"));
+        assert_eq!(plain.row_at_time(k(10, 0)), None);
     }
 
     #[test]
@@ -638,6 +832,14 @@ mod bench {
         let mut last = 0;
         let count = f.search(&re, &AtomicBool::new(false), |h| { last = h.row; true }, |_| {});
         println!("search: {count} hits in {:?}, last at row {last}", t.elapsed());
+        let t = std::time::Instant::now();
+        let filter = crate::logline::LineFilter { levels: crate::logline::Level::Error.bit(), ..Default::default() };
+        let mut shown = 0usize;
+        f.filter(0, &filter, &mut Entry::default(), &AtomicBool::new(false), |r| shown += r.len());
+        println!("filter errors only: {shown} rows in {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let at = f.row_at_time(crate::logline::key(2026, 12, 10, 10, 0, 0));
+        println!("go to time: row {at:?} in {:?}", t.elapsed());
         std::fs::remove_file(&p).unwrap();
     }
 }

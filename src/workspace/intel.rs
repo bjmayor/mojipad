@@ -290,11 +290,12 @@ impl Workspace {
             return;
         }
         let lsp = doc.lsp.clone();
+        let shown = doc.ai_shown.clone();
         let ws = cx.weak_entity();
         let name = doc.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         doc.editor.update(cx, |e, _| {
             let l = e.lsp_mut();
-            l.completion_provider = Some(Rc::new(Completion { lsp: lsp.clone(), ws: ws.clone(), name, shown: Default::default() }));
+            l.completion_provider = Some(Rc::new(Completion { lsp: lsp.clone(), ws: ws.clone(), name, shown }));
             l.code_action_providers = vec![Rc::new(Actions { lsp: lsp.clone(), ws })];
             l.inlay_hint_provider = Some(Rc::new(Inlays { lsp }));
         });

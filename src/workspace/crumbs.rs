@@ -43,7 +43,11 @@ impl Workspace {
         let d = self.docs.get(self.active).filter(|d| d.panel.is_none() && d.compare.is_none())?;
         let path = d.path.clone()?;
         let line = d.editor.read(cx).cursor_position().line as usize;
-        let rel: PathBuf = self.sidebar.root.as_ref().and_then(|r| path.strip_prefix(r).ok()).map(|p| p.to_path_buf()).unwrap_or_else(|| path.clone());
+        let rel: PathBuf = match self.remote_of(&path) {
+            // host › var › log › app.log
+            Some(t) => PathBuf::from(t.place()).join(t.path.trim_start_matches('/')),
+            None => self.sidebar.root.as_ref().and_then(|r| path.strip_prefix(r).ok()).map(|p| p.to_path_buf()).unwrap_or_else(|| path.clone()),
+        };
         let symbols = self.symbols_at(line, cx);
         let theme = cx.theme().clone();
         let sep = || div().px_1().text_color(theme.muted_foreground.opacity(0.6)).child("›");

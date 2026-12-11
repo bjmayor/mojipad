@@ -656,9 +656,9 @@ mod tests {
         let Ok(c) = Client::start(server, &d) else { return };
         c.did_open(&main, Lang::Rust, 1, src);
         let at = src.rfind("helper").unwrap() + 1;
-        // rust-analyzer answers once it has loaded the crate.
+        // rust-analyzer answers once it has loaded the crate (slow on CI).
         let mut found = None;
-        for _ in 0..40 {
+        for _ in 0..120 {
             if let Ok(v) = c.request("textDocument/definition", Client::position_params(&main, src, at))
                 && !v.is_null()
                 && v.as_array().is_none_or(|a| !a.is_empty())

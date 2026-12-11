@@ -68,6 +68,50 @@ impl SessionTab {
     }
 }
 
+/// Where a project's layout is kept once its window closes.
+pub fn project_layout_file(data_dir: &Path, folder: &Path) -> PathBuf {
+    // FNV-1a of the path: stable across runs and platforms.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in folder.to_string_lossy().as_bytes() {
+        h = (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    let name: String = folder
+        .file_name()
+        .map(|n| n.to_string_lossy().chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(40).collect())
+        .unwrap_or_default();
+    data_dir.join("project-layouts").join(format!("{name}-{h:016x}.json"))
+}
+
+/// Keep a project's layout (its files, cursors, expanded folders) for the
+/// next time it opens. Unsaved text isn't kept: the files reopen from disk.
+pub fn save_project_layout(data_dir: &Path, session: &Session) -> io::Result<()> {
+    let Some(folder) = session.folder.as_ref() else { return Ok(()) };
+    let mut tabs = Vec::new();
+    let mut active = 0;
+    for (i, t) in session.tabs.iter().enumerate() {
+        if t.path.is_none() {
+            continue;
+        }
+        if i == session.active {
+            active = tabs.len();
+        }
+        tabs.push(SessionTab { dirty: false, disk_len: None, disk_mtime_ms: None, ..t.clone() });
+    }
+    let layout = Session { tabs, active, ..session.clone() };
+    let file = project_layout_file(data_dir, folder);
+    if let Some(d) = file.parent() {
+        fs::create_dir_all(d)?;
+    }
+    let json = serde_json::to_vec_pretty(&layout).map_err(io::Error::other)?;
+    crate::file::write(&file, &json).map(|_| ())
+}
+
+/// The layout `folder` had when its window last closed.
+pub fn load_project_layout(data_dir: &Path, folder: &Path) -> Option<Session> {
+    let data = fs::read(project_layout_file(data_dir, folder)).ok()?;
+    serde_json::from_slice::<Session>(&data).ok().filter(|s| s.folder.as_deref() == Some(folder))
+}
+
 pub struct SessionStore {
     dir: PathBuf,
 }
@@ -127,6 +171,40 @@ impl SessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_layouts_keep_files_not_unsaved_text() {
+        let dir = std::env::temp_dir().join(format!("mojipad-layout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tab = |id: u64, path: Option<&str>, dirty: bool| SessionTab {
+            id,
+            path: path.map(PathBuf::from),
+            encoding: "UTF-8".into(),
+            bom: false,
+            line_ending: "LF".into(),
+            dirty,
+            cursor: (id as u32, 1),
+            disk_len: Some(3),
+            disk_mtime_ms: Some(5),
+        };
+        let folder = PathBuf::from("/work/shop");
+        let s = Session {
+            tabs: vec![tab(1, None, true), tab(2, Some("/work/shop/a.rs"), true), tab(3, Some("/work/shop/b.rs"), false)],
+            active: 2,
+            folder: Some(folder.clone()),
+            expanded: vec![PathBuf::from("/work/shop/src")],
+            sidebar_hidden: false,
+        };
+        save_project_layout(&dir, &s).unwrap();
+        let l = load_project_layout(&dir, &folder).unwrap();
+        assert_eq!(l.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [2, 3], "untitled tabs aren't kept");
+        assert!(l.tabs.iter().all(|t| !t.dirty && t.disk_len.is_none()));
+        assert_eq!((l.active, l.tabs[1].cursor), (1, (3, 1)));
+        assert_eq!(l.expanded, s.expanded);
+        assert!(load_project_layout(&dir, Path::new("/work/other")).is_none());
+        assert_ne!(project_layout_file(&dir, &folder), project_layout_file(&dir, Path::new("/elsewhere/shop")));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn tab(id: u64, dirty: bool) -> SessionTab {
         SessionTab {

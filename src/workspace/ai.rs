@@ -165,6 +165,12 @@ impl Workspace {
         if !self.settings.ai.inline_completion {
             return None;
         }
+        self.ai_completion_endpoint()
+    }
+
+    /// The completion provider, if set up (inline suggestions and next-edit
+    /// predictions use it).
+    pub(super) fn ai_completion_endpoint(&self) -> Option<Endpoint> {
         let id = self.settings.ai.completion_id().to_string();
         let target = self.settings.ai.completion_target();
         let key = self.ai.store.find(&id).map(|(k, _)| k);
@@ -820,6 +826,11 @@ impl Workspace {
     /// Suggest while typing on or off (tests).
     pub fn set_ai_inline(&mut self, on: bool) {
         self.settings.ai.inline_completion = on;
+    }
+
+    pub fn set_ai_next_edit(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.ai.next_edit = on;
+        self.next_edit_tab_changed(cx);
     }
 
     /// Start a job by name ("polish", "translate", … or an instruction).

@@ -155,10 +155,15 @@ impl Workspace {
             cx.defer(move |cx| crate::windows::route(vec![dir], cx));
             return;
         }
+        // An empty window: the project's files from last time come back.
+        let fresh = self.sidebar.root.is_none() && (self.docs.is_empty() || self.shows_start(cx));
         if self.sidebar.root.as_ref() != Some(&dir) {
             self.sidebar = Sidebar { root: Some(dir.clone()), ..Default::default() };
         }
         self.sidebar.hidden = false;
+        if fresh {
+            self.restore_project_layout(&dir, window, cx);
+        }
         self.add_recent(&dir, cx);
         self.projects.borrow_mut().add(&dir);
         self.rebuild_tree();
@@ -171,6 +176,7 @@ impl Workspace {
     }
 
     pub(super) fn close_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_project_layout(cx);
         self.sidebar = Sidebar::default();
         cx.defer(crate::ide::folders_changed);
         self.start_index(cx);

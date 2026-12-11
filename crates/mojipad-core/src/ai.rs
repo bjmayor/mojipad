@@ -170,6 +170,8 @@ pub struct Settings {
     pub completion_provider: String,
     /// Their model ("" = the provider's completion default).
     pub completion_model: String,
+    /// After an edit, predict the next one elsewhere in the file (Tab to go).
+    pub next_edit: bool,
 }
 
 impl Default for Settings {
@@ -181,6 +183,7 @@ impl Default for Settings {
             inline_completion: false,
             completion_provider: String::new(),
             completion_model: String::new(),
+            next_edit: false,
         }
     }
 }
@@ -926,6 +929,77 @@ fn complete_with(ep: &Endpoint, prefix: &str, suffix: &str, file_name: &str, fim
         return Ok(String::new());
     }
     Ok(clean_completion(prefix, suffix, &out))
+}
+
+/// A predicted next edit: on line `line` (1-based), replace `old` with `new`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NextEdit {
+    pub line: usize,
+    pub old: String,
+    pub new: String,
+}
+
+const NEXT_EDIT_SYSTEM: &str = "You predict the programmer's next edit. You are given a file (with line numbers) and the edit they just made. \
+If that edit implies another change elsewhere in the file (a renamed variable used again, a changed signature's callers, a repeated pattern, a matching field), \
+answer with exactly one JSON object: {\"line\": <line number>, \"old\": \"<exact text on that line to replace>\", \"new\": \"<replacement>\"}. \
+\"old\" must be copied exactly from that line (without the line number) and be as short as possible while unique on the line. \
+If no further edit is clearly needed, answer {\"none\": true}. Answer with the JSON only.";
+
+/// The lines that changed between two versions of a text: (first line
+/// 1-based, the lines before, the lines after). None: nothing changed.
+pub fn edit_region(before: &str, after: &str) -> Option<(usize, String, String)> {
+    if before == after {
+        return None;
+    }
+    let a: Vec<&str> = before.split('\n').collect();
+    let b: Vec<&str> = after.split('\n').collect();
+    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let max_suf = a.len().min(b.len()) - pre;
+    let suf = a.iter().rev().zip(b.iter().rev()).take(max_suf).take_while(|(x, y)| x == y).count();
+    Some((pre + 1, a[pre..a.len() - suf].join("\n"), b[pre..b.len() - suf].join("\n")))
+}
+
+/// The model's answer, if it names an edit.
+pub fn parse_next_edit(reply: &str) -> Option<NextEdit> {
+    let start = reply.find('{')?;
+    let end = reply.rfind('}')?;
+    let v: Value = serde_json::from_str(reply.get(start..=end)?).ok()?;
+    let line = v.get("line")?.as_u64()? as usize;
+    let old = v.get("old")?.as_str()?.to_string();
+    let new = v.get("new")?.as_str()?.to_string();
+    (line > 0 && !old.is_empty() && old != new).then_some(NextEdit { line, old, new })
+}
+
+/// Lines `a..=b` (1-based) of `text`, numbered.
+fn numbered(text: &str, a: usize, b: usize) -> String {
+    text.split('\n').enumerate().skip(a.saturating_sub(1)).take(b + 1 - a.max(1)).map(|(i, l)| format!("{:>5}| {l}\n", i + 1)).collect()
+}
+
+/// Ask for the edit that follows the one just made (`changed`: from
+/// [`edit_region`]) in `text`. Only edits that still match the text come
+/// back.
+pub fn next_edit(ep: &Endpoint, file_name: &str, text: &str, changed: &(usize, String, String), cancel: &Arc<AtomicBool>) -> Result<Option<NextEdit>, Failure> {
+    let lines = text.split('\n').count();
+    // The file, or 300 lines around the edit.
+    let (a, b) = if lines <= 400 { (1, lines) } else { (changed.0.saturating_sub(150).max(1), (changed.0 + 150).min(lines)) };
+    let user = format!(
+        "File: {file_name}\n\n{}\nThe edit just made, at line {}:\n--- before\n{}\n+++ after\n{}\n",
+        numbered(text, a, b),
+        changed.0,
+        tail(&changed.1, 1500),
+        tail(&changed.2, 1500)
+    );
+    let ask = Ask { system: NEXT_EDIT_SYSTEM.into(), user, quick: true };
+    let mut out = String::new();
+    let fin = stream_for(ep, &ask, COMPLETE_SECS * 2, cancel, &mut |c| {
+        if let Chunk::Text(t) = c {
+            out.push_str(&t);
+        }
+    })?;
+    if fin.cancelled {
+        return Ok(None);
+    }
+    Ok(parse_next_edit(&out).filter(|e| text.split('\n').nth(e.line - 1).is_some_and(|l| l.contains(&e.old))))
 }
 
 /// The provider's model list.
@@ -1683,6 +1757,60 @@ mod tests {
     }
 
     #[test]
+    fn next_edit_parts() {
+        assert_eq!(edit_region("a\nb\nc\n", "a\nB\nc\n"), Some((2, "b".into(), "B".into())));
+        assert_eq!(edit_region("a\nc", "a\nb\nc"), Some((2, String::new(), "b".into())));
+        assert_eq!(edit_region("x", "x"), None);
+        assert_eq!(
+            parse_next_edit("Sure:\n```json\n{\"line\": 12, \"old\": \"user_id\", \"new\": \"account_id\"}\n```"),
+            Some(NextEdit { line: 12, old: "user_id".into(), new: "account_id".into() })
+        );
+        assert_eq!(parse_next_edit("{\"none\": true}"), None);
+        assert_eq!(parse_next_edit("{\"line\": 3, \"old\": \"a\", \"new\": \"a\"}"), None);
+        assert_eq!(numbered("x\ny\nz", 2, 3), "    2| y\n    3| z\n");
+    }
+
+    #[test]
+    fn next_edit_through_curl() {
+        use std::io::Write as _;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for reply in [r#"{"line": 3, "old": "user_id", "new": "account_id"}"#, r#"{"line": 3, "old": "not there", "new": "x"}"#] {
+                let (mut s, _) = l.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 16384];
+                loop {
+                    let n = s.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    let t = String::from_utf8_lossy(&req);
+                    if let Some(h) = t.find("\r\n\r\n") {
+                        let len = t[..h].lines().find_map(|x| x.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                        if req.len() >= h + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                seen.push(String::from_utf8_lossy(&req).to_string());
+                let body = format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":{"content": reply},"finish_reason":"stop"}]}));
+                s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}").as_bytes()).unwrap();
+            }
+            seen
+        });
+        let e = ep(Format::OpenAi, &base, "m");
+        let text = "fn f(account_id: u32) {\n    log(account_id);\n    save(user_id);\n}";
+        let changed = edit_region("fn f(user_id: u32) {", "fn f(account_id: u32) {").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let got = next_edit(&e, "a.rs", text, &changed, &cancel).unwrap();
+        assert_eq!(got, Some(NextEdit { line: 3, old: "user_id".into(), new: "account_id".into() }));
+        // An answer that doesn't match the line is dropped.
+        assert_eq!(next_edit(&e, "a.rs", text, &changed, &cancel).unwrap(), None);
+        let seen = server.join().unwrap();
+        assert!(seen[0].contains("    3|     save(user_id);") && seen[0].contains("--- before"), "{}", seen[0]);
+    }
+
+    #[test]
     fn completes_through_curl() {
         use std::io::Write as _;
         use std::net::TcpListener;
@@ -1841,6 +1969,26 @@ mod live {
         match models(&ep) {
             Ok(m) => println!("models: {m:?}"),
             Err(e) => println!("models: {e}"),
+        }
+    }
+
+    /// A real model predicting the next edit.
+    #[test]
+    #[ignore]
+    fn live_next_edit() {
+        let id = std::env::var("MOJIPAD_LIVE_AI").unwrap_or_else(|_| "minimax".into());
+        let store = KeyStore::File(std::env::temp_dir().join("mojipad-live-none.json"));
+        let (key, _) = store.find(&id).expect("key in the environment");
+        let settings = Settings { provider: id.clone(), ..Default::default() };
+        let ep = Endpoint::new(settings.completion_target(), key, "");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let before = "struct Order {\n    user_id: u64,\n    total: f64,\n}\n\nfn load(db: &Db, user_id: u64) -> Vec<Order> {\n    db.query(\"SELECT * FROM orders WHERE user_id = ?\", user_id)\n}\n\nfn total(orders: &[Order], user_id: u64) -> f64 {\n    orders.iter().filter(|o| o.user_id == user_id).map(|o| o.total).sum()\n}\n";
+        let after = before.replacen("    user_id: u64,", "    customer_id: u64,", 1);
+        let changed = edit_region(before, &after).unwrap();
+        for _ in 0..2 {
+            let t = std::time::Instant::now();
+            let r = next_edit(&ep, "orders.rs", &after, &changed, &cancel);
+            println!("{} in {:?}: {r:?}", ep.model, t.elapsed());
         }
     }
 

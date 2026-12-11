@@ -1,6 +1,19 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.14 / 新功能 — logs, servers, and an AI that knows what's next
+
+- **Logs**: ERROR / WARN in color; "Matching lines only" with an exclude box and level buttons (1 GB in about a second, stack traces kept with their error, live while following); Go to Line takes a time (`15:30`). `*.log` files over 2 MB open in the log view; View → Open in Log View for any file.
+  日志：ERROR / WARN 上色；「只看匹配行」+ 排除框 + 级别按钮（1GB 约一秒，堆栈跟着所属错误，跟随末尾时实时过滤）；「跳转到行」可输入时间（`15:30`）。超过 2MB 的 `*.log` 用日志视图打开；任何文件都可「显示 → 用日志视图打开」。
+- **Files on servers over SSH**: File → Open Remote File, or `mojipad ssh://host/path`. Your ssh config and keys; nothing to install on the server. Edit and save back (checked against changes on the server), follow remote logs live.
+  SSH 打开服务器上的文件：「文件 → 打开远程文件」或 `mojipad ssh://host/path`。用你的 ssh 配置和密钥，服务器上不用装东西；编辑后存回（会先检查服务器上有没有被改过），远程日志可实时跟随。
+- **Projects remember their files**: close a project window, and next time its tabs, cursors and expanded folders come back.
+  项目记住打开的文件：关掉项目窗口，下次打开时标签页、光标和展开的文件夹都会回来。
+- **Predict Next Edit** (AI menu): after an edit, the AI names the next place to change; Tab goes there, Tab again changes it.
+  预测下一处修改（「AI」菜单）：改完一处，AI 指出下一处要改的地方，Tab 跳过去，再按 Tab 改好。
+- **Hex view** for binary files (go to offset, copy), View → View as Hex for any file; **Help → Performance** shows start-up time, keystroke-to-frame latency and memory, measured.
+  二进制文件以十六进制显示（跳转偏移、复制），任何文件可「显示 → 以十六进制查看」；「帮助 → 性能」显示实测的启动时间、按键到画面延迟和内存。
+
 ### What's new in 0.13.2 / 新功能 — let AI manage your projects
 
 - **`mojipad project` on the command line** — `list [--all] [--json]`, `add <folder> --name … --tag …`, `remove`, `add-git-base`, `import-vscode`: for scripts and AI agents (Claude Code, Codex …). `--all` lists candidates with how recently each was used and their languages.

@@ -58,7 +58,18 @@ recovered exactly in 89–100% of cases.
 **Fast.** A 100 MB log opens in about half a second and stays responsive.
 Bigger files (over 64 MB) open in a read-only large-file view: a 1 GB log
 opens in a few milliseconds using about 2 MB of memory, with find (regex),
-go to line, copy and Follow for logs that keep growing.
+go to line, copy and Follow for logs that keep growing. Help → Performance
+shows the numbers on your machine (start-up, keystroke to frame, memory).
+
+**Reads logs.** Logs (`*.log` over 2 MB, or View → Open in Log View) show
+ERROR / WARN in color; "Matching lines only" with an exclude box and level
+buttons filters a gigabyte in about a second — stack traces stay with their
+error, and it keeps filtering while you Follow. Go to Line also takes a
+time: `15:30` or `12-11 09:00`. Files on servers open over SSH (File → Open
+Remote File, or `mojipad ssh://host/var/log/app.log`): your ssh config and
+keys, nothing installed on the server; edit and save back (with a check
+that nobody changed it meanwhile), or follow a remote log live. Binary files
+open as hex.
 
 **Trustworthy.** No telemetry, no account. Nothing goes online unless you
 ask for it (AI with your own key, Git fetch/push, installing a language
@@ -216,6 +227,13 @@ and the like. The switcher shows open projects, saved ones (most recently
 used first), folders opened before and the repositories found; pick one and
 its window comes up (or it opens).
 
+A project's window remembers its files: close it, and the next time the
+project opens its tabs, cursors and expanded folders come back.
+
+**Predict Next Edit** (AI menu, off by default): after an edit, pause and
+the AI names the next place that has to change (a renamed field's other
+uses …); Tab goes there, Tab again makes the change.
+
 Projects from the command line, for scripts and AI agents:
 
 ```
@@ -351,10 +369,10 @@ the BOM, convert line endings.
 
 ## Status
 
-Version 0.13. Planned next:
+Version 0.14. Planned next:
 - **Large files, editable:** today files over 64 MB open read-only (Open in
   Editor works up to 1 GB).
-- **Polish:** faster start-up, built-in frame-time measurement.
+- **Remote folders:** a server's folder in the file tree, not just single files.
 
 
 Not planned: plugins, debugging/building/running code.

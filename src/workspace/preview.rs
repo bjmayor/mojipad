@@ -119,6 +119,10 @@ impl Workspace {
             }
             return;
         }
+        if what == "log-errors" {
+            self.big_debug_levels(&[mojipad_core::logline::Level::Error, mojipad_core::logline::Level::Warn], cx);
+            return;
+        }
         if what == "timeline" || what == "problems" {
             self.sidebar.view = if what == "timeline" { super::sidebar::SideView::Timeline } else { super::sidebar::SideView::Problems };
             cx.notify();

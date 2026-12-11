@@ -40,6 +40,11 @@ actions!(
         ToggleSidebar,
         QuickOpen,
         SwitchProject,
+        OpenAsLog,
+        ToggleNextEdit,
+        ShowPerformance,
+        ViewAsHex,
+        OpenRemote,
         SaveProject,
         EditProjects,
         ImportProjects,
@@ -321,6 +326,7 @@ fn menu_bar(recent: &[PathBuf]) -> Vec<Menu> {
         MenuItem::action(tr("新建窗口", "New Window"), NewWindow),
         MenuItem::action(tr("打开…", "Open…"), OpenFile),
         MenuItem::action(tr("打开文件夹…", "Open Folder…"), OpenFolder),
+        MenuItem::action(tr("打开远程文件（SSH）…", "Open Remote File (SSH)…"), OpenRemote),
         MenuItem::submenu(Menu::new(tr("打开最近", "Open Recent")).items({
             let mut items: Vec<MenuItem> = recent
                 .iter()
@@ -433,6 +439,7 @@ fn menu_bar(recent: &[PathBuf]) -> Vec<Menu> {
         MenuItem::action(tr("AI 对话", "AI Chat"), ToggleChat),
         MenuItem::action(tr("新对话", "New Chat"), NewChat),
         MenuItem::action(tr("边写边补全（代码）", "Suggest While Typing (Code)"), ToggleAiInline),
+        MenuItem::action(tr("预测下一处修改", "Predict Next Edit"), ToggleNextEdit),
         MenuItem::separator(),
         MenuItem::action(tr("AI 设置…", "AI Settings…"), AiSettings),
     ]));
@@ -441,6 +448,8 @@ fn menu_bar(recent: &[PathBuf]) -> Vec<Menu> {
         MenuItem::action(tr("左右分屏", "Split Editor"), SplitEditor),
         MenuItem::action(tr("侧边栏", "Sidebar"), ToggleSidebar),
         MenuItem::action(tr("预览（Markdown / HTML）", "Preview (Markdown / HTML)"), TogglePreview),
+        MenuItem::action(tr("用日志视图打开", "Open in Log View"), OpenAsLog),
+        MenuItem::action(tr("以十六进制查看", "View as Hex"), ViewAsHex),
         MenuItem::action(tr("在浏览器中打开", "Open in Browser"), OpenInBrowser),
         MenuItem::separator(),
         MenuItem::action(tr("终端", "Terminal"), ToggleTerminal),
@@ -456,6 +465,7 @@ fn menu_bar(recent: &[PathBuf]) -> Vec<Menu> {
         MenuItem::action(tr("缩小", "Zoom Out"), ZoomOut),
         MenuItem::action(tr("实际大小", "Actual Size"), ZoomReset),
     ]));
+    menus.push(Menu::new(tr("帮助", "Help")).items([MenuItem::action(tr("性能…", "Performance…"), ShowPerformance)]));
     menus.push(Menu::new(tr("窗口", "Window")).items([
         MenuItem::action(tr("最小化", "Minimize"), Minimize),
         MenuItem::separator(),
