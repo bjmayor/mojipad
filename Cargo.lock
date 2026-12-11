@@ -4532,7 +4532,7 @@ dependencies = [
 
 [[package]]
 name = "mojipad"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -4552,7 +4552,7 @@ dependencies = [
 
 [[package]]
 name = "mojipad-core"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",

@@ -1829,6 +1829,198 @@ fn mock_model(replies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<Stri
 }
 
 #[gpui_kit::test]
+async fn status_bar_says_who_changed_the_line(cx: &mut TestAppContext) {
+    if std::process::Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = scratch("lineblame");
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let git = |args: &[&str], who: &str| {
+        let ok = std::process::Command::new("git")
+            .args(["-c", &format!("user.name={who}"), "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(&proj)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"], "x");
+    std::fs::write(proj.join("a.rs"), "fn one() {}\n").unwrap();
+    git(&["add", "-A"], "x");
+    git(&["commit", "-qm", "Add one"], "Ann");
+    std::fs::write(proj.join("a.rs"), "fn one() {}\nfn two() {}\n").unwrap();
+    git(&["commit", "-qam", "Add two"], "Bo");
+    let (_h, view) = open(cx, &dir.join("data"), vec![proj.join("a.rs")]).await;
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).status_blame_text(cx)).is_some()), "no blame");
+    assert_eq!(cx.update(|cx| view.read(cx).status_blame_text(cx)).unwrap(), "Ann · Add one");
+    cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(14, cx)));
+    assert_eq!(cx.update(|cx| view.read(cx).status_blame_text(cx)).unwrap(), "Bo · Add two");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn pull_request_from_source_control(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    use std::os::unix::fs::PermissionsExt;
+    if std::process::Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = scratch("pr");
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@example.com"]).args(args).current_dir(&proj).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(proj.join("a.txt"), "a\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "Start"]);
+    let origin = dir.join("origin.git");
+    git(&["init", "-q", "--bare", origin.to_str().unwrap()]);
+    git(&["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&["remote", "add", "upstream", "https://github.com/someone/proj.git"]);
+    git(&["push", "-q", "-u", "origin", "main"]);
+    git(&["checkout", "-q", "-b", "fix-typo"]);
+    std::fs::write(proj.join("a.txt"), "b\n").unwrap();
+    git(&["commit", "-qam", "Fix the typo in a.txt"]);
+    let gh = dir.join("gh");
+    std::fs::write(&gh, "#!/bin/sh\necho \"$@\" > \"$0.args\"\necho https://github.com/someone/proj/pull/3\n").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // SAFETY: only this test runs gh.
+    unsafe { std::env::set_var("MOJIPAD_GH", &gh) };
+
+    let (h, view) = open(cx, &dir.join("data"), vec![proj.clone()]).await;
+    assert!(
+        wait_for(cx, |cx| cx.update(|cx| view.read(cx).source_control_summary()).is_some_and(|s| s.0.as_deref() == Some("fix-typo"))),
+        "repo not read"
+    );
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_pr_dialog_for_test(window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| cx.update_window(h, |_, window, cx| window.has_active_dialog(cx)).unwrap()), "no PR dialog");
+    cx.update_window(h, |_, window, cx| window.click("pr-create", cx)).unwrap();
+    let args_file = dir.join("gh.args");
+    assert!(wait_for(cx, |_| args_file.exists()), "gh not run");
+    let args = std::fs::read_to_string(&args_file).unwrap();
+    assert!(args.starts_with("pr create --title Fix the typo in a.txt --body  --base main"), "{args}");
+    // The branch was pushed first.
+    let pushed = std::process::Command::new("git").args(["branch", "--list", "fix-typo"]).current_dir(&origin).output().unwrap();
+    assert!(String::from_utf8_lossy(&pushed.stdout).contains("fix-typo"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+async fn http_files_send_requests(cx: &mut TestAppContext) {
+    use std::io::{Read, Write};
+    let dir = scratch("http");
+    std::fs::create_dir_all(&dir).unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut req = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = s.read(&mut buf).unwrap();
+            req.extend_from_slice(&buf[..n]);
+            let t = String::from_utf8_lossy(&req);
+            if let Some(h) = t.find("\r\n\r\n") {
+                let len = t[..h].lines().find_map(|x| x.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                if req.len() >= h + 4 + len {
+                    break;
+                }
+            }
+        }
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":true,\"user\":{\"name\":\"Ann\"}}").unwrap();
+        String::from_utf8_lossy(&req).to_string()
+    });
+    std::fs::write(dir.join("http-client.env.json"), format!(r#"{{"dev": {{"base": "http://127.0.0.1:{port}"}}}}"#)).unwrap();
+    let file = dir.join("api.http");
+    std::fs::write(&file, "@token = abc\n\n### Who am I\nGET {{base}}/me\nAuthorization: Bearer {{token}}\n").unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(30, cx)));
+    cx.update_window(h, |_, window, cx| window.press("secondary-enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).http_last()).is_some()), "no response");
+    let (status, body) = cx.update(|cx| view.read(cx).http_last()).unwrap().unwrap();
+    assert_eq!(status, 200);
+    assert!(body.contains("\"name\": \"Ann\""), "pretty JSON: {body}");
+    let seen = server.join().unwrap();
+    assert!(seen.starts_with("GET /me HTTP/1.1") && seen.contains("Authorization: Bearer abc"), "{seen}");
+    // The text is untouched (⌘↩ didn't type a line break).
+    assert!(!cx.update(|cx| view.read(cx).tabs(cx)[0].dirty));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+async fn csv_files_open_as_a_table(cx: &mut TestAppContext) {
+    let dir = scratch("csv");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("城市.csv");
+    let text = "城市,人口（万）,备注\r\n北京,2189,首都\r\n上海,2487,\"经济, 金融中心\"\r\n深圳,1768,\r\n";
+    let (gbk, _, _) = GBK.encode(text);
+    std::fs::write(&file, &gbk).unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    let table = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).csv_table(cx));
+    assert!(wait_for(cx, |cx| table(cx).is_some_and(|(_, rows)| rows.len() == 3)), "{:?}", table(cx));
+    let (header, rows) = table(cx).unwrap();
+    assert_eq!(header, ["城市", "人口（万）", "备注"]);
+    assert_eq!(rows[1], ["上海", "2487", "经济, 金融中心"]);
+
+    // Filter; sort by population (as numbers), largest first.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.csv_filter_sort("圳", None, window, cx))).unwrap();
+    assert_eq!(table(cx).unwrap().1, [["深圳", "1768", ""]]);
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.csv_filter_sort("", Some((1, false)), window, cx))).unwrap();
+    let firsts: Vec<String> = table(cx).unwrap().1.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(firsts, ["上海", "北京", "深圳"]);
+
+    // Change a cell (the shown first row is 上海): only that row is rewritten.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.csv_change_shown(0, 2, "金融中心", window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| table(cx).is_some_and(|(_, rows)| rows.iter().any(|r| r[2] == "金融中心"))));
+    // The text is hidden: the keyboard isn't left with it (⌘S works).
+    assert_eq!(cx.update_window(h, |_, window, cx| view.read(cx).focus_owner(window, cx)).unwrap(), "workspace");
+    cx.update_window(h, |_, window, cx| window.press("secondary-s", cx)).unwrap();
+    let saved = std::fs::read(&file).unwrap();
+    let (back, _, bad) = GBK.decode(&saved);
+    assert!(!bad);
+    assert_eq!(back, "城市,人口（万）,备注\r\n北京,2189,首都\r\n上海,2487,金融中心\r\n深圳,1768,\r\n", "still GBK, still CRLF, one cell changed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+async fn pasting_a_screenshot_into_markdown(cx: &mut TestAppContext) {
+    let dir = scratch("mdpaste");
+    std::fs::create_dir_all(&dir).unwrap();
+    let md = dir.join("notes.md");
+    std::fs::write(&md, "# Notes\n\n").unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![md.clone()]).await;
+    cx.update(|cx| view.update(cx, |w, cx| w.set_cursor_offset(9, cx)));
+    const PNG: [u8; 68] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 96, 0, 0, 0, 6, 0, 2, 48, 129, 208, 47, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec())));
+    cx.update_window(h, |_, window, cx| window.press("secondary-v", cx)).unwrap();
+    cx.run_until_parked();
+    let text = cx.update(|cx| view.read(cx).tabs(cx)[0].text.clone());
+    let link = text.lines().find(|l| l.starts_with("![notes-")).unwrap_or_else(|| panic!("{text:?}")).to_string();
+    let file = link.split("](").nth(1).unwrap().trim_end_matches(')');
+    assert!(file.starts_with("images/notes-") && file.ends_with(".png"), "{link}");
+    assert_eq!(std::fs::read(dir.join(file)).unwrap(), PNG);
+    // Text still pastes as text.
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("plain words".into()));
+    cx.update_window(h, |_, window, cx| window.press("secondary-v", cx)).unwrap();
+    assert!(cx.update(|cx| view.read(cx).tabs(cx)[0].text.clone()).contains("plain words"));
+    // Not Markdown: no picture saved.
+    let txt = dir.join("a.txt");
+    std::fs::write(&txt, "x").unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(txt.clone(), window, cx))).unwrap();
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec())));
+    cx.update_window(h, |_, window, cx| window.press("secondary-v", cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_dir(dir.join("images")).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
 async fn chat_box_takes_paste(cx: &mut TestAppContext) {
     let dir = scratch("chatpaste");
     let (h, view) = open(cx, &dir.join("data"), vec![]).await;
@@ -1936,6 +2128,32 @@ async fn remote_files_over_ssh(cx: &mut TestAppContext) {
         cx.update(|cx| view.read(cx).big_view_rows(80)).last()
     );
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.big_view_toggle_follow(window, cx))).unwrap();
+
+    // A folder on the server: its files in the tree (no .git), search runs
+    // there, a hit opens the file at its line.
+    std::fs::create_dir_all(server.join("site/.git")).unwrap();
+    std::fs::create_dir_all(server.join("site/src")).unwrap();
+    std::fs::write(server.join("site/src/user.php"), "<?php\n// users\n$user_id = get_user();\n").unwrap();
+    std::fs::write(server.join("site/index.php"), "<?php require 'src/user.php';\n").unwrap();
+    let url = format!("ssh://web1{}/", server.join("site").display());
+    let (h2, view2) = open(cx, &dir.join("data2"), vec![]).await;
+    cx.update_window(h2, |_, window, cx| view2.update(cx, |w, cx| w.open_path(PathBuf::from(&url), window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view2.read(cx).tree_rows()) == ["src/", "index.php"]), "{:?}", cx.update(|cx| view2.read(cx).tree_rows()));
+    let root = cx.update(|cx| view2.read(cx).folder()).unwrap();
+    cx.update_window(h2, |_, window, cx| {
+        window.press("secondary-shift-f", cx);
+        window.input("USER_ID", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view2.read(cx).folder_search_results()).is_empty()), "no remote search results");
+    assert_eq!(cx.update(|cx| view2.read(cx).folder_search_results()), [(root.join("src/user.php"), 2, "$user_id = get_user();".to_string())]);
+    cx.update_window(h2, |_, window, cx| view2.update(cx, |w, cx| w.open_search_result(0, 0, window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view2.read(cx).selected_text(cx)) == "user_id"), "{:?}", cx.update(|cx| view2.read(cx).selected_text(cx)));
+    // Renaming is done on the server, not in the local copy.
+    let r = cx.update_window(h2, |_, window, cx| view2.update(cx, |w, cx| w.tree_rename(&root.join("index.php"), "main.php", window, cx))).unwrap();
+    assert!(r.is_err());
+    assert!(server.join("site/index.php").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

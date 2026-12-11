@@ -25,6 +25,8 @@ impl Target {
     /// `ssh://[user@]host[:port]/path` or `[user@]host:/path` (`host:~/x` too).
     pub fn parse(s: &str) -> Option<Target> {
         let s = s.trim();
+        // "host:/var/www/" — a folder.
+        let s = if s.len() > 1 && s.ends_with('/') && !s.ends_with(":/") { s.trim_end_matches('/') } else { s };
         if let Some(rest) = s.strip_prefix("ssh://") {
             let (auth, path) = rest.split_once('/')?;
             let (host, port) = match auth.rsplit_once(':') {
@@ -98,6 +100,14 @@ impl Target {
     }
 }
 
+/// Folders not listed or searched in a remote folder.
+pub const SKIP_DIRS: [&str; 8] = [".git", "node_modules", "vendor", "target", ".venv", "__pycache__", ".idea", "dist"];
+
+/// Any text as one argument for the remote shell.
+pub fn quote_arg(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
 /// The path for the remote shell: single-quoted, "~/" left for it to expand.
 pub fn quote(path: &str) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
@@ -115,7 +125,8 @@ pub struct Stat {
     pub mtime: u64,
 }
 
-/// Kept next to a local copy (`<copy>.mojipad-remote`).
+/// Kept for each local copy, outside the copies (`<cache>/.meta/…`), so a
+/// remote folder's tree shows only its files.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Meta {
     pub stat: Stat,
@@ -125,19 +136,23 @@ pub struct Meta {
     pub local_len: u64,
 }
 
-fn meta_path(local: &Path) -> PathBuf {
-    let mut s = local.as_os_str().to_owned();
-    s.push(".mojipad-remote");
-    PathBuf::from(s)
+fn meta_path(root: &Path, local: &Path) -> Option<PathBuf> {
+    let rel = local.strip_prefix(root).ok()?;
+    let mut p = root.join(".meta").join(rel).into_os_string();
+    p.push(".json");
+    Some(PathBuf::from(p))
 }
 
-pub fn load_meta(local: &Path) -> Option<Meta> {
-    serde_json::from_slice(&fs::read(meta_path(local)).ok()?).ok()
+/// What was noted for the copy `local` under the cache `root`.
+pub fn load_meta(root: &Path, local: &Path) -> Option<Meta> {
+    serde_json::from_slice(&fs::read(meta_path(root, local)?).ok()?).ok()
 }
 
-pub fn save_meta(local: &Path, m: &Meta) {
-    if let Ok(b) = serde_json::to_vec(m) {
-        let _ = fs::write(meta_path(local), b);
+pub fn save_meta(root: &Path, local: &Path, m: &Meta) {
+    let Some(p) = meta_path(root, local) else { return };
+    if let (Some(d), Ok(b)) = (p.parent(), serde_json::to_vec(m)) {
+        let _ = fs::create_dir_all(d);
+        let _ = fs::write(p, b);
     }
 }
 
@@ -218,9 +233,7 @@ impl Ssh {
             fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
         crate::file::write(local, &bytes).map_err(|e| e.to_string())?;
-        let meta = Meta { stat, partial, local_len: bytes.len() as u64 };
-        save_meta(local, &meta);
-        Ok(meta)
+        Ok(Meta { stat, partial, local_len: bytes.len() as u64 })
     }
 
     /// Write `bytes` to the server's file, unless it changed since `since`
@@ -236,6 +249,50 @@ impl Ssh {
         // In place (keeps the file's owner and permissions).
         self.run(t, &format!("cat > {}", quote(&t.path)), Some(bytes)).map_err(Upload::Failed)?;
         self.stat(t).map_err(Upload::Failed)
+    }
+
+    /// Whether the path is a folder on the server.
+    pub fn is_dir(&self, t: &Target) -> Result<bool, String> {
+        let out = self.run(t, &format!("if [ -d {p} ]; then echo dir; elif [ -e {p} ]; then echo file; else echo none; fi", p = quote(&t.path)), None)?;
+        match String::from_utf8_lossy(&out).trim() {
+            "dir" => Ok(true),
+            "file" => Ok(false),
+            _ => Err(format!("{} doesn't exist on {}", t.path, t.place())),
+        }
+    }
+
+    /// A folder's contents, relative paths (folders end in "/"), skipping
+    /// .git, node_modules and the like; at most `max` entries.
+    pub fn list(&self, t: &Target, max: usize) -> Result<Vec<String>, String> {
+        let prune = SKIP_DIRS.iter().map(|d| format!("-name {d}")).collect::<Vec<_>>().join(" -o ");
+        let find = |kind: &str| format!("find . -maxdepth 12 \\( {prune} \\) -prune -o -type {kind} -print");
+        let cmd = format!("cd {} && {{ {} | sed 's|$|/|'; {}; }} | head -n {max}", quote(&t.path), find("d"), find("f"));
+        let out = self.run(t, &cmd, None)?;
+        Ok(String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| l.strip_prefix("./"))
+            .filter(|l| !l.is_empty() && *l != "/")
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Lines matching `query` in the folder's text files: (relative path,
+    /// line number, text); at most `max`.
+    pub fn grep(&self, t: &Target, query: &str, regex: bool, case_sensitive: bool, max: usize) -> Result<Vec<(String, usize, String)>, String> {
+        let excl = SKIP_DIRS.iter().map(|d| format!("--exclude-dir={d}")).collect::<Vec<_>>().join(" ");
+        let flags = format!("-rnI{}{}", if regex { "E" } else { "F" }, if case_sensitive { "" } else { "i" });
+        let cmd = format!("cd {} && grep {flags} {excl} -e {} . | head -n {max}", quote(&t.path), quote_arg(query));
+        // grep exits 1 when nothing matches: not an error.
+        let out = self.run(t, &format!("{cmd}; true"), None)?;
+        Ok(String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| {
+                let l = l.strip_prefix("./")?;
+                let (path, rest) = l.split_once(':')?;
+                let (n, text) = rest.split_once(':')?;
+                Some((path.to_string(), n.parse().ok()?, text.to_string()))
+            })
+            .collect())
     }
 
     /// Append what's added to the file from byte `from` on to `local`,
@@ -292,8 +349,9 @@ mod tests {
         assert_eq!(t.place(), "deploy@web1:2222");
         assert_eq!(Target::parse("web1:/etc/nginx/nginx.conf").unwrap().path, "/etc/nginx/nginx.conf");
         assert_eq!(Target::parse("web1:~/notes.txt").unwrap().path, "~/notes.txt");
+        assert_eq!(Target::parse("web1:/var/www/").unwrap().path, "/var/www");
         assert_eq!(Target::parse("ssh://web1/~/notes.txt").unwrap().path, "~/notes.txt");
-        for bad in ["C:/Users/x.txt", r"C:\x.txt", "web1:relative.txt", "-oProxyCommand=x:/etc/passwd", "web1:/etc/", "web1:/a/../b", "ssh://web1"] {
+        for bad in ["C:/Users/x.txt", r"C:\x.txt", "web1:relative.txt", "-oProxyCommand=x:/etc/passwd", "web1:/", "web1:/a/../b", "ssh://web1"] {
             assert!(Target::parse(bad).is_none(), "{bad}");
         }
         let root = Path::new("/data/remote");
@@ -330,7 +388,9 @@ mod tests {
         let m = ssh.fetch(&t, &local, 1 << 20).unwrap();
         assert_eq!(fs::read_to_string(&local).unwrap(), "line 1\nline 2\nline 3\n");
         assert_eq!((m.stat.size, m.partial), (21, false));
-        assert_eq!(load_meta(&local), Some(m));
+        save_meta(&d.join("cache"), &local, &m);
+        assert_eq!(load_meta(&d.join("cache"), &local), Some(m));
+        assert!(d.join("cache/.meta/web1").is_dir(), "notes kept apart from the copies");
         // Only the end of a big file.
         let tail = ssh.fetch(&t, &d.join("tail.log"), 7).unwrap();
         assert!(tail.partial);
@@ -362,6 +422,23 @@ mod tests {
         let _ = child.wait();
         assert!(ok, "{:?}", fs::read_to_string(&local));
         assert!(ssh.stat(&Target { path: "/nope/none".into(), ..t.clone() }).is_err());
+
+        // A folder: listed (without .git), searched.
+        let root = d.join("server");
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        fs::write(root.join("src/sub/a.php"), "<?php\n$user_id = 1;\necho $user_id;\n").unwrap();
+        let dir = Target { path: root.to_string_lossy().into_owned(), ..t.clone() };
+        assert!(ssh.is_dir(&dir).unwrap());
+        assert!(!ssh.is_dir(&t).unwrap());
+        let mut list = ssh.list(&dir, 1000).unwrap();
+        list.sort();
+        assert!(list.contains(&"src/".to_string()) && list.contains(&"src/sub/a.php".to_string()), "{list:?}");
+        assert!(!list.iter().any(|l| l.starts_with(".git")), "{list:?}");
+        let hits = ssh.grep(&dir, "USER_ID", false, false, 100).unwrap();
+        assert_eq!(hits, [("src/sub/a.php".to_string(), 2, "$user_id = 1;".to_string()), ("src/sub/a.php".to_string(), 3, "echo $user_id;".to_string())]);
+        assert!(ssh.grep(&dir, "nothing here", false, true, 100).unwrap().is_empty());
+        assert_eq!(ssh.grep(&dir, "it's", false, true, 100).unwrap().len(), 0, "quotes in the query are safe");
         let _ = fs::remove_dir_all(&d);
     }
 }

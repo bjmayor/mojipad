@@ -639,8 +639,10 @@ impl Workspace {
 
     /// A terminal in `dir` (the folder, or the file's folder, by default).
     pub(super) fn new_terminal_in(&mut self, dir: Option<PathBuf>, agent: Option<Agent>, window: &mut Window, cx: &mut Context<Self>) {
+        let remote = if dir.is_none() { self.remote_shell() } else { None };
         let cwd = dir.or_else(|| self.default_root()).or_else(dirs::home_dir);
-        let program = self.settings.terminal_shell.clone().filter(|s| !s.trim().is_empty()).map(|s| (s, Vec::new()));
+        // A folder on a server: the terminal is there too.
+        let program = remote.or_else(|| self.settings.terminal_shell.clone().filter(|s| !s.trim().is_empty()).map(|s| (s, Vec::new())));
         let style = self.term_style(cx);
         // A `claude` started here connects to Mojipad (`/ide`).
         let env = crate::ide::env(cx);

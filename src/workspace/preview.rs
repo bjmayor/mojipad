@@ -34,6 +34,10 @@ pub(super) enum Kind {
     Json,
     /// XML-like markup (not HTML).
     Xml,
+    /// CSV / TSV: a table.
+    Csv,
+    /// .http requests: the response beside.
+    Http,
     Other,
 }
 
@@ -48,6 +52,8 @@ impl Kind {
         match ext {
             "md" | "markdown" | "mdown" | "mkd" | "mdx" => Kind::Markdown,
             "html" | "htm" | "xhtml" => Kind::Html,
+            "csv" | "tsv" | "tab" => Kind::Csv,
+            "http" | "rest" => Kind::Http,
             "json" | "jsonc" | "json5" | "geojson" | "webmanifest" | "babelrc" | "eslintrc" => {
                 let types = diagram::archify_types(diagram::archify_home().as_deref());
                 diagram::archify_type(path, &types).map_or(Kind::Json, Kind::Archify)
@@ -59,7 +65,7 @@ impl Kind {
 
     /// Has a picture to show.
     pub fn previews(&self) -> bool {
-        matches!(self, Kind::Markdown | Kind::Html | Kind::Excalidraw)
+        matches!(self, Kind::Markdown | Kind::Html | Kind::Excalidraw | Kind::Csv | Kind::Http)
     }
 
     fn tags(&self) -> Option<bool> {
@@ -82,7 +88,11 @@ pub(super) enum View {
 
 impl View {
     pub fn initial(kind: &Kind) -> View {
-        if *kind == Kind::Excalidraw { View::Preview } else { View::Edit }
+        match kind {
+            Kind::Excalidraw | Kind::Csv => View::Preview,
+            Kind::Http => View::Split,
+            _ => View::Edit,
+        }
     }
 }
 
@@ -181,7 +191,12 @@ impl Workspace {
             .child(div().text_xs().text_color(theme.muted_foreground).child(label))
             .child(div().flex_1());
         if d.kind.previews() {
-            for (v, l, key) in [(View::Edit, tr("编辑", "Edit"), "v-edit"), (View::Split, tr("并排", "Split"), "v-split"), (View::Preview, tr("预览", "Preview"), "v-preview")] {
+            let shown = match d.kind {
+                Kind::Csv => tr("表格", "Table"),
+                Kind::Http => tr("响应", "Response"),
+                _ => tr("预览", "Preview"),
+            };
+            for (v, l, key) in [(View::Edit, tr("编辑", "Edit"), "v-edit"), (View::Split, tr("并排", "Split"), "v-split"), (View::Preview, shown, "v-preview")] {
                 let b = Button::new(key).xsmall().label(l).on_click(cx.listener(move |this, _, _, cx| this.set_view(id, v, cx)));
                 bar = bar.child(if d.view == v { b.primary() } else { b.ghost() });
             }
@@ -210,6 +225,12 @@ impl Workspace {
             return None;
         }
         let id = d.id;
+        if d.kind == Kind::Csv {
+            return self.render_csv(ix, cx);
+        }
+        if d.kind == Kind::Http {
+            return self.render_http(ix, cx);
+        }
         let text = d.editor.read(cx).text().to_string();
         let base = d.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf);
         Some(match d.kind {

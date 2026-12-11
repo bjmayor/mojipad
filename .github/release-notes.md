@@ -1,6 +1,21 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.15 / 新功能 — tables, requests, servers' folders
+
+- **CSV / TSV as a table** (GBK exports too): filter, sort by column (numbers as numbers), double-click to change a cell — only that cell changes in the file, in its own encoding.
+  CSV / TSV 表格视图（GBK 导出文件也行）：筛选、按列排序（数字按大小）、双击单元格修改——文件里只改那一格，保持原编码。
+- **`.http` request files** (REST Client / JetBrains format, environments from `http-client.env.json`): ⌘↩ sends the request under the cursor; the response (pretty JSON, headers, time) shows beside it.
+  `.http` 请求文件（REST Client / JetBrains 格式，环境来自 `http-client.env.json`）：⌘↩ 发送光标处的请求，响应（格式化 JSON、响应头、耗时）显示在旁边。
+- **Remote folders over SSH**: `host:/path/` opens a server's folder in the tree; Find in Folder greps on the server; new terminals open there.
+  SSH 远程文件夹：`host:/path/` 把服务器上的文件夹打开到文件树；「在文件夹中查找」在服务器上搜；新终端也在服务器上。
+- **Screenshots into Markdown**: paste, and the picture is saved in `images/` and linked.
+  Markdown 里粘贴截图：自动存到 `images/` 并插入链接。
+- **Git**: who last changed the current line in the status bar (click for the commit); Source Control → PR creates a GitHub pull request (via `gh`).
+  Git：状态栏显示当前行最后是谁改的（点击看提交）；「版本控制 → PR」创建 GitHub Pull Request（通过 `gh`）。
+- Fixes: ⌘S and other shortcuts work in preview-only and table views; a correct GBK file mentioning 谢谢 no longer gets a "garbled text" banner.
+  修复：只显示预览或表格时 ⌘S 等快捷键照常可用；含「谢谢」等字的正确 GBK 文件不再误报乱码。
+
 ### What's new in 0.14 / 新功能 — logs, servers, and an AI that knows what's next
 
 - **Logs**: ERROR / WARN in color; "Matching lines only" with an exclude box and level buttons (1 GB in about a second, stack traces kept with their error, live while following); Go to Line takes a time (`15:30`). `*.log` files over 2 MB open in the log view; View → Open in Log View for any file.

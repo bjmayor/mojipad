@@ -230,6 +230,23 @@ its window comes up (or it opens).
 A project's window remembers its files: close it, and the next time the
 project opens its tabs, cursors and expanded folders come back.
 
+**CSV / TSV as a table** (any encoding — a GBK export from Excel too):
+filter rows, sort by a column (numbers as numbers), double-click a cell to
+change it; the file keeps its encoding, line endings and every other byte.
+
+**`.http` files**: requests in the REST Client / JetBrains format (`###`
+between them, `@host = …`, `{{host}}`, environments from
+`http-client.env.json`); ⌘↩ sends the one under the cursor, the response
+(pretty JSON, headers, timing) shows beside it.
+
+**Markdown**: paste a screenshot and it's saved in `images/` next to the file
+and linked. **Git**: the status bar names who last changed the line under the
+cursor, when and why (click for the commit); Source Control → PR pushes the
+branch and opens a GitHub pull request (title and description drafted from
+the commits; uses your `gh` login). **Remote folders**: `host:/var/www/`
+opens a server's folder in the tree — Find in Folder greps on the server,
+new terminals open there.
+
 **Predict Next Edit** (AI menu, off by default): after an edit, pause and
 the AI names the next place that has to change (a renamed field's other
 uses …); Tab goes there, Tab again makes the change.
@@ -372,7 +389,7 @@ the BOM, convert line endings.
 Version 0.14. Planned next:
 - **Large files, editable:** today files over 64 MB open read-only (Open in
   Editor works up to 1 GB).
-- **Remote folders:** a server's folder in the file tree, not just single files.
+- **Remote folders, fully:** rename and delete on the server from the tree.
 
 
 Not planned: plugins, debugging/building/running code.

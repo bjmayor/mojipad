@@ -122,6 +122,9 @@ impl Workspace {
 
     /// Rename; open tabs inside follow it.
     pub fn tree_rename(&mut self, path: &Path, name: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<PathBuf, String> {
+        if self.remote_of(path).is_some() {
+            return Err(tr("服务器上的文件请在终端里改名（「在服务器上打开终端」）。", "Rename files on a server in its terminal (a new terminal opens there).").into());
+        }
         let new = fileops::rename(path, name)?;
         let mut moved_ids = Vec::new();
         for d in &mut self.docs {
@@ -148,6 +151,10 @@ impl Workspace {
     }
 
     pub(super) fn tree_confirm_trash(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote_of(&path).is_some() {
+            self.notify_error(tr("服务器上的文件请在终端里删除（新开的终端就在服务器上）。", "Delete files on a server in its terminal (a new terminal opens there)."), window, cx);
+            return;
+        }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let view = cx.entity();
         window.open_dialog(cx, move |dialog, _, _| {

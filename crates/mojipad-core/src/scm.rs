@@ -160,6 +160,19 @@ pub struct BlameLine {
     pub text: String,
 }
 
+/// A pull request about to be created.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrDraft {
+    pub branch: String,
+    pub base: String,
+    /// Branches it could go into.
+    pub bases: Vec<String>,
+    pub title: String,
+    pub body: String,
+    /// Commits on the branch not in the base.
+    pub commits: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stash {
     /// 0 for the newest.
@@ -614,6 +627,76 @@ impl Repo {
         let remotes = self.text(&["remote"])?;
         let remote = remotes.lines().find(|r| *r == "origin").or_else(|| remotes.lines().next()).ok_or("no remote to push to")?.to_string();
         self.exec(&["push", "-u", &remote, "HEAD"], NETWORK).map(|_| String::new())
+    }
+
+    // ---------------------------------------------------------------------
+    // Pull requests (GitHub, through the gh command)
+
+    /// Whether a remote is on GitHub.
+    pub fn is_github(&self) -> bool {
+        self.kind == Kind::Git && self.text(&["remote", "-v"]).is_ok_and(|r| r.contains("github.com"))
+    }
+
+    /// A pull request for the current branch, as it would start: base
+    /// branch, title and description from the branch's commits.
+    pub fn pr_draft(&self, state: &State) -> Result<PrDraft, String> {
+        let branch = state.branch.clone().filter(|_| !state.detached).ok_or("not on a branch")?;
+        let remote_branches: Vec<String> = self
+            .text(&["branch", "-r", "--format=%(refname:short)"])
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|b| b.strip_prefix("origin/"))
+            .filter(|b| *b != "HEAD" && !b.is_empty())
+            .map(str::to_string)
+            .collect();
+        let default = self
+            .text(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+            .ok()
+            .and_then(|r| r.trim().strip_prefix("origin/").map(str::to_string))
+            .or_else(|| ["main", "master", "develop"].iter().find(|b| remote_branches.iter().any(|r| r == *b)).map(|b| b.to_string()))
+            .unwrap_or_else(|| "main".into());
+        if branch == default {
+            return Err(format!("you're on {default} itself: make a branch for the change first"));
+        }
+        let range = if remote_branches.contains(&default) { format!("origin/{default}..HEAD") } else { format!("{default}..HEAD") };
+        let subjects: Vec<String> = self.text(&["log", "--reverse", "--format=%s", &range]).unwrap_or_default().lines().map(str::to_string).collect();
+        let title = match subjects.as_slice() {
+            [one] => one.clone(),
+            _ => {
+                // "feature/login-page" → "Login page"
+                let name = branch.rsplit('/').next().unwrap_or(&branch).replace(['-', '_'], " ");
+                let mut c = name.chars();
+                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+            }
+        };
+        let body = if subjects.len() > 1 { subjects.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n") } else { String::new() };
+        let mut bases = remote_branches;
+        bases.retain(|b| *b != branch);
+        if !bases.contains(&default) {
+            bases.insert(0, default.clone());
+        }
+        Ok(PrDraft { branch, base: default, bases, title, body, commits: subjects.len() })
+    }
+
+    /// Create the pull request with `gh` (the branch must be pushed).
+    /// The new PR's address.
+    pub fn create_pr(&self, title: &str, body: &str, base: &str, draft: bool) -> Result<String, String> {
+        let gh = std::env::var_os("MOJIPAD_GH")
+            .map(PathBuf::from)
+            .or_else(|| crate::vcs::find_tool("gh"))
+            .ok_or("needs the GitHub CLI: install gh (brew install gh), then run `gh auth login` once")?;
+        let mut cmd = Command::new(gh);
+        cmd.args(["pr", "create", "--title", title, "--body", body, "--base", base]).current_dir(&self.root);
+        if draft {
+            cmd.arg("--draft");
+        }
+        let out = run(cmd, NETWORK)?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if !out.ok {
+            let err = out.stderr.trim().to_string();
+            return Err(if err.contains("auth login") || err.contains("not logged") { "gh isn't logged in: run `gh auth login` once in a terminal".into() } else { err });
+        }
+        text.lines().rev().find(|l| l.starts_with("https://")).map(str::to_string).ok_or_else(|| text.trim().to_string())
     }
 
     // ---------------------------------------------------------------------
@@ -1318,6 +1401,53 @@ mod tests {
         git(&dir, &["config", "core.autocrlf", "false"]);
         git(&dir, &["checkout", "-q", "-b", "main"]);
         Some(Repo::of(&dir).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_request_drafts() {
+        let Some(repo) = new_repo("pr") else { return };
+        let dir = repo.root.clone();
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "Start"]);
+        let origin = dir.with_extension("origin");
+        let _ = std::fs::remove_dir_all(&origin);
+        git(&dir, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        git(&dir, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git(&dir, &["push", "-q", "-u", "origin", "main"]);
+        git(&dir, &["checkout", "-q", "-b", "feature/login-page"]);
+        for (f, m) in [("b.txt", "Add the form"), ("c.txt", "Check the password")] {
+            std::fs::write(dir.join(f), "x\n").unwrap();
+            git(&dir, &["add", "-A"]);
+            git(&dir, &["commit", "-qm", m]);
+        }
+        let state = repo.state().unwrap();
+        let d = repo.pr_draft(&state).unwrap();
+        assert_eq!((d.base.as_str(), d.title.as_str(), d.commits), ("main", "Login page", 2));
+        assert_eq!(d.body, "- Add the form\n- Check the password");
+        assert!(d.bases.contains(&"main".to_string()));
+        assert!(!repo.is_github());
+
+        // gh creates it (a stand-in here, printing what it was asked).
+        use std::os::unix::fs::PermissionsExt;
+        let gh = dir.with_extension("gh");
+        std::fs::write(&gh, "#!/bin/sh\necho \"$@\" > \"$0.args\"\necho https://github.com/o/r/pull/7\n").unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: only this test runs gh.
+        unsafe { std::env::set_var("MOJIPAD_GH", &gh) };
+        let url = repo.create_pr("Login page", "- Add the form", "main", true).unwrap();
+        assert_eq!(url, "https://github.com/o/r/pull/7");
+        let args = std::fs::read_to_string(dir.with_extension("gh.args")).unwrap();
+        assert!(args.starts_with("pr create --title Login page --body - Add the form --base main --draft"), "{args}");
+
+        // On the base branch itself: no PR.
+        git(&dir, &["checkout", "-q", "main"]);
+        assert!(repo.pr_draft(&repo.state().unwrap()).is_err());
+        for p in [origin, gh.clone(), dir.with_extension("gh.args"), dir] {
+            let _ = std::fs::remove_dir_all(&p);
+            let _ = std::fs::remove_file(&p);
+        }
     }
 
     #[test]

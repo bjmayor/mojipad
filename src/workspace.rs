@@ -33,7 +33,11 @@ mod ai;
 mod appearance;
 mod bigview;
 mod hexview;
+mod httpview;
+mod lineblame;
+mod mdpaste;
 mod nextedit;
+mod pr;
 mod projects;
 mod remote;
 mod chat;
@@ -41,6 +45,7 @@ mod code;
 pub use chat::{Item as ChatItem, ToolState as ChatToolState};
 mod compare;
 mod crumbs;
+mod csvview;
 mod drawing;
 mod fileops;
 mod find;
@@ -181,6 +186,12 @@ struct Doc {
     find_marks: Option<Marks>,
     /// Tab title instead of the file name (compare tabs).
     custom_title: Option<String>,
+    /// CSV / TSV: the table.
+    csv: Option<csvview::CsvView>,
+    /// .http: the last response.
+    http: Option<httpview::HttpState>,
+    /// Who changed each line (status bar).
+    line_blame: Option<lineblame::LineBlame>,
     /// The last AI suggestion at the cursor (shared with its provider).
     ai_shown: std::sync::Arc<std::sync::Mutex<Option<mojipad_core::ai::Shown>>>,
     compare: Option<compare::Compare>,
@@ -312,6 +323,8 @@ pub struct Workspace {
     memory: Rc<RefCell<EncodingMemory>>,
     recent: Rc<RefCell<RecentFiles>>,
     projects: Rc<RefCell<RecentFiles>>,
+    /// Where files from servers are copied (resolved once).
+    remote_cache: std::cell::OnceCell<PathBuf>,
     saved: Rc<RefCell<crate::windows::SavedProjects>>,
     /// The settings as last saved or received, to notice changes.
     settings_json: String,
@@ -490,7 +503,7 @@ impl Workspace {
         let intercept = cx.intercept_keystrokes(move |ev, window, cx| {
             crate::trace::key_pressed();
             let _ = weak.update(cx, |this, cx| {
-                if !this.term_intercept(ev, window, cx) && !this.next_edit_intercept(ev, window, cx) && !this.chat_intercept(ev, window, cx) && !this.quick_intercept(ev, cx) && !this.markdown_intercept(ev, window, cx) {
+                if !this.term_intercept(ev, window, cx) && !this.next_edit_intercept(ev, window, cx) && !this.http_intercept(ev, window, cx) && !this.chat_intercept(ev, window, cx) && !this.quick_intercept(ev, cx) && !this.markdown_intercept(ev, window, cx) {
                     this.vim_intercept(ev, window, cx)
                 }
             });
@@ -509,6 +522,7 @@ impl Workspace {
             memory: shared.memory,
             recent: shared.recent,
             projects: shared.projects,
+            remote_cache: Default::default(),
             saved: shared.saved,
             settings_json,
             closed: false,
@@ -581,6 +595,10 @@ impl Workspace {
             // After the folders given at launch are open.
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(800)).await;
+                if what == "http-send" {
+                    let _ = this.update_in(cx, |this, window, cx| this.http_send(window, cx));
+                    return;
+                }
                 let _ = this.update(cx, |this, cx| this.debug_view(&what, cx));
             })
             .detach();
@@ -809,6 +827,9 @@ impl Workspace {
             find_marks: None,
             custom_title: None,
             ai_shown: Default::default(),
+            csv: None,
+            http: None,
+            line_blame: None,
             compare: None,
             ide_diff: None,
             diag_version: 0,
@@ -1693,7 +1714,9 @@ impl Workspace {
         }
         let d = &self.docs[oix];
         let font_size = px(self.settings.font_size);
+        let (ws, pid) = (cx.entity().downgrade(), d.id);
         let editor = Editor::new(&d.editor)
+            .on_paste(move |item, window, cx| ws.update(cx, |w, cx| w.md_paste(pid, item, window, cx)).unwrap_or(false))
             .gutter_style(gutter_style(cx))
             .bordered(false)
             .p_0()
@@ -2234,6 +2257,7 @@ impl Workspace {
         if doc.panel.is_some() {
             return StatusBar::new().left(div().text_xs().child(" ")).into_any_element();
         }
+        let blame = { let line = doc.editor.read(cx).cursor_position().line as usize; self.status_blame(doc, line, cx) };
         let ed = doc.editor.read(cx);
         let pos = ed.cursor_position();
         let view = cx.entity();
@@ -2375,6 +2399,7 @@ impl Workspace {
             .when_some(vim_label, |bar, l| bar.left(l))
             .when_some(problems, |bar, p| bar.left(p))
             .left(div().text_xs().text_color(cx.theme().muted_foreground).child(path_label))
+            .when_some(blame, |bar, b| bar.left(b))
             .when_some(index_label, |bar, l| bar.left(l))
             .right(
                 Button::new("cursor")
@@ -2493,6 +2518,20 @@ impl Render for Workspace {
         self.sync_vim_cursor(cx);
         self.sync_tag_match(cx);
         self.sync_compare_scroll(cx);
+        self.ensure_csv(window, cx);
+        self.ensure_line_blame(cx);
+        // The text is hidden (only a preview or table shows) yet holds the
+        // keyboard: the workspace takes it, so ⌘S and the other shortcuts
+        // still work.
+        let hidden_editor_focused = self.docs.get(self.active).is_some_and(|d| {
+            d.view == preview::View::Preview && d.kind.previews() && d.panel.is_none() && d.compare.is_none() && d.editor.focus_handle(cx).is_focused(window)
+        });
+        if hidden_editor_focused {
+            let f = self.focus.clone();
+            window.defer(cx, move |window, cx| {
+                f.focus(window, cx);
+            });
+        }
         let preview_pane = self.render_preview(cx);
         let doc_bar = self.render_doc_bar(cx);
         let ide_bar = self.render_ide_bar(cx);
@@ -2512,7 +2551,9 @@ impl Render for Workspace {
         let ai_bar = self.render_ai_bar(cx);
         let status = self.render_status(doc, window, cx);
         let menu_state = doc.editor.clone();
+        let (ws, pid) = (cx.entity().downgrade(), doc.id);
         let editor = Editor::new(&doc.editor)
+            .on_paste(move |item, window, cx| ws.update(cx, |w, cx| w.md_paste(pid, item, window, cx)).unwrap_or(false))
             .gutter_style(gutter_style(cx))
             .context_menu(move |menu, _, cx| editor_menu(menu, &menu_state, cx))
             .bordered(false)

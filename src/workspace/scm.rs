@@ -343,7 +343,7 @@ impl Workspace {
 
     /// The repository for the menu commands: the folder's, else the active
     /// file's.
-    fn scm_repo(&self) -> Option<Repo> {
+    pub(super) fn scm_repo(&self) -> Option<Repo> {
         self.scm.repo.clone().or_else(|| self.docs.get(self.active)?.path.as_deref().and_then(Repo::of))
     }
 
@@ -384,7 +384,7 @@ impl Workspace {
     }
 
     /// Files may have changed on disk: reload them, redraw marks and tree.
-    fn after_scm_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn after_scm_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.scm_refresh(cx);
         self.check_disk(window, cx);
         let ids: Vec<u64> = self.docs.iter().filter(|d| d.path.is_some() && d.panel.is_none() && d.compare.is_none()).map(|d| d.id).collect();
@@ -769,7 +769,7 @@ impl Workspace {
     }
 
     /// One commit in a History tab (from Blame).
-    fn open_commit(&mut self, repo: Repo, id_or_rev: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_commit(&mut self, repo: Repo, id_or_rev: String, window: &mut Window, cx: &mut Context<Self>) {
         let title = format!("{}{}", tr("提交 ", "Commit "), id_or_rev.chars().take(8).collect::<String>());
         let panel = HistoryPanel { repo: repo.clone(), path: None, commits: Vec::new(), selected: None, files: Vec::new(), more: false, loading: true, error: None };
         let id = self.panel_tab(title, Panel::History(panel), window, cx);
@@ -1278,6 +1278,7 @@ impl Workspace {
             h_flex()
                 .child(Button::new("scm-pull").ghost().xsmall().label("↓").tooltip(tr("拉取", "Pull")).on_click(cx.listener(|this, _, w, cx| this.scm_pull(w, cx))))
                 .child(Button::new("scm-push").ghost().xsmall().label("↑").tooltip(tr("推送", "Push")).on_click(cx.listener(|this, _, w, cx| this.scm_push(w, cx))))
+                .child(Button::new("scm-pr").ghost().xsmall().label("PR").tooltip(tr("创建 Pull Request…（GitHub）", "Create Pull Request… (GitHub)")).on_click(cx.listener(|this, _, w, cx| this.open_pr_dialog(w, cx))))
         });
         let top = h_flex()
             .px_1()

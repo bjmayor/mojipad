@@ -246,6 +246,7 @@ impl Workspace {
     // Find in folder
 
     pub fn start_search(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let remote_root = self.remote_root();
         let Some(ix) = self.doc_ix(id) else { return };
         let Some(Panel::Search(p)) = self.docs[ix].panel.as_mut() else { return };
         let pattern = p.query.read(cx).value().to_string();
@@ -266,10 +267,17 @@ impl Workspace {
         let include = p.include.read(cx).value().to_string();
         let cancel = p.cancel.clone();
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<FileHits>();
+        let remote = mojipad_core::remote::Target::from_cache(&remote_root, &root);
         let bg = cx.background_executor().spawn(async move {
-            folder::search(&root, &include, &q, tld(), &cancel, |f| {
-                let _ = tx.unbounded_send(f);
-            })
+            match remote {
+                // A folder on a server: grep there.
+                Some(t) => super::remote::search_remote(&t, &root, &q, |f| {
+                    let _ = tx.unbounded_send(f);
+                }),
+                None => folder::search(&root, &include, &q, tld(), &cancel, |f| {
+                    let _ = tx.unbounded_send(f);
+                }),
+            }
         });
         p._task = Some(cx.spawn(async move |this, cx| {
             while let Some(f) = rx.next().await {
@@ -428,6 +436,12 @@ impl Workspace {
         let Some(f) = p.results.get(file) else { return };
         let path = f.path.clone();
         let range = hit.and_then(|j| f.hits.get(j)).map(|h| h.offset..h.offset + h.len);
+        // A file on a server: read it, then go to the line.
+        if let Some(t) = self.remote_of(&path) {
+            let goto = hit.and_then(|j| f.hits.get(j)).map(|h| (h.line, h.ranges.first().map_or(0, |r| r.start), h.len));
+            self.open_remote_at(t, goto, window, cx);
+            return;
+        }
         self.open_path(path.clone(), window, cx);
         let Some(doc) = self.docs.get(self.active).filter(|d| d.path.as_deref().is_some_and(|p| same_file(p, &path))) else {
             return;

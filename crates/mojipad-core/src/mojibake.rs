@@ -141,6 +141,16 @@ fn repair_line(line: &str, read_as: &'static Encoding, really: &'static Encoding
     changed.then_some(out)
 }
 
+/// Non-ASCII characters of `line` between the first and the last place
+/// `fixed` differs from it ("谢谢" in a CSV row whose other words are fine).
+fn changed_chars(line: &str, fixed: &str) -> usize {
+    let a: Vec<char> = line.chars().collect();
+    let b: Vec<char> = fixed.chars().collect();
+    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
+    a[pre..a.len() - suf].iter().filter(|c| !c.is_ascii()).count()
+}
+
 /// Look for a repair in the first 64 KB of `text`. Of the (read as, really)
 /// pairs, picks the one whose repairs read most naturally overall (several
 /// pairs often "fix" the same lines, e.g. Big5 bytes also decode as GBK).
@@ -158,14 +168,13 @@ pub fn find_repair(text: &str) -> Option<Repair> {
     for (read_as, really) in PAIRS {
         let mut gain = 0.0;
         let mut example = None;
-        // Non-ASCII characters in lines this pair repairs, of all of them.
+        // Non-ASCII characters this pair changes, of all of them.
         let (mut garbled_chars, mut all_chars) = (0, 0);
         for line in &garbled {
-            let n = line.chars().filter(|c| !c.is_ascii()).count();
-            all_chars += n;
+            all_chars += line.chars().filter(|c| !c.is_ascii()).count();
             if let Some(fixed) = repair_line(line, read_as, really, Bar::Detect) {
                 gain += naturalness(&fixed) - naturalness(line);
-                garbled_chars += n;
+                garbled_chars += changed_chars(line, &fixed);
                 example.get_or_insert_with(|| (line.to_string(), fixed));
             }
         }
@@ -218,6 +227,15 @@ mod tests {
     /// Garble `s` the way a wrong conversion does.
     fn garble(s: &str, really: &'static Encoding, read_as: &'static Encoding) -> String {
         read_as.decode_without_bom_handling(&really.encode(s).0).0.into_owned()
+    }
+
+    #[test]
+    fn common_words_that_happen_to_be_valid_utf8_are_left_alone() {
+        // 谢谢 in GBK is D0 BB D0 BB: also UTF-8 for "лл".
+        let rows: String = (0..200)
+            .map(|i| format!("A{i},北京,{i}.50,已支付,\"{}\"\n", if i % 4 == 0 { "送货前电话, 谢谢" } else { "加急" }))
+            .collect();
+        assert!(find_repair(&rows).is_none(), "{:?}", find_repair(&rows).map(|r| r.after));
     }
 
     #[test]

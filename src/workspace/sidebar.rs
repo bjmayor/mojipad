@@ -291,7 +291,13 @@ impl Workspace {
         if self.sidebar.hidden {
             return None;
         }
-        let name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
+        // A folder on a server: "web1:/var/www".
+        let remote_t = self.remote_folder();
+        let remote = remote_t.is_some();
+        let name = match &remote_t {
+            Some(t) => format!("{}:{}", t.place(), t.path),
+            None => root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned()),
+        };
         let view = self.sidebar.view;
         let tab = |id: &'static str, label: String, on: bool, v: SideView, cx: &mut Context<Self>| {
             div()
@@ -380,7 +386,7 @@ impl Workspace {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
-                    .child(name.to_uppercase())
+                    .child(if remote { name.clone() } else { name.to_uppercase() })
                     .child(gpui_kit::component::Icon::new(IconName::ChevronDown).xsmall().text_color(cx.theme().muted_foreground))
                     .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(tr("切换项目…", "Switch Project…")).action(&crate::actions::SwitchProject, None).build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.open_project_switcher(window, cx))),
@@ -414,8 +420,14 @@ impl Workspace {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Redo)
-                    .tooltip(tr("刷新", "Refresh"))
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_tree(cx))),
+                    .tooltip(if remote { tr("从服务器重新读取", "Read again from the server") } else { tr("刷新", "Refresh") })
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        if this.remote_folder().is_some() {
+                            this.refresh_remote_folder(w, cx);
+                        } else {
+                            this.refresh_tree(cx);
+                        }
+                    })),
             )
             .child(
                 Button::new("tree-collapse")
