@@ -245,7 +245,29 @@ cursor, when and why (click for the commit); Source Control → PR pushes the
 branch and opens a GitHub pull request (title and description drafted from
 the commits; uses your `gh` login). **Remote folders**: `host:/var/www/`
 opens a server's folder in the tree — Find in Folder greps on the server,
-new terminals open there.
+new terminals open there, new / rename / delete happen on the server, and
+the server's own language server (rust-analyzer, gopls, pyright … if
+installed there) gives completion, errors and go-to-definition.
+
+**Data files**: SQLite databases open as tables (tables on the left, any SQL
+above — read-only, nothing can be changed by accident); Parquet files show
+their rows and schema; JSON gets a tree beside the text (View → Preview),
+filtered with jq (`.items[] | select(.price > 10)`); Jupyter notebooks show
+their cells with outputs, pictures and errors.
+
+**Merge conflicts**: tinted in the editor with Keep Current / Incoming /
+Both for each, or for all at once; Side by Side shows the two versions; AI
+Merge combines both sides (undoable).
+
+**Large files, editable**: in the large-file view, select lines and Edit
+Selected Lines opens them in a tab of their own — ⌘S puts them back; Replace
+All runs through the whole file. The file is rewritten beside itself and
+swapped in, and nothing is written if another program changed it meanwhile.
+
+**AI that checks its work**: in the AI chat, the AI can run commands (tests,
+a build — you approve each one, or all of them for that chat) and read the
+language servers' errors, then fix and check again. Auto-accept writes its
+edits without the side-by-side review (Git has them).
 
 **Predict Next Edit** (AI menu, off by default): after an edit, pause and
 the AI names the next place that has to change (a renamed field's other
@@ -386,10 +408,11 @@ the BOM, convert line endings.
 
 ## Status
 
-Version 0.14. Planned next:
-- **Large files, editable:** today files over 64 MB open read-only (Open in
-  Editor works up to 1 GB).
-- **Remote folders, fully:** rename and delete on the server from the tree.
+Version 0.16. Planned next:
+- **Large files, edited in place:** today the large-file view changes
+  selected lines and replaces all; typing straight into a gigabyte file is
+  next.
+- **Notebooks that run:** today notebooks are shown, not run.
 
 
 Not planned: plugins, debugging/building/running code.

@@ -1002,6 +1002,55 @@ pub fn next_edit(ep: &Endpoint, file_name: &str, text: &str, changed: &(usize, S
     Ok(parse_next_edit(&out).filter(|e| text.split('\n').nth(e.line - 1).is_some_and(|l| l.contains(&e.old))))
 }
 
+const MERGE_SYSTEM: &str = "You resolve a merge conflict in a file. You are given the lines around the conflict, the current branch's side, the incoming side, \
+and (when known) the common ancestor. Write the lines that replace the whole conflict block, markers included, so that the intent of both sides is kept: \
+combine their changes; pick one side only when they truly exclude each other. Keep the file's style and indentation. \
+Reply with those lines only: no explanation, no code fence, no conflict markers.";
+
+/// Both sides of conflict `c` of `text` merged by the model: the lines
+/// replacing the block (line endings as the block's).
+pub fn merge_conflict(ep: &Endpoint, file_name: &str, text: &str, c: &crate::scm::Conflict, cancel: &Arc<AtomicBool>) -> Result<String, Failure> {
+    use crate::scm::lines_of;
+    let before = lines_of(text, c.start.saturating_sub(40)..c.start);
+    let after = lines_of(text, c.end + 1..c.end + 41);
+    let base = c.base.map(|b| lines_of(text, b + 1..c.mid));
+    let mut user = format!("File: {file_name}\n\n--- lines before the conflict\n{before}\n--- current branch (ours)\n{}\n", lines_of(text, c.ours()));
+    if let Some(b) = base {
+        user.push_str(&format!("--- common ancestor\n{b}\n"));
+    }
+    user.push_str(&format!("--- incoming (theirs)\n{}\n--- lines after the conflict\n{after}\n", lines_of(text, c.theirs())));
+    let ask = Ask { system: MERGE_SYSTEM.into(), user, quick: false };
+    let mut out = String::new();
+    let fin = stream_for(ep, &ask, 180, cancel, &mut |ch| {
+        if let Chunk::Text(t) = ch {
+            out.push_str(&t);
+        }
+    })?;
+    if fin.cancelled {
+        return Err(Failure::new(0, "cancelled"));
+    }
+    let block = lines_of(text, c.start..c.end + 1);
+    let crlf = block.contains("\r\n");
+    // Drop a code fence and blank lines around, keep the first line's indent.
+    let mut r = out.trim_end();
+    let t = r.trim_start();
+    if t.starts_with("```") && t.ends_with("```") && t.len() > 6 {
+        r = t[3..t.len() - 3].split_once('\n').map_or("", |(_, body)| body).trim_end();
+    }
+    let r = r.trim_start_matches(['\n', '\r']);
+    let mut merged = r.to_string();
+    if merged.lines().any(|l| l.starts_with("<<<<<<<") || l.starts_with(">>>>>>>") || l == "=======") {
+        return Err(Failure::new(200, "the reply still has conflict markers"));
+    }
+    if crlf {
+        merged = merged.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    if block.ends_with('\n') && !merged.is_empty() {
+        merged.push_str(if crlf { "\r\n" } else { "\n" });
+    }
+    Ok(merged)
+}
+
 /// The provider's model list.
 pub fn models(ep: &Endpoint) -> Result<Vec<String>, Failure> {
     let url = models_url(ep.format, &ep.base_url);

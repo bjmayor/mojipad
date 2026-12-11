@@ -36,6 +36,26 @@ pub enum ToolState {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum CmdState {
+    /// Waiting for the user's go-ahead.
+    Asking,
+    Running,
+    /// Exit code (None: stopped).
+    Done(Option<i32>),
+    Denied,
+    Failed(String),
+}
+
+/// The user's answer to a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmdAnswer {
+    Run,
+    /// Run it and every later one in this chat.
+    RunAll,
+    Deny,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     User(String),
     /// Pictures the user sent (before their text).
@@ -43,6 +63,8 @@ pub enum Item {
     Assistant(String),
     Thinking(String),
     Tool { label: String, state: ToolState },
+    /// A command the model wants to run.
+    Command { cmd: String, state: CmdState, output: String },
     Note(String),
     Error(String),
 }
@@ -60,12 +82,20 @@ pub(super) struct Chat {
     scroll: ScrollHandle,
     /// Pasted pictures waiting to be sent, with their thumbnails.
     pictures: Vec<(Picture, Arc<gpui_kit::Image>)>,
+    /// Commands run without asking (the user said so, this chat).
+    allow_commands: bool,
+    /// Edits written without the side-by-side review.
+    pub auto_accept: bool,
+    /// Who hears the answer to the command being asked about.
+    cmd_answer: Option<futures::channel::oneshot::Sender<CmdAnswer>>,
+    /// Command items showing all their output.
+    expanded: std::collections::HashSet<usize>,
 }
 
 impl Chat {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 10).placeholder(tr("问问这个项目…（回车发送，⇧回车换行，可粘贴截图）", "Ask about this project… (Enter sends, ⇧Enter for a new line; paste screenshots too)")));
-        Chat { open: false, input, items: Vec::new(), msgs: Vec::new(), busy: false, status: None, cancel: Arc::default(), task: None, scroll: ScrollHandle::new(), pictures: Vec::new() }
+        Chat { open: false, input, items: Vec::new(), msgs: Vec::new(), busy: false, status: None, cancel: Arc::default(), task: None, scroll: ScrollHandle::new(), pictures: Vec::new(), allow_commands: false, auto_accept: false, cmd_answer: None, expanded: Default::default() }
     }
 }
 
@@ -83,7 +113,9 @@ fn system_prompt(root: Option<&std::path::Path>) -> String {
         "You are the AI assistant inside Mojipad, a code and text editor. {place} \
          Look at the code with the tools (list_files, search, read_file) before answering questions about it; don't guess file contents. \
          To change files, use edit_file (replace an exact, unique piece of text) or write_file (new or fully rewritten files). \
-         The user reviews every change side by side and accepts or rejects it; the tool result tells you which. Keep changes focused. \
+         The user reviews every change side by side and accepts or rejects it (or has auto-accept on); the tool result tells you which. Keep changes focused. \
+         After changing code, check it: get_problems shows the language servers' errors, and run_command runs the project's tests or build (the user approves each command). \
+         If a check fails, fix the cause and check again; stop and ask when you're stuck or a command is refused. \
          You can also manage the user's Mojipad projects (what Switch Project lists): list_projects shows saved projects and candidates with how recently each was used, \
          update_projects proposes changes for the user to accept, open_project opens one. \
          Reply in the language the user writes in, concisely, in Markdown."
@@ -106,6 +138,7 @@ fn tool_label(name: &str, input: &Value) -> String {
         "list_projects" => tr("查看项目列表", "List projects").to_string(),
         "update_projects" => tr("修改项目列表", "Change the project list").to_string(),
         "open_project" => format!("{} {}", tr("打开项目", "Open project"), s("project")),
+        "get_problems" => tr("查看语言服务器报告的问题", "Read the problems language servers report").to_string(),
         other => other.to_string(),
     }
 }
@@ -137,11 +170,17 @@ impl Workspace {
         self.chat.items.clear();
         self.chat.msgs.clear();
         self.chat.pictures.clear();
+        self.chat.allow_commands = false;
+        self.chat.expanded.clear();
         cx.notify();
     }
 
     pub(super) fn chat_stop(&mut self, cx: &mut Context<Self>) {
         self.chat.cancel.store(true, Ordering::Relaxed);
+        // A command waiting for an answer: not run.
+        if let Some(tx) = self.chat.cmd_answer.take() {
+            let _ = tx.send(CmdAnswer::Deny);
+        }
         if self.chat.busy {
             self.chat.items.push(Item::Note(tr("已停止。", "Stopped.").into()));
         }
@@ -255,7 +294,7 @@ impl Workspace {
         self.chat.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.chat.cancel.clone();
         let system = system_prompt(root.as_deref());
-        let mut tools = if root.is_some() { tools::defs() } else { Vec::new() };
+        let mut tools = if root.is_some() { tools::defs().into_iter().chain(tools::check_defs()).collect() } else { Vec::new() };
         tools.extend(tools::app_defs());
         self.chat.task = Some(cx.spawn_in(window, async move |this, cx| {
             for _ in 0..MAX_ROUNDS {
@@ -298,6 +337,17 @@ impl Workspace {
                 }
                 let mut results = Vec::new();
                 for (id, name, input) in calls {
+                    if name == "run_command" && let Some(root) = root.clone() {
+                        let Ok(r) = Self::chat_command(&this, &root, &input, &cancel, cx).await else { return };
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        results.push(match r {
+                            Ok(c) => (id, c, false),
+                            Err(e) => (id, e, true),
+                        });
+                        continue;
+                    }
                     let label = tool_label(&name, &input);
                     let Ok(ix) = this.update(cx, |w, cx| {
                         w.chat.items.push(Item::Tool { label, state: ToolState::Running });
@@ -312,10 +362,20 @@ impl Workspace {
                     } else if root.is_none() {
                         let e = "No folder is open in Mojipad, so the file tools are unavailable.".to_string();
                         (Err(e.clone()), ToolState::Failed(e))
+                    } else if name == "get_problems" {
+                        let r = this.update(cx, |w, _| w.problems_for_ai()).map_err(|_| ());
+                        let Ok(text) = r else { return };
+                        (Ok(text), ToolState::Done)
                     } else if tools::is_edit(&name) {
                         let root = root.clone().unwrap_or_default();
+                        let auto = this.update(cx, |w, _| w.chat.auto_accept).unwrap_or(false);
                         match tools::propose(&root, &name, &input) {
                             Err(e) => (Err(e.clone()), ToolState::Failed(e)),
+                            Ok(p) if auto => match this.update_in(cx, |w, window, cx| w.chat_write(&p.path, &p.new, window, cx)) {
+                                Ok(Ok(())) => (Ok("The change was applied (the user has auto-accept on); the file is saved.".to_string()), ToolState::Accepted),
+                                Ok(Err(e)) => (Err(e.clone()), ToolState::Failed(e)),
+                                Err(_) => return,
+                            },
                             Ok(p) => {
                                 let (otx, orx) = futures::channel::oneshot::channel();
                                 let _ = this.update_in(cx, |w, window, cx| w.propose_change(format!("chat-{id}"), p.path.clone(), p.old.clone(), p.new.clone(), "AI", Asker::Chat(otx), window, cx));
@@ -385,6 +445,108 @@ impl Workspace {
         }
     }
 
+    /// Ask about, then run, a command for the model. Err: the window is gone.
+    async fn chat_command(this: &WeakEntity<Self>, root: &std::path::Path, input: &Value, cancel: &Arc<AtomicBool>, cx: &mut AsyncWindowContext) -> Result<Result<String, String>, ()> {
+        let cmd = input.get("command").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if cmd.is_empty() || input.get("__invalid_json").is_some() {
+            return Ok(Err("command is required".into()));
+        }
+        let (otx, orx) = futures::channel::oneshot::channel();
+        let (ix, ask) = this
+            .update(cx, |w, cx| {
+                let ask = !w.chat.allow_commands;
+                w.chat.items.push(Item::Command { cmd: cmd.clone(), state: if ask { CmdState::Asking } else { CmdState::Running }, output: String::new() });
+                if ask {
+                    w.chat.cmd_answer = Some(otx);
+                    w.chat.status = Some(tr("等你决定是否运行这条命令…", "Waiting for you to allow the command…").into());
+                }
+                w.chat.scroll.scroll_to_bottom();
+                cx.notify();
+                (w.chat.items.len() - 1, ask)
+            })
+            .map_err(|_| ())?;
+        let set = |state: CmdState, output: Option<String>, cx: &mut AsyncWindowContext| {
+            this.update(cx, |w, cx| {
+                if let Some(Item::Command { state: s, output: o, .. }) = w.chat.items.get_mut(ix) {
+                    *s = state;
+                    if let Some(out) = output {
+                        *o = out;
+                    }
+                }
+                w.chat.status = None;
+                cx.notify();
+            })
+            .map_err(|_| ())
+        };
+        if ask {
+            let answer = orx.await.unwrap_or(CmdAnswer::Deny);
+            if answer == CmdAnswer::Deny {
+                set(CmdState::Denied, None, cx)?;
+                return Ok(Err("The user declined to run this command. Ask them, or continue without it.".into()));
+            }
+            set(CmdState::Running, None, cx)?;
+        }
+        let (root, cmd2, cancel2) = (root.to_path_buf(), cmd.clone(), cancel.clone());
+        let r = cx.background_executor().spawn(async move { tools::run_command(&root, &cmd2, 300, &cancel2) }).await;
+        Ok(match r {
+            Ok(res) => {
+                set(CmdState::Done(res.code), Some(res.output.clone()), cx)?;
+                let head = match (res.code, res.timed_out) {
+                    (_, true) => "Stopped after 5 minutes.".to_string(),
+                    (Some(c), _) => format!("Exit code {c}."),
+                    (None, _) => "Stopped.".to_string(),
+                };
+                Ok(format!("{head}\n{}", if res.output.is_empty() { "(no output)" } else { &res.output }))
+            }
+            Err(e) => {
+                set(CmdState::Failed(e.clone()), None, cx)?;
+                Err(format!("couldn't run it: {e}"))
+            }
+        })
+    }
+
+    /// The answer to the command being asked about.
+    pub fn chat_command_answer(&mut self, answer: CmdAnswer, cx: &mut Context<Self>) {
+        if answer == CmdAnswer::RunAll {
+            self.chat.allow_commands = true;
+        }
+        if let Some(tx) = self.chat.cmd_answer.take() {
+            let _ = tx.send(answer);
+        }
+        cx.notify();
+    }
+
+    /// Write an edit straight away (auto-accept).
+    fn chat_write(&mut self, path: &std::path::Path, contents: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        mojipad_core::file::write(path, contents.as_bytes()).map_err(|e| e.to_string())?;
+        self.check_open_docs(window, cx);
+        Ok(())
+    }
+
+    /// The language servers' problems as text for the model.
+    fn problems_for_ai(&self) -> String {
+        let root = self.sidebar.root.clone();
+        let ps = self.problems();
+        if ps.is_empty() {
+            return "No problems reported (only files open in Mojipad are checked, and only where a language server runs).".into();
+        }
+        let mut out: Vec<String> = ps
+            .iter()
+            .take(200)
+            .map(|p| {
+                let rel = root.as_deref().and_then(|r| p.path.strip_prefix(r).ok()).unwrap_or(&p.path).display().to_string();
+                format!("{rel}:{}:{}: {} {}", p.line + 1, p.col + 1, if p.error { "error" } else { "warning" }, p.message)
+            })
+            .collect();
+        if ps.len() > 200 {
+            out.push(format!("… and {} more", ps.len() - 200));
+        }
+        out.join("\n")
+    }
+
     fn chat_done(&mut self, cx: &mut Context<Self>) {
         self.chat.busy = false;
         self.chat.status = None;
@@ -426,6 +588,17 @@ impl Workspace {
             .border_color(theme.border)
             .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(tr("AI 对话", "AI Chat")))
             .child(div().text_xs().text_color(theme.muted_foreground).child(self.ai_provider_name()))
+            .child({
+                let b = Button::new("chat-auto")
+                    .xsmall()
+                    .label(tr("自动接受", "Auto-accept"))
+                    .tooltip(tr("打开后，AI 的修改直接写入文件，不再逐个确认（可以用 Git 查看和撤回）", "When on, the AI's changes are written without asking each time (review or undo them with Git)"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chat.auto_accept = !this.chat.auto_accept;
+                        cx.notify();
+                    }));
+                if self.chat.auto_accept { b.primary() } else { b.ghost() }
+            })
             .child(Button::new("chat-new").ghost().xsmall().label(tr("新对话", "New")).on_click(cx.listener(|this, _, _, cx| this.new_chat(cx))))
             .child(Button::new("chat-close").ghost().xsmall().icon(gpui_kit::component::IconName::Close).on_click(cx.listener(|this, _, _, cx| {
                 this.chat.open = false;
@@ -494,6 +667,7 @@ impl Workspace {
                         .child(div().child(format!("{label}{extra}")))
                         .into_any_element()
                 }
+                Item::Command { cmd, state, output } => self.render_command(i, cmd, state, output, cx),
                 Item::Note(t) => div().text_xs().text_color(theme.muted_foreground).child(t.clone()).into_any_element(),
                 Item::Error(t) => div().text_sm().text_color(theme.danger).child(t.clone()).into_any_element(),
             };
@@ -552,7 +726,73 @@ impl Workspace {
         )
     }
 
+    fn render_command(&self, i: usize, cmd: &str, state: &CmdState, output: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let (status, color) = match state {
+            CmdState::Asking => (tr("要运行这条命令吗？", "Run this command?").to_string(), theme.warning),
+            CmdState::Running => (tr("正在运行…", "Running…").to_string(), theme.muted_foreground),
+            CmdState::Done(Some(0)) => (tr("完成（退出码 0）", "Done (exit code 0)").to_string(), theme.success),
+            CmdState::Done(Some(c)) => (format!("{} {c}", tr("失败，退出码", "Failed, exit code")), theme.danger),
+            CmdState::Done(None) => (tr("已停止", "Stopped").to_string(), theme.muted_foreground),
+            CmdState::Denied => (tr("没有运行", "Not run").to_string(), theme.muted_foreground),
+            CmdState::Failed(e) => (format!("{} {e}", tr("运行不了：", "Couldn't run:")), theme.danger),
+        };
+        let mut col = v_flex()
+            .w_full()
+            .gap_1()
+            .p_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(div().text_xs().font_family("monospace").child(format!("$ {cmd}")))
+            .child(div().text_xs().text_color(color).child(status));
+        if *state == CmdState::Asking {
+            col = col.child(
+                h_flex()
+                    .gap_1()
+                    .child(Button::new(("cmd-run", i)).xsmall().primary().label(tr("运行", "Run")).on_click(cx.listener(|this, _, _, cx| this.chat_command_answer(CmdAnswer::Run, cx))))
+                    .child(
+                        Button::new(("cmd-run-all", i))
+                            .xsmall()
+                            .label(tr("本次对话都允许", "Allow all in this chat"))
+                            .on_click(cx.listener(|this, _, _, cx| this.chat_command_answer(CmdAnswer::RunAll, cx))),
+                    )
+                    .child(Button::new(("cmd-deny", i)).xsmall().ghost().label(tr("不运行", "Don't run")).on_click(cx.listener(|this, _, _, cx| this.chat_command_answer(CmdAnswer::Deny, cx)))),
+            );
+        }
+        if !output.is_empty() {
+            let lines: Vec<&str> = output.lines().collect();
+            let open = self.chat.expanded.contains(&i);
+            let shown = if open || lines.len() <= 12 { output.to_string() } else { lines[lines.len() - 12..].join("\n") };
+            col = col.child(div().max_h(px(if open { 600. } else { 220. })).overflow_hidden().text_xs().font_family("monospace").text_color(theme.muted_foreground).child(shown));
+            if lines.len() > 12 {
+                col = col.child(
+                    Button::new(("cmd-more", i))
+                        .xsmall()
+                        .ghost()
+                        .label(if open { tr("收起", "Less") } else { tr("显示全部输出", "Show all output") })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.chat.expanded.remove(&i) {
+                                this.chat.expanded.insert(i);
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        col.into_any_element()
+    }
+
     // Test helpers.
+
+    pub fn set_chat_auto_accept(&mut self, on: bool) {
+        self.chat.auto_accept = on;
+    }
+
+    pub fn new_chat_for_test(&mut self, cx: &mut Context<Self>) {
+        self.new_chat(cx);
+    }
 
     pub fn chat_items(&self) -> Vec<Item> {
         self.chat.items.clone()

@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex};
 use encoding_rs::Encoding;
 use regex::bytes::Regex;
 
+/// A compiled search over a file's bytes.
+pub type Pattern = Regex;
+
 /// Rows between two kept offsets.
 pub const STRIDE: u64 = 64;
 /// Longest row: longer lines are shown in pieces of this many bytes.
@@ -518,6 +521,48 @@ impl BigFile {
         Some(found.unwrap_or(rows.saturating_sub(1)))
     }
 
+    /// Bytes `a..b` of rows `first..=last`, their line breaks included.
+    /// None until the scan has passed them.
+    pub fn row_span(&self, first: u64, last: u64) -> Option<(u64, u64)> {
+        let p = self.progress();
+        if !p.done || first > last || last >= p.rows {
+            return None;
+        }
+        let mut a = None;
+        let mut b = None;
+        let mut row = first;
+        self.each_row(first, |s, _| {
+            if row == first {
+                a = Some(s);
+            }
+            if row == last + 1 {
+                b = Some(s);
+                return false;
+            }
+            row += 1;
+            true
+        });
+        Some((a?.max(self.bom), b.unwrap_or(p.scanned)))
+    }
+
+    /// Bytes `a..b` as they are in the file.
+    pub fn bytes(&self, a: u64, b: u64) -> io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; b.saturating_sub(a) as usize];
+        let n = read_at(&self.file, &mut buf, a)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    /// Text in this file's encoding.
+    pub fn encode(&self, text: &str) -> Vec<u8> {
+        if self.utf8() { text.as_bytes().to_vec() } else { self.encoding.encode(text).0.into_owned() }
+    }
+
+    /// Bytes in this file's encoding as text.
+    pub fn decode_bytes(&self, b: &[u8]) -> String {
+        if self.utf8() { String::from_utf8_lossy(b).into_owned() } else { self.encoding.decode_without_bom_handling(b).0.into_owned() }
+    }
+
     /// The pattern `q` compiles to for this file's bytes.
     pub fn pattern(&self, q: &Query) -> Result<Regex, String> {
         let flags = if q.case_sensitive { "" } else { "(?i)" };
@@ -609,10 +654,171 @@ impl BigFile {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Changing a big file: written whole to a new file beside it, which then
+// takes its place, so a failure halfway leaves the original as it was.
+
+/// A file's size and modification time, to notice changes by others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+pub fn stamp(path: &Path) -> io::Result<Stamp> {
+    let m = std::fs::metadata(path)?;
+    Ok(Stamp { len: m.len(), modified: m.modified().ok() })
+}
+
+fn changed_meanwhile(path: &Path, expect: &Stamp) -> Result<(), String> {
+    match stamp(path) {
+        Ok(s) if s == *expect => Ok(()),
+        Ok(_) => Err("the file changed on disk meanwhile; nothing was written".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Write `path` anew through `fill`, then put it in place (keeping its
+/// permissions).
+fn rewrite(path: &Path, fill: impl FnOnce(&mut dyn io::Write) -> io::Result<()>) -> Result<Stamp, String> {
+    use std::io::Write as _;
+    let dir = path.parent().ok_or("no folder")?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.mojipad-{}.tmp", std::process::id()));
+    let run = || -> io::Result<()> {
+        let f = File::create(&tmp)?;
+        let mut w = io::BufWriter::with_capacity(1 << 20, f);
+        fill(&mut w)?;
+        w.flush()?;
+        let f = w.into_inner().map_err(|e| e.into_error())?;
+        f.sync_all()?;
+        if let Ok(m) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&tmp, m.permissions());
+        }
+        std::fs::rename(&tmp, path)
+    };
+    if let Err(e) = run() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    stamp(path).map_err(|e| e.to_string())
+}
+
+/// Copy `len` bytes of `src` from `at` into `w`.
+fn copy_range(src: &File, at: u64, len: u64, w: &mut dyn io::Write) -> io::Result<()> {
+    let mut buf = vec![0u8; CHUNK];
+    let mut done = 0u64;
+    while done < len {
+        let want = buf.len().min((len - done) as usize);
+        let n = read_at(src, &mut buf[..want], at + done)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file got shorter"));
+        }
+        w.write_all(&buf[..n])?;
+        done += n as u64;
+    }
+    Ok(())
+}
+
+/// Put `with` in place of bytes `a..b` of `path`, unless it changed since
+/// `expect`. The new stamp.
+pub fn splice(path: &Path, a: u64, b: u64, with: &[u8], expect: &Stamp) -> Result<Stamp, String> {
+    changed_meanwhile(path, expect)?;
+    let src = File::open(path).map_err(|e| e.to_string())?;
+    if a > b || b > expect.len {
+        return Err("those lines aren't in the file any more".into());
+    }
+    rewrite(path, |w| {
+        copy_range(&src, 0, a, w)?;
+        w.write_all(with)?;
+        copy_range(&src, b, expect.len - b, w)
+    })
+}
+
+/// Replace every match of `re` (within lines) with `with` (`$1` for
+/// groups), unless the file changed since `expect`; `on_progress` hears
+/// bytes done. The number of replacements and the new stamp; nothing is
+/// written when there was no match or `cancel` was set.
+pub fn replace_all(path: &Path, re: &Regex, with: &[u8], expect: &Stamp, cancel: &AtomicBool, mut on_progress: impl FnMut(u64)) -> Result<(u64, Option<Stamp>), String> {
+    use std::io::BufRead as _;
+    changed_meanwhile(path, expect)?;
+    // Count first: no rewrite of a gigabyte for nothing.
+    let count = |src: File| -> io::Result<u64> {
+        let mut r = io::BufReader::with_capacity(CHUNK, src);
+        let mut line = Vec::new();
+        let mut n = 0;
+        while r.read_until(b'\n', &mut line)? > 0 {
+            n += re.find_iter(&line).count() as u64;
+            line.clear();
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        Ok(n)
+    };
+    let n = count(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    if n == 0 || cancel.load(Ordering::Relaxed) {
+        return Ok((n, None));
+    }
+    let src = File::open(path).map_err(|e| e.to_string())?;
+    let st = rewrite(path, |w| {
+        let mut r = io::BufReader::with_capacity(CHUNK, src);
+        let mut line = Vec::new();
+        let mut done = 0u64;
+        let mut next_report = 0u64;
+        while r.read_until(b'\n', &mut line)? > 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+            }
+            done += line.len() as u64;
+            let body_end = line.len() - line.iter().rev().take_while(|&&c| c == b'\n' || c == b'\r').count();
+            let replaced = re.replace_all(&line[..body_end], with);
+            w.write_all(&replaced)?;
+            w.write_all(&line[body_end..])?;
+            line.clear();
+            if done >= next_report {
+                on_progress(done);
+                next_report = done + (8 << 20);
+            }
+        }
+        Ok(())
+    })?;
+    Ok((n, Some(st)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::logline::Level;
+
+    #[test]
+    fn changing_big_files_in_place() {
+        let body: String = (0..30_000).map(|i| format!("{i} 用户 id={i}\r\n")).collect();
+        let p = file("splice", body.as_bytes());
+        let f = scanned(&p);
+        let (a, b) = f.row_span(2, 3).unwrap();
+        assert_eq!(f.decode_bytes(&f.bytes(a, b).unwrap()), "2 用户 id=2\r\n3 用户 id=3\r\n");
+        let (la, lb) = f.row_span(29_999, 29_999).unwrap();
+        assert_eq!(f.bytes(la, lb).unwrap(), "29999 用户 id=29999\r\n".as_bytes());
+        assert!(f.row_span(0, 30_001).is_none());
+        // Lines 3–4 become one; then the file changes and the stale stamp is refused.
+        let st = stamp(&p).unwrap();
+        let st2 = splice(&p, a, b, f.encode("two and three\r\n").as_slice(), &st).unwrap();
+        let now = std::fs::read_to_string(&p).unwrap();
+        assert!(now.starts_with("0 用户 id=0\r\n1 用户 id=1\r\ntwo and three\r\n4 用户 id=4\r\n"), "{}", &now[..80]);
+        assert_eq!(now.len(), body.len() - (b - a) as usize + 15);
+        assert!(splice(&p, 0, 1, b"x", &st).is_err(), "stale");
+        // Replace all, with a group.
+        let re = Regex::new(r"id=(\d+)").unwrap();
+        let (n, st3) = replace_all(&p, &re, b"ID[$1]", &st2, &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(n, 29_998);
+        let now = std::fs::read_to_string(&p).unwrap();
+        assert!(now.contains("1 用户 ID[1]\r\n") && now.ends_with("29999 用户 ID[29999]\r\n"));
+        let (n, none) = replace_all(&p, &Regex::new("nothing-here").unwrap(), b"", &st3.unwrap(), &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!((n, none), (0, None));
+        // No temp file left behind.
+        assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
+    }
 
     fn file(name: &str, bytes: &[u8]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mojipad-big-{}-{name}", std::process::id()));

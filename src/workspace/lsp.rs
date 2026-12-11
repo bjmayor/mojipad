@@ -165,6 +165,11 @@ impl Workspace {
             return;
         }
         let root = lsp::project_root(&path, lang, self.sidebar.root.as_deref());
+        // A file in a remote folder: the server's own language server, over ssh.
+        if let Some(t) = self.remote_of(&root) {
+            let slot_key = (key, PathBuf::from(format!("ssh:{}", t.place())), root.clone());
+            return self.lsp_start_slot(id, slot_key, cx, move || Client::start_remote(lang, &t, &root));
+        }
         let pins = self.lsp.pins.entry(root.clone()).or_insert_with(|| Arc::new(Pins::read(&root))).clone();
         let want = Want::new(lang, &pins);
         let fkey = (key, want.clone());
@@ -222,6 +227,12 @@ impl Workspace {
         let Some(found) = found else { return };
         let server = found.server_for(lang, &want);
         let slot_key = (key, server.exe.clone(), root.clone());
+        self.lsp_start_slot(id, slot_key, cx, move || Client::start(server, &root));
+    }
+
+    /// Connect `id` to the server in `slot_key`, starting it with `start`
+    /// if it isn't running.
+    fn lsp_start_slot(&mut self, id: u64, slot_key: (&'static str, PathBuf, PathBuf), cx: &mut Context<Self>, start: impl FnOnce() -> Result<Client, String> + Send + 'static) {
         match self.lsp.servers.get_mut(&slot_key) {
             Some(Slot::Ready(c)) if c.is_alive() => {
                 let c = c.clone();
@@ -231,7 +242,7 @@ impl Workspace {
             Some(Slot::Failed) => {}
             _ => {
                 self.lsp.servers.insert(slot_key.clone(), Slot::Starting(vec![id]));
-                let task = cx.background_executor().spawn(async move { Client::start(server, &root) });
+                let task = cx.background_executor().spawn(async move { start() });
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
                     let _ = this.update(cx, |this, cx| {

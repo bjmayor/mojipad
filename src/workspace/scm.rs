@@ -235,6 +235,8 @@ pub(super) struct DocConflicts {
     tint: Rc<ConflictTint>,
     collection: Option<LineDecorationCollection>,
     pub(super) task: Option<Task<()>>,
+    /// The AI merging the conflict starting on this line.
+    merging: Option<(usize, Task<()>)>,
 }
 
 /// Don't look for conflicts in files bigger than this.
@@ -1109,6 +1111,82 @@ impl Workspace {
         }
     }
 
+    /// Every conflict of the file resolved one way (one undo step).
+    fn conflict_keep_all(&mut self, keep: Keep, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get(self.active) else { return };
+        let (Some(first), Some(last)) = (doc.conflicts.blocks.first().copied(), doc.conflicts.blocks.last().copied()) else { return };
+        let id = doc.id;
+        let editor = doc.editor.clone();
+        let text = editor.read(cx).text().to_string();
+        let span = scm::line_span(&text, first.start, last.end);
+        let with = scm::resolve_all(&text[span.clone()], keep);
+        editor.update(cx, |e, cx| {
+            e.set_selected_range(span, cx);
+            e.replace(with, window, cx);
+        });
+        self.scan_conflicts(id, cx);
+        cx.notify();
+    }
+
+    /// The two sides of the conflict at the caret, side by side.
+    fn conflict_side_by_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, c)) = self.conflict_here(cx) else { return };
+        let Some(doc) = self.docs.get(self.active) else { return };
+        let text = doc.editor.read(cx).text().to_string();
+        let label = |line: usize, fallback: &str| -> String {
+            let l = text.split('\n').nth(line).unwrap_or_default().trim_end_matches('\r');
+            let name = l.get(7..).unwrap_or_default().trim();
+            if name.is_empty() { fallback.to_string() } else { format!("{fallback}（{name}）") }
+        };
+        let (lt, rt) = (label(c.start, tr("当前", "Current")), label(c.end, tr("传入", "Incoming")));
+        let lang = language_for(doc.path.as_deref(), text.len());
+        let (ours, theirs) = (scm::lines_of(&text, c.ours()), scm::lines_of(&text, c.theirs()));
+        self.open_compare(lt, ours, rt, theirs, lang, window, cx);
+    }
+
+    /// The AI merges both sides of the conflict at the caret (undoable).
+    fn conflict_ai_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, c)) = self.conflict_here(cx) else { return };
+        let Some(ep) = self.ai_endpoint(window, cx) else { return };
+        let Some(doc) = self.docs.get_mut(self.active) else { return };
+        let id = doc.id;
+        let text = doc.editor.read(cx).text().to_string();
+        let block = scm::lines_of(&text, c.start..c.end + 1);
+        let name = doc.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| doc.title());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = cx.background_executor().spawn(async move { mojipad_core::ai::merge_conflict(&ep, &name, &text, &c, &cancel) });
+        let start = c.start;
+        doc.conflicts.merging = Some((
+            start,
+            cx.spawn_in(window, async move |this, cx| {
+                let r = task.await;
+                let _ = this.update_in(cx, |w, window, cx| {
+                    let Some(ix) = w.docs.iter().position(|d| d.id == id) else { return };
+                    w.docs[ix].conflicts.merging = None;
+                    let merged = match r {
+                        Ok(m) => m,
+                        Err(e) => return w.notify_error(format!("{} {e}", tr("AI 合并失败：", "AI merge failed:")), window, cx),
+                    };
+                    let editor = w.docs[ix].editor.clone();
+                    let now = editor.read(cx).text().to_string();
+                    // Where the block is now (the text may have changed meanwhile).
+                    let Some(at) = scm::conflicts(&now).into_iter().find(|b| scm::lines_of(&now, b.start..b.end + 1) == block) else {
+                        return w.notify_error(tr("冲突在 AI 回复前已经改动，没有替换。", "The conflict changed before the AI answered; nothing replaced."), window, cx);
+                    };
+                    let span = scm::line_span(&now, at.start, at.end);
+                    editor.update(cx, |e, cx| {
+                        e.set_selected_range(span, cx);
+                        e.replace(merged, window, cx);
+                    });
+                    w.scan_conflicts(id, cx);
+                    window.push_notification(Notification::info(tr("AI 已合并这处冲突，请检查结果（⌘Z 撤销）。", "The AI merged this conflict; check the result (⌘Z undoes it).")), cx);
+                    cx.notify();
+                });
+            }),
+        ));
+        cx.notify();
+    }
+
     fn conflict_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.docs.get(self.active) else { return };
         let b = &doc.conflicts.blocks;
@@ -1139,6 +1217,7 @@ impl Workspace {
             return None;
         }
         let at = self.conflict_here(cx).map_or(0, |(i, _)| i + 1);
+        let merging = doc.conflicts.merging.as_ref().is_some_and(|(l, _)| self.conflict_here(cx).is_some_and(|(_, c)| c.start == *l));
         let btn = |id: &'static str, label: &'static str| Button::new(id).xsmall().label(label);
         let mut bar = h_flex()
             .px_3()
@@ -1154,8 +1233,19 @@ impl Workspace {
                 .child(btn("keep-ours", tr("保留当前", "Keep Current")).tooltip(tr("当前分支的版本（绿色）", "Your branch's version (green)")).on_click(cx.listener(|this, _, w, cx| this.conflict_keep(Keep::Ours, w, cx))))
                 .child(btn("keep-theirs", tr("保留传入", "Keep Incoming")).tooltip(tr("合并进来的版本（蓝色）", "The incoming version (blue)")).on_click(cx.listener(|this, _, w, cx| this.conflict_keep(Keep::Theirs, w, cx))))
                 .child(btn("keep-both", tr("保留两者", "Keep Both")).on_click(cx.listener(|this, _, w, cx| this.conflict_keep(Keep::Both, w, cx))))
+                .child(
+                    btn("conflict-ai", tr("AI 合并", "AI Merge"))
+                        .tooltip(tr("让 AI 把两边的修改合在一起（用你的 API Key）", "Let the AI combine both sides (uses your API key)"))
+                        .loading(merging)
+                        .on_click(cx.listener(|this, _, w, cx| this.conflict_ai_merge(w, cx))),
+                )
+                .child(btn("conflict-compare", tr("并排比较", "Side by Side")).on_click(cx.listener(|this, _, w, cx| this.conflict_side_by_side(w, cx))))
                 .child(Button::new("conflict-prev").ghost().xsmall().label("↑").tooltip(tr("上一处冲突", "Previous conflict")).on_click(cx.listener(|this, _, w, cx| this.conflict_step(false, w, cx))))
-                .child(Button::new("conflict-next").ghost().xsmall().label("↓").tooltip(tr("下一处冲突", "Next conflict")).on_click(cx.listener(|this, _, w, cx| this.conflict_step(true, w, cx))));
+                .child(Button::new("conflict-next").ghost().xsmall().label("↓").tooltip(tr("下一处冲突", "Next conflict")).on_click(cx.listener(|this, _, w, cx| this.conflict_step(true, w, cx))))
+                .when(n > 1, |bar| {
+                    bar.child(Button::new("conflict-all-ours").ghost().xsmall().label(tr("全部保留当前", "All Current")).on_click(cx.listener(|this, _, w, cx| this.conflict_keep_all(Keep::Ours, w, cx))))
+                        .child(Button::new("conflict-all-theirs").ghost().xsmall().label(tr("全部保留传入", "All Incoming")).on_click(cx.listener(|this, _, w, cx| this.conflict_keep_all(Keep::Theirs, w, cx))))
+                });
         } else {
             bar = bar.child(div().child(tr("冲突都已处理。", "All conflicts are handled.")));
         }
@@ -1539,6 +1629,26 @@ impl Workspace {
     /// Keep one side of the conflict at the caret (tests).
     pub fn keep_conflict_side(&mut self, ours: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.conflict_keep(if ours { Keep::Ours } else { Keep::Theirs }, window, cx);
+    }
+
+    /// Resolve every conflict one way (tests).
+    pub fn keep_all_conflicts(&mut self, ours: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.conflict_keep_all(if ours { Keep::Ours } else { Keep::Theirs }, window, cx);
+    }
+
+    /// AI-merge the conflict at the caret (tests).
+    pub fn ai_merge_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.conflict_ai_merge(window, cx);
+    }
+
+    /// Switch to tab `ix` (tests).
+    pub fn activate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate(ix, window, cx);
+    }
+
+    /// Show the conflict at the caret side by side (tests).
+    pub fn compare_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.conflict_side_by_side(window, cx);
     }
 
     /// Number of conflict blocks in the active document (tests).

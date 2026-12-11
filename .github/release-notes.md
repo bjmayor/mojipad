@@ -1,6 +1,21 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.16 / 新功能 — data files, big-file edits, an AI that checks its work
+
+- **Data files**: SQLite databases as tables with read-only SQL; Parquet rows and schema; JSON as a tree filtered with jq; Jupyter notebooks with their outputs.
+  数据文件：SQLite 数据库以表格打开，可写只读 SQL；Parquet 显示数据和结构；JSON 树 + jq 过滤；Jupyter 笔记本带输出显示。
+- **Large files, editable**: select lines in the large-file view → Edit Selected Lines, ⌘S writes them back; Replace All across the whole file. Never written over another program's change.
+  大文件也能改：选中几行 →「编辑选中行」，⌘S 写回；「全部替换」作用于整个文件。别的程序改过文件时不会覆盖。
+- **AI that checks its work**: the chat runs commands you approve (tests, builds) and reads the language servers' errors, then fixes and checks again; optional Auto-accept for its edits.
+  会自己检查的 AI：对话里 AI 可以运行你同意的命令（测试、编译），读语言服务器的错误，改完再检查；可选「自动接受」修改。
+- **Merge conflicts**: Keep Current / Incoming for all at once, Side by Side, and AI Merge.
+  合并冲突：一次全部保留当前 / 传入、并排比较、AI 合并。
+- **Remote folders, complete**: new / rename / delete on the server from the tree; the server's own language server (completion, errors, go to definition).
+  远程文件夹更完整：在文件树里新建、改名、删除服务器上的文件；用服务器上的语言服务器（补全、错误、跳转定义）。
+- Fix: CSV and `.http` files show the Edit / Split / Table bar again.
+  修复：CSV 和 `.http` 文件重新显示「编辑 / 并排 / 表格」切换栏。
+
 ### What's new in 0.15 / 新功能 — tables, requests, servers' folders
 
 - **CSV / TSV as a table** (GBK exports too): filter, sort by column (numbers as numbers), double-click to change a cell — only that cell changes in the file, in its own encoding.

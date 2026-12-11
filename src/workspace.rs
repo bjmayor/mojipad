@@ -31,8 +31,11 @@ use crate::actions::*;
 
 mod ai;
 mod appearance;
+mod bigedit;
 mod bigview;
 mod hexview;
+mod jsontree;
+mod notebookview;
 mod httpview;
 mod lineblame;
 mod mdpaste;
@@ -42,10 +45,11 @@ mod projects;
 mod remote;
 mod chat;
 mod code;
-pub use chat::{Item as ChatItem, ToolState as ChatToolState};
+pub use chat::{CmdAnswer as ChatCmdAnswer, CmdState as ChatCmdState, Item as ChatItem, ToolState as ChatToolState};
 mod compare;
 mod crumbs;
 mod csvview;
+mod dataview;
 mod drawing;
 mod fileops;
 mod find;
@@ -188,6 +192,12 @@ struct Doc {
     custom_title: Option<String>,
     /// CSV / TSV: the table.
     csv: Option<csvview::CsvView>,
+    /// The JSON tree beside the text.
+    json: Option<jsontree::JsonView>,
+    /// A notebook as last read.
+    notebook: Option<notebookview::NbCache>,
+    /// Lines of a big file, written back into it on save.
+    section: Option<bigedit::Section>,
     /// .http: the last response.
     http: Option<httpview::HttpState>,
     /// Who changed each line (status bar).
@@ -828,6 +838,9 @@ impl Workspace {
             custom_title: None,
             ai_shown: Default::default(),
             csv: None,
+            json: None,
+            notebook: None,
+            section: None,
             http: None,
             line_blame: None,
             compare: None,
@@ -895,6 +908,11 @@ impl Workspace {
     /// Open a file; big ones in the large-file view unless `editor`.
     fn open_path_with(&mut self, path: PathBuf, editor: bool, window: &mut Window, cx: &mut Context<Self>) {
         let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+        // Databases and Parquet files: tables.
+        if !editor && dataview::is_data(&path) {
+            self.open_data(path, window, cx);
+            return;
+        }
         // Binary files: bytes, not garbled text.
         if !editor && hexview::looks_binary(&path) {
             self.open_hex(path, window, cx);
@@ -1050,6 +1068,9 @@ impl Workspace {
     fn save(&mut self, id: u64, save_as: bool, close_after: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.doc_ix(id) else { return };
         let doc = &self.docs[ix];
+        if doc.section.is_some() && !save_as {
+            return self.save_section(id, window, cx);
+        }
         // Writing back a binary file or one with undecodable bytes would
         // corrupt it; only after "Edit Anyway" is that the user's call.
         if let Some(r @ (ReadOnly::Compare | ReadOnly::Tool)) = doc.readonly {
@@ -2519,6 +2540,7 @@ impl Render for Workspace {
         self.sync_tag_match(cx);
         self.sync_compare_scroll(cx);
         self.ensure_csv(window, cx);
+        self.ensure_json(window, cx);
         self.ensure_line_blame(cx);
         // The text is hidden (only a preview or table shows) yet holds the
         // keyboard: the workspace takes it, so ⌘S and the other shortcuts

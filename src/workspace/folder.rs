@@ -38,6 +38,8 @@ pub(super) enum Panel {
     /// A file too big for the editor.
     Big(Box<super::bigview::BigView>),
     Hex(Box<super::hexview::HexView>),
+    /// A SQLite database or Parquet file.
+    Data(Box<super::dataview::DataView>),
 }
 
 #[derive(Clone, Copy)]
@@ -227,7 +229,7 @@ impl Workspace {
         let Some(ix) = self.doc_ix(id) else { return };
         match self.docs[ix].panel.as_mut() {
             Some(Panel::Search(p)) => p.root = Some(root),
-            Some(Panel::Refs(_) | Panel::Settings(_) | Panel::History(_) | Panel::Blame(_) | Panel::MindMap(_) | Panel::Big(_) | Panel::Hex(_)) => {}
+            Some(Panel::Refs(_) | Panel::Settings(_) | Panel::History(_) | Panel::Blame(_) | Panel::MindMap(_) | Panel::Big(_) | Panel::Hex(_) | Panel::Data(_)) => {}
             Some(Panel::Convert(p)) => {
                 p.root = Some(root);
                 p.items.clear();
@@ -403,7 +405,7 @@ impl Workspace {
         match self.docs.get(self.active).and_then(|d| d.panel.as_ref()) {
             Some(Panel::Search(p)) => p.running,
             Some(Panel::Convert(p)) => p.running,
-            Some(Panel::Refs(_) | Panel::Settings(_) | Panel::History(_) | Panel::Blame(_) | Panel::MindMap(_) | Panel::Big(_) | Panel::Hex(_)) | None => false,
+            Some(Panel::Refs(_) | Panel::Settings(_) | Panel::History(_) | Panel::Blame(_) | Panel::MindMap(_) | Panel::Big(_) | Panel::Hex(_) | Panel::Data(_)) | None => false,
         }
     }
 
@@ -578,6 +580,7 @@ impl Workspace {
             Panel::MindMap(m) => self.render_mind_map(id, m, cx),
             Panel::Big(v) => self.render_big(id, v, cx),
             Panel::Hex(v) => self.render_hex(id, v, cx),
+            Panel::Data(v) => self.render_data(id, v, cx),
         })
     }
 

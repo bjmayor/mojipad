@@ -13,6 +13,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use mojipad_core::fileops;
+use mojipad_core::remote::{self, Ssh, Target};
 
 use super::Workspace;
 use crate::i18n::tr;
@@ -101,7 +102,22 @@ impl Workspace {
 
     /// Create a file (opened) or a folder.
     pub fn tree_new(&mut self, dir: &Path, name: &str, folder: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
-        let p = if folder { fileops::create_dir(dir, name)? } else { fileops::create_file(dir, name)? };
+        let p = if let Some(t) = self.remote_of(dir) {
+            // On the server first, then its stand-in here.
+            let name = name.trim();
+            let Some(new) = t.child(name) else {
+                return Err(tr("名字不能为空，也不能带 /（服务器上请一层层新建）。", "Give a name without / (on a server, create one level at a time).").into());
+            };
+            Ssh::default().create(&new, folder)?;
+            let p = dir.join(name);
+            let made = if folder { std::fs::create_dir_all(&p) } else { std::fs::File::create(&p).map(|_| ()) };
+            made.map_err(|e| e.to_string())?;
+            p
+        } else if folder {
+            fileops::create_dir(dir, name)?
+        } else {
+            fileops::create_file(dir, name)?
+        };
         // Show it: open the folders on the way.
         if let Some(root) = self.sidebar.root.clone() {
             let mut d = p.parent();
@@ -122,10 +138,21 @@ impl Workspace {
 
     /// Rename; open tabs inside follow it.
     pub fn tree_rename(&mut self, path: &Path, name: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<PathBuf, String> {
-        if self.remote_of(path).is_some() {
-            return Err(tr("服务器上的文件请在终端里改名（「在服务器上打开终端」）。", "Rename files on a server in its terminal (a new terminal opens there).").into());
-        }
-        let new = fileops::rename(path, name)?;
+        let new = if let Some(t) = self.remote_of(path) {
+            let name = name.trim();
+            let Some(to) = t.parent().and_then(|d| d.child(name)) else {
+                return Err(tr("名字不能为空，也不能带 /。", "Give a name without /.").into());
+            };
+            if self.sidebar.root.as_deref() == Some(path) {
+                return Err(tr("不能给打开的远程文件夹本身改名。", "The open remote folder itself can't be renamed.").into());
+            }
+            Ssh::default().rename(&t, &to)?;
+            let new = path.with_file_name(name);
+            remote::move_copy(&self.remote_root(), path, &new).map_err(|e| e.to_string())?;
+            new
+        } else {
+            fileops::rename(path, name)?
+        };
         let mut moved_ids = Vec::new();
         for d in &mut self.docs {
             if let Some(np) = d.path.as_deref().and_then(|p| fileops::moved(p, path, &new)) {
@@ -151,11 +178,33 @@ impl Workspace {
     }
 
     pub(super) fn tree_confirm_trash(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.remote_of(&path).is_some() {
-            self.notify_error(tr("服务器上的文件请在终端里删除（新开的终端就在服务器上）。", "Delete files on a server in its terminal (a new terminal opens there)."), window, cx);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some(t) = self.remote_of(&path) {
+            if self.sidebar.root.as_deref() == Some(path.as_path()) {
+                return self.notify_error(tr("不能删除打开的远程文件夹本身。", "The open remote folder itself can't be deleted."), window, cx);
+            }
+            let view = cx.entity();
+            let place = t.place();
+            window.open_dialog(cx, move |dialog, _, _| {
+                let (v, p, t) = (view.clone(), path.clone(), t.clone());
+                dialog
+                    .title(format!("{}「{name}」{}{place}{}", tr("永久删除", "Delete \""), tr("（", "\" on "), tr("）？", " for good?")))
+                    .child(tr("服务器上没有废纸篓：删除后不能恢复。文件夹会连同里面的东西一起删除。", "Servers have no Trash: this can't be undone. A folder goes with everything in it."))
+                    .footer(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .justify_end()
+                            .child(Button::new("trash-cancel").label(tr("取消", "Cancel")).on_click(|_, window, cx| window.close_dialog(cx)))
+                            .child(Button::new("trash-ok").danger().label(tr("永久删除", "Delete")).on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let (p, t) = (p.clone(), t.clone());
+                                v.update(cx, |this, cx| this.remote_delete(t, p, window, cx));
+                            })),
+                    )
+            });
             return;
         }
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let view = cx.entity();
         window.open_dialog(cx, move |dialog, _, _| {
             let (v, p) = (view.clone(), path.clone());
@@ -180,5 +229,29 @@ impl Workspace {
                         })),
                 )
         });
+    }
+
+    /// Delete on the server, then the copy here.
+    fn remote_delete(&mut self, t: Target, local: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.remote_root();
+        let task = cx.background_executor().spawn(async move { Ssh::default().remove(&t) });
+        cx.spawn_in(window, async move |this, cx| {
+            let r = task.await;
+            let _ = this.update_in(cx, |w, window, cx| match r {
+                Ok(()) => {
+                    remote::drop_copy(&root, &local);
+                    w.refresh_tree(cx);
+                }
+                Err(e) => w.notify_error(e, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Delete a remote file or folder without asking (tests).
+    pub fn delete_remote_for_test(&mut self, local: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(t) = self.remote_of(&local) {
+            self.remote_delete(t, local, window, cx);
+        }
     }
 }

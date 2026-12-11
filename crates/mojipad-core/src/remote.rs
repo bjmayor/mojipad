@@ -65,6 +65,20 @@ impl Target {
         }
     }
 
+    /// `name` in this folder (one path component, not "." or "..").
+    pub fn child(&self, name: &str) -> Option<Target> {
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0', '\n']) {
+            return None;
+        }
+        Target::new(&self.host, self.port, format!("{}/{name}", self.path))
+    }
+
+    /// The folder this is in.
+    pub fn parent(&self) -> Option<Target> {
+        let (dir, _) = self.path.rsplit_once('/')?;
+        Target::new(&self.host, self.port, dir.to_string())
+    }
+
     pub fn file_name(&self) -> &str {
         self.path.rsplit('/').next().unwrap_or(&self.path)
     }
@@ -143,6 +157,38 @@ fn meta_path(root: &Path, local: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(p))
 }
 
+/// The notes of everything in the folder copy `local`.
+fn meta_dir(root: &Path, local: &Path) -> Option<PathBuf> {
+    Some(root.join(".meta").join(local.strip_prefix(root).ok()?))
+}
+
+/// The local copy (and its notes) follows a rename on the server.
+pub fn move_copy(root: &Path, from: &Path, to: &Path) -> std::io::Result<()> {
+    let pairs = [(Some(from.to_path_buf()), Some(to.to_path_buf())), (meta_path(root, from), meta_path(root, to)), (meta_dir(root, from), meta_dir(root, to))];
+    for (a, b) in pairs {
+        if let (Some(a), Some(b)) = (a, b)
+            && fs::symlink_metadata(&a).is_ok()
+        {
+            if let Some(d) = b.parent() {
+                fs::create_dir_all(d)?;
+            }
+            fs::rename(a, b)?;
+        }
+    }
+    Ok(())
+}
+
+/// The local copy (and its notes) of something deleted on the server.
+pub fn drop_copy(root: &Path, local: &Path) {
+    for p in [Some(local.to_path_buf()), meta_path(root, local), meta_dir(root, local)].into_iter().flatten() {
+        if p.is_dir() {
+            let _ = fs::remove_dir_all(&p);
+        } else {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 /// What was noted for the copy `local` under the cache `root`.
 pub fn load_meta(root: &Path, local: &Path) -> Option<Meta> {
     serde_json::from_slice(&fs::read(meta_path(root, local)?).ok()?).ok()
@@ -194,6 +240,17 @@ impl Ssh {
             c.creation_flags(0x0800_0000);
         }
         c
+    }
+
+    /// The ssh command running `remote` on `t`'s server (stdio left to the
+    /// caller).
+    pub fn command_for(&self, t: &Target, remote: &str) -> Command {
+        self.command(t, remote)
+    }
+
+    /// What `remote` prints on `t`'s server.
+    pub fn output(&self, t: &Target, remote: &str) -> Result<String, String> {
+        self.run(t, remote, None).map(|b| String::from_utf8_lossy(&b).into_owned())
     }
 
     fn run(&self, t: &Target, remote: &str, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
@@ -249,6 +306,38 @@ impl Ssh {
         // In place (keeps the file's owner and permissions).
         self.run(t, &format!("cat > {}", quote(&t.path)), Some(bytes)).map_err(Upload::Failed)?;
         self.stat(t).map_err(Upload::Failed)
+    }
+
+    /// Rename or move on the server; never over something already there.
+    pub fn rename(&self, t: &Target, to: &Target) -> Result<(), String> {
+        let (a, b) = (quote(&t.path), quote(&to.path));
+        let out = self.run(t, &format!("if [ -e {b} ] || [ -L {b} ]; then echo exists; else mv -- {a} {b} && echo ok; fi"), None)?;
+        match String::from_utf8_lossy(&out).trim() {
+            "ok" => Ok(()),
+            _ => Err(format!("{} already exists on {}", to.path, to.place())),
+        }
+    }
+
+    /// Create an empty file or a folder on the server (not over anything).
+    pub fn create(&self, t: &Target, folder: bool) -> Result<(), String> {
+        let p = quote(&t.path);
+        let make = if folder { format!("mkdir -- {p}") } else { format!(": > {p}") };
+        let out = self.run(t, &format!("if [ -e {p} ] || [ -L {p} ]; then echo exists; else {make} && echo ok; fi"), None)?;
+        match String::from_utf8_lossy(&out).trim() {
+            "ok" => Ok(()),
+            _ => Err(format!("{} already exists on {}", t.path, t.place())),
+        }
+    }
+
+    /// Delete on the server, folders with what's in them. There is no
+    /// trash there: this is for good. Paths near the top are refused.
+    pub fn remove(&self, t: &Target) -> Result<(), String> {
+        let depth = t.path.trim_start_matches("~/").split('/').filter(|c| !c.is_empty()).count();
+        let min = if t.path.starts_with("~/") { 1 } else { 2 };
+        if depth < min {
+            return Err(format!("won't delete {} on {}", t.path, t.place()));
+        }
+        self.run(t, &format!("rm -rf -- {}", quote(&t.path)), None).map(|_| ())
     }
 
     /// Whether the path is a folder on the server.
@@ -439,6 +528,25 @@ mod tests {
         assert_eq!(hits, [("src/sub/a.php".to_string(), 2, "$user_id = 1;".to_string()), ("src/sub/a.php".to_string(), 3, "echo $user_id;".to_string())]);
         assert!(ssh.grep(&dir, "nothing here", false, true, 100).unwrap().is_empty());
         assert_eq!(ssh.grep(&dir, "it's", false, true, 100).unwrap().len(), 0, "quotes in the query are safe");
+
+        // New, rename, delete.
+        let new = dir.child("new 'x'.txt").unwrap();
+        ssh.create(&new, false).unwrap();
+        assert!(root.join("new 'x'.txt").is_file());
+        assert!(ssh.create(&new, false).is_err(), "not over an existing file");
+        ssh.create(&dir.child("docs").unwrap(), true).unwrap();
+        assert!(root.join("docs").is_dir());
+        let src = dir.child("src").unwrap();
+        assert!(ssh.rename(&new, &src).is_err(), "not over an existing folder");
+        ssh.rename(&src, &dir.child("code").unwrap()).unwrap();
+        assert!(root.join("code/sub/a.php").is_file() && !root.join("src").exists());
+        ssh.remove(&dir.child("code").unwrap()).unwrap();
+        assert!(!root.join("code").exists());
+        for bad in ["..", "a/b", "", "."] {
+            assert!(dir.child(bad).is_none(), "{bad}");
+        }
+        assert_eq!(new.parent(), Some(dir.clone()));
+        assert!(ssh.remove(&Target { path: "/tmp".into(), ..t.clone() }).is_err(), "too near the top");
         let _ = fs::remove_dir_all(&d);
     }
 }

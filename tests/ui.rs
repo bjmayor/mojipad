@@ -2075,10 +2075,13 @@ async fn remote_files_over_ssh(cx: &mut TestAppContext) {
     let server = dir.join("server");
     std::fs::create_dir_all(&server).unwrap();
     let fake = dir.join("fake-ssh");
-    std::fs::write(&fake, "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift 2\nexec sh -c \"$1\"\n").unwrap();
+    std::fs::write(&fake, "#!/bin/sh\nSHELL=/bin/sh; export SHELL\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift 2\nexec sh -c \"$1\"\n").unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     // SAFETY: only this test runs ssh.
-    unsafe { std::env::set_var("MOJIPAD_SSH", &fake) };
+    unsafe {
+        std::env::set_var("MOJIPAD_SSH", &fake);
+        std::env::set_var("MOJIPAD_REMOTE_LSP", mock_lsp());
+    }
     let conf = server.join("app.conf");
     std::fs::write(&conf, "port = 80\n").unwrap();
     let (h, view) = open(cx, &dir.join("data"), vec![]).await;
@@ -2136,6 +2139,8 @@ async fn remote_files_over_ssh(cx: &mut TestAppContext) {
     std::fs::write(server.join("site/src/user.php"), "<?php\n// users\n$user_id = get_user();\n").unwrap();
     std::fs::write(server.join("site/index.php"), "<?php require 'src/user.php';\n").unwrap();
     let url = format!("ssh://web1{}/", server.join("site").display());
+    std::fs::create_dir_all(dir.join("data2")).unwrap();
+    std::fs::write(dir.join("data2/settings.json"), r#"{"language_servers": true}"#).unwrap();
     let (h2, view2) = open(cx, &dir.join("data2"), vec![]).await;
     cx.update_window(h2, |_, window, cx| view2.update(cx, |w, cx| w.open_path(PathBuf::from(&url), window, cx))).unwrap();
     assert!(wait_for(cx, |cx| cx.update(|cx| view2.read(cx).tree_rows()) == ["src/", "index.php"]), "{:?}", cx.update(|cx| view2.read(cx).tree_rows()));
@@ -2150,10 +2155,32 @@ async fn remote_files_over_ssh(cx: &mut TestAppContext) {
     assert_eq!(cx.update(|cx| view2.read(cx).folder_search_results()), [(root.join("src/user.php"), 2, "$user_id = get_user();".to_string())]);
     cx.update_window(h2, |_, window, cx| view2.update(cx, |w, cx| w.open_search_result(0, 0, window, cx))).unwrap();
     assert!(wait_for(cx, |cx| cx.update(|cx| view2.read(cx).selected_text(cx)) == "user_id"), "{:?}", cx.update(|cx| view2.read(cx).selected_text(cx)));
-    // Renaming is done on the server, not in the local copy.
-    let r = cx.update_window(h2, |_, window, cx| view2.update(cx, |w, cx| w.tree_rename(&root.join("index.php"), "main.php", window, cx))).unwrap();
-    assert!(r.is_err());
-    assert!(server.join("site/index.php").exists());
+    // New, rename and delete happen on the server, and the tree follows.
+    cx.update_window(h2, |_, window, cx| view2.update(cx, |w, cx| w.tree_new(&root, "notes.md", false, window, cx))).unwrap().unwrap();
+    assert!(server.join("site/notes.md").is_file());
+    let r = cx.update_window(h2, |_, window, cx| view2.update(cx, |w, cx| w.tree_new(&root, "a/b.md", false, window, cx))).unwrap();
+    assert!(r.is_err(), "one level at a time on a server");
+    cx.update_window(h2, |_, window, cx| view2.update(cx, |w, cx| w.tree_rename(&root.join("src"), "lib", window, cx))).unwrap().unwrap();
+    assert!(server.join("site/lib/user.php").is_file() && !server.join("site/src").exists());
+    assert!(root.join("lib/user.php").exists(), "the copy follows");
+    // The tab of user.php followed too, and still saves to the server.
+    assert!(cx.update(|cx| view2.read(cx).tabs(cx).iter().any(|t| t.path.as_deref() == Some(root.join("lib/user.php").as_path()))));
+    let r = cx.update_window(h2, |_, window, cx| view2.update(cx, |w, cx| w.tree_rename(&root.join("index.php"), "lib", window, cx))).unwrap();
+    assert!(r.is_err(), "not over a folder");
+    cx.update_window(h2, |_, window, cx| view2.update(cx, |w, cx| w.delete_remote_for_test(root.join("index.php"), window, cx))).unwrap();
+    assert!(wait_for(cx, |_| !server.join("site/index.php").exists()), "not deleted on the server");
+    assert!(wait_for(cx, |cx| cx.update(|cx| view2.read(cx).tree_rows()).iter().all(|r| r != "index.php")), "{:?}", cx.update(|cx| view2.read(cx).tree_rows()));
+
+    // The server's language server works on its files: problems come back
+    // for the copy here (paths translated both ways).
+    std::fs::write(server.join("site/lib/Cargo.toml"), "[package]\n").unwrap();
+    std::fs::write(server.join("site/lib/main.rs"), "fn main() {}\nTODO_ERR here\n").unwrap();
+    cx.update_window(h2, |_, window, cx| view2.update(cx, |w, cx| w.refresh_remote_folder_for_test(window, cx))).unwrap();
+    assert!(wait_for(cx, |_| root.join("lib/main.rs").exists()), "listed");
+    cx.update_window(h2, |_, window, cx| view2.update(cx, |w, cx| w.open_path(root.join("lib/main.rs"), window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view2.read(cx).problems()).is_empty()), "no problems from the server's language server");
+    let p = cx.update(|cx| view2.read(cx).problems());
+    assert_eq!(p[0].path, root.join("lib/main.rs"), "reported for the local copy");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2560,5 +2587,249 @@ async fn big_file_cost(cx: &mut TestAppContext) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     println!("file {mb} MB: open {opened:?}, first frame {first_frame:?}; heap base {base} MB, +{} after open, +{} after frame, +{} settled", after_open - base, after_frame - base, rss() - base);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+async fn merge_conflicts_all_at_once_side_by_side_and_by_ai(cx: &mut TestAppContext) {
+    let dir = scratch("conflicts-more");
+    let file = dir.join("m.rs");
+    let text = "fn a() {\n<<<<<<< HEAD\n    one(1);\n=======\n    one(2);\n>>>>>>> topic\n}\nfn b() {\n<<<<<<< HEAD\n    two(x);\n=======\n    two(y);\n    log();\n>>>>>>> topic\n}\n";
+    std::fs::write(&file, text).unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(view.read(cx).conflict_count(), 2));
+
+    // All incoming, one undo step.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.keep_all_conflicts(false, window, cx))).unwrap();
+    cx.update(|cx| {
+        let w = view.read(cx);
+        assert_eq!(w.conflict_count(), 0);
+        assert_eq!(w.tabs(cx)[0].text, "fn a() {\n    one(2);\n}\nfn b() {\n    two(y);\n    log();\n}\n");
+    });
+    cx.update_window(h, |_, window, cx| window.press("secondary-z", cx)).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(view.read(cx).tabs(cx)[0].text, text));
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).conflict_count()) == 2), "conflicts not found again");
+
+    // The second conflict side by side.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_caret_line(9, window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.compare_conflict(window, cx))).unwrap();
+    cx.update(|cx| {
+        let w = view.read(cx);
+        assert_eq!(w.compare_changes(), Some(1));
+        assert_eq!(w.tabs(cx)[w.active_index()].text, "    two(y);\n    log();\n");
+        assert!(w.tabs(cx)[w.active_index()].title.contains("topic"), "{}", w.tabs(cx)[w.active_index()].title);
+    });
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.activate_tab(0, window, cx))).unwrap();
+
+    // The AI merges the second one.
+    let d = |v: serde_json::Value| format!("data: {v}\n\n");
+    let merged = "```rust\n    two(x, y);\n    log();\n```";
+    let (base, server) = mock_model(vec![d(serde_json::json!({"choices":[{"delta":{"content": merged},"finish_reason":"stop"}]})) + "data: [DONE]\n\n"]);
+    cx.update(|cx| view.update(cx, |w, cx| w.set_ai_endpoint("openai", &base, "m", "good", cx)));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_caret_line(9, window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.ai_merge_conflict(window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).conflict_count()) == 1), "not merged");
+    cx.update(|cx| assert_eq!(view.read(cx).tabs(cx)[0].text, "fn a() {\n<<<<<<< HEAD\n    one(1);\n=======\n    one(2);\n>>>>>>> topic\n}\nfn b() {\n    two(x, y);\n    log();\n}\n"));
+    let seen = server.join().unwrap();
+    assert!(seen[0].contains("two(x)") && seen[0].contains("two(y)") && seen[0].contains("fn b()"), "{}", seen[0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+async fn sqlite_databases_open_as_tables(cx: &mut TestAppContext) {
+    let dir = scratch("sqlite");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("shop.db");
+    {
+        let c = mojipad_core::rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch("CREATE TABLE orders(id INTEGER PRIMARY KEY, city TEXT, total REAL); INSERT INTO orders(city, total) VALUES ('北京', 120.5), ('上海', 99), ('深圳', NULL); CREATE TABLE notes(t TEXT);").unwrap();
+    }
+    let (h, view) = open(cx, &dir.join("data"), vec![db.clone()]).await;
+    let state = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).data_state(cx));
+    assert!(wait_for(cx, |cx| cx.update(|cx| !view.read(cx).data_busy())), "never loaded");
+    let (tables, header, rows, err) = state(cx).expect("a data tab");
+    assert_eq!((tables, err), (vec!["notes".to_string(), "orders".to_string()], None));
+    // The first table with rows is shown; run SQL on it.
+    assert_eq!((header, rows.len()), (vec!["id".to_string(), "city".to_string(), "total".to_string()], 3));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.data_query("SELECT city, total FROM orders ORDER BY total DESC", window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| state(cx).is_some_and(|s| s.2.len() == 3)), "{:?}", state(cx));
+    assert_eq!(state(cx).unwrap().2, [["北京", "120.5"], ["上海", "99"], ["深圳", "NULL"]]);
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.data_filter("上", window, cx))).unwrap();
+    assert_eq!(state(cx).unwrap().2, [["上海", "99"]]);
+    // Read-only: a change is refused, the file is untouched.
+    let before = std::fs::read(&db).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.data_query("DELETE FROM orders", window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| state(cx).is_some_and(|s| s.3.is_some())), "no error shown");
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+async fn json_files_show_a_tree_filtered_with_jq(cx: &mut TestAppContext) {
+    let dir = scratch("jsontree");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("shop.json");
+    std::fs::write(&file, "{\n  // JSONC is fine\n  \"name\": \"小店\",\n  \"items\": [\n    {\"id\": 1, \"price\": 5},\n    {\"id\": 2, \"price\": 12.5},\n  ],\n  \"open\": true\n}\n").unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    // Text only at first; ⇧⌘V shows the tree beside it.
+    cx.update(|cx| assert!(view.read(cx).json_rows().is_none()));
+    cx.update_window(h, |_, window, cx| window.press("secondary-shift-v", cx)).unwrap();
+    let rows = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).json_rows());
+    assert!(wait_for(cx, |cx| rows(cx).is_some_and(|r| !r.is_empty())), "{:?}", rows(cx));
+    assert_eq!(rows(cx).unwrap(), ["{3}", "  name: \"小店\"", "  items: [2]", "  open: true"]);
+    cx.update(|cx| view.update(cx, |w, cx| w.json_toggle_path(".items", cx)));
+    assert_eq!(rows(cx).unwrap()[3..5], ["    0: {2}".to_string(), "    1: {2}".to_string()]);
+    // jq.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.json_set_filter(".items[] | select(.price > 10) | .id", window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| rows(cx).is_some_and(|r| r == ["2"])), "{:?}", rows(cx));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.json_set_filter(".items[", window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| rows(cx).is_some_and(|r| r.len() == 1 && r[0].starts_with("error: jq"))), "{:?}", rows(cx));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+async fn jupyter_notebooks_show_cells_and_outputs(cx: &mut TestAppContext) {
+    let dir = scratch("notebook");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("分析.ipynb");
+    let nb = serde_json::json!({
+        "cells": [
+            {"cell_type": "markdown", "metadata": {}, "source": ["# 销量分析\n", "按城市。"]},
+            {"cell_type": "code", "execution_count": 1, "metadata": {}, "source": ["import pandas as pd\n", "df.head()"],
+             "outputs": [{"output_type": "stream", "name": "stdout", "text": ["ok\n"]}, {"output_type": "display_data", "metadata": {}, "data": {"image/png": "iVBORw0KGgo="}}]}
+        ],
+        "metadata": {"language_info": {"name": "python"}}, "nbformat": 4, "nbformat_minor": 5
+    });
+    std::fs::write(&file, serde_json::to_string_pretty(&nb).unwrap()).unwrap();
+    let (_h, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).notebook_summary()).is_some()), "not shown as a notebook");
+    assert_eq!(cx.update(|cx| view.read(cx).notebook_summary()).unwrap(), ["md: # 销量分析 (0 out)", "code: import pandas as pd (2 out)"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+async fn ai_chat_runs_checks_and_fixes_in_a_loop(cx: &mut TestAppContext) {
+    use mojipad::workspace::{ChatCmdAnswer, ChatCmdState, ChatItem};
+    let dir = scratch("chat-loop");
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let proj = mojipad_core::file::canonical(&proj);
+    std::fs::write(proj.join("v.txt"), "1\n").unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![]).await;
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(proj.clone(), window, cx))).unwrap();
+
+    let d = |v: serde_json::Value| format!("data: {v}\n\n");
+    let call = |id: &str, name: &str, args: serde_json::Value| {
+        d(serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]})) + "data: [DONE]\n\n"
+    };
+    // The "test": v.txt must say 2.
+    let check = if cfg!(windows) { "findstr /x 2 v.txt" } else { "grep -qx 2 v.txt && echo PASS || { echo FAIL: v is $(cat v.txt); exit 1; }" };
+    let (base, server) = mock_model(vec![
+        call("c1", "run_command", serde_json::json!({"command": check})),
+        call("c2", "edit_file", serde_json::json!({"path":"v.txt","old_text":"1","new_text":"2"})),
+        call("c3", "run_command", serde_json::json!({"command": check})),
+        call("c4", "run_command", serde_json::json!({"command": "echo never"})),
+        d(serde_json::json!({"choices":[{"delta":{"content":"Fixed; the check passes."},"finish_reason":"stop"}]})) + "data: [DONE]\n\n",
+    ]);
+    cx.update(|cx| view.update(cx, |w, cx| {
+        w.set_ai_endpoint("openai", &base, "m", "good", cx);
+        w.set_chat_auto_accept(true);
+    }));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.chat_ask("Make the check pass", window, cx))).unwrap();
+    let asking = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).chat_items()).iter().any(|i| matches!(i, ChatItem::Command { state: ChatCmdState::Asking, .. }));
+    // The first command waits for the go-ahead; nothing runs before.
+    assert!(wait_for(cx, asking), "no question about the command");
+    cx.update(|cx| view.update(cx, |w, cx| w.chat_command_answer(ChatCmdAnswer::RunAll, cx)));
+    // The edit is written without asking (auto-accept), the second command
+    // runs without asking (allowed for this chat); the third is stopped by
+    // nothing but runs too.
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).chat_busy())), "chat didn't finish: {:?}", cx.update(|cx| view.read(cx).chat_items()));
+    assert_eq!(std::fs::read_to_string(proj.join("v.txt")).unwrap(), "2\n");
+    let seen = server.join().unwrap();
+    assert!(seen[0].contains("\"run_command\"") && seen[0].contains("\"get_problems\""), "the tools are offered");
+    if cfg!(unix) {
+        assert!(seen[1].contains("Exit code 1") && seen[1].contains("FAIL: v is 1"), "{}", seen[1]);
+        assert!(seen[3].contains("Exit code 0") && seen[3].contains("PASS"), "{}", seen[3]);
+    }
+    assert!(seen[2].contains("auto-accept"), "{}", seen[2]);
+    let items = cx.update(|cx| view.read(cx).chat_items());
+    assert_eq!(items.iter().filter(|i| matches!(i, ChatItem::Command { .. })).count(), 3, "{items:?}");
+    assert_eq!(items.last(), Some(&ChatItem::Assistant("Fixed; the check passes.".into())));
+
+    // A new chat asks again; refusing tells the model.
+    let (base, server) = mock_model(vec![
+        call("c1", "run_command", serde_json::json!({"command": "echo hi"})),
+        d(serde_json::json!({"choices":[{"delta":{"content":"OK, not running it."},"finish_reason":"stop"}]})) + "data: [DONE]\n\n",
+    ]);
+    cx.update(|cx| view.update(cx, |w, cx| {
+        w.new_chat_for_test(cx);
+        w.set_ai_endpoint("openai", &base, "m", "good", cx);
+    }));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.chat_ask("Say hi", window, cx))).unwrap();
+    assert!(wait_for(cx, asking), "a new chat asks again");
+    cx.update(|cx| view.update(cx, |w, cx| w.chat_command_answer(ChatCmdAnswer::Deny, cx)));
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).chat_busy())));
+    let seen = server.join().unwrap();
+    assert!(seen[1].contains("declined"), "{}", seen[1]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+async fn big_files_change_by_lines_and_replace_all(cx: &mut TestAppContext) {
+    let dir = scratch("bigedit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("app.log");
+    // ~3 MB: opens in the log view, not the editor.
+    let body: String = (0..60_000).map(|i| format!("2026-12-11 10:00:00 INFO request {i} user=alice\r\n")).collect();
+    std::fs::write(&file, &body).unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).big_view_state()).is_some_and(|(_, rows, _)| rows >= 60_000)), "not indexed");
+
+    // Lines 2–3 in a tab of their own; change them; ⌘S puts them back.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.big_edit_rows_for_test(1, 2, window, cx))).unwrap();
+    let tab = cx.update(|cx| { let w = view.read(cx); w.tabs(cx)[w.active_index()].clone() });
+    assert_eq!(tab.text, "2026-12-11 10:00:00 INFO request 1 user=alice\n2026-12-11 10:00:00 INFO request 2 user=alice\n");
+    assert!(tab.title.contains("2") && tab.title.contains("3"), "{}", tab.title);
+    cx.update_window(h, |_, window, cx| {
+        window.press("secondary-a", cx);
+        window.input("one line instead\n", cx);
+        window.press("secondary-s", cx);
+    })
+    .unwrap();
+    assert!(wait_for(cx, |cx| { cx.run_until_parked(); !cx.update(|cx| view.read(cx).section_saving()) && std::fs::read_to_string(&file).unwrap().contains("one line instead") }), "not written back");
+    let now = std::fs::read_to_string(&file).unwrap();
+    assert!(now.starts_with("2026-12-11 10:00:00 INFO request 0 user=alice\r\none line instead\r\n2026-12-11 10:00:00 INFO request 3 user=alice\r\n"), "{}", &now[..200]);
+    assert_eq!(now.lines().count(), 59_999);
+    // Saved again: the place has moved with the change.
+    cx.update_window(h, |_, window, cx| {
+        window.press("secondary-a", cx);
+        window.input("first\nsecond\n", cx);
+        window.press("secondary-s", cx);
+    })
+    .unwrap();
+    assert!(wait_for(cx, |cx| { cx.run_until_parked(); std::fs::read_to_string(&file).unwrap().contains("first\r\nsecond\r\n2026-12-11 10:00:00 INFO request 3") }), "second save");
+    // Changed by someone else meanwhile: refused.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let mut other = std::fs::read_to_string(&file).unwrap();
+    other.push_str("appended\r\n");
+    std::fs::write(&file, &other).unwrap();
+    cx.update_window(h, |_, window, cx| {
+        window.input("x", cx);
+        window.press("secondary-s", cx);
+    })
+    .unwrap();
+    assert!(wait_for(cx, |cx| { cx.run_until_parked(); !cx.update(|cx| view.read(cx).section_saving()) }));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), other, "nothing written over another program's change");
+
+    // Replace All, in the log view.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(file.clone(), window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).big_view_state()).is_some()));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.big_replace_for_test("user=alice", "user=bob", window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| { cx.run_until_parked(); !std::fs::read_to_string(&file).unwrap().contains("alice") }), "not replaced");
+    let now = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(now.matches("user=bob\r\n").count(), 59_998);
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).big_view_rows(3)).first().is_some_and(|r| r.ends_with("user=bob"))), "the view shows the new file: {:?}", cx.update(|cx| view.read(cx).big_view_rows(3)));
     let _ = std::fs::remove_dir_all(&dir);
 }

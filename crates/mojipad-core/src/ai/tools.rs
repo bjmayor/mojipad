@@ -280,6 +280,114 @@ pub fn app_defs() -> Vec<Tool> {
     ]
 }
 
+/// Tools for checking work: run a command (the user approves each one),
+/// read the language servers' errors.
+pub fn check_defs() -> Vec<Tool> {
+    vec![
+        Tool {
+            name: "run_command",
+            description: "Run a shell command in the project folder (tests, a build, a linter, git status …) and get its output and exit code. \
+The user sees the command and must approve it first; they may refuse. Use it to check your changes. No interactive commands; it stops after 5 minutes.",
+            schema: json!({ "type": "object", "properties": {
+                "command": { "type": "string", "description": "e.g. cargo test -q, npm test, pytest -x" }
+            }, "required": ["command"] }),
+        },
+        Tool {
+            name: "get_problems",
+            description: "The errors and warnings the language servers currently report for files open in Mojipad (file:line: message).",
+            schema: json!({ "type": "object", "properties": {} }),
+        },
+    ]
+}
+
+/// What a command did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CmdResult {
+    /// The exit code; None when it was stopped.
+    pub code: Option<i32>,
+    /// stdout and stderr together, the middle cut out when long.
+    pub output: String,
+    pub timed_out: bool,
+}
+
+/// Output kept for the model: the start and (mostly) the end.
+const CMD_HEAD: usize = 3_000;
+const CMD_TAIL: usize = 17_000;
+
+fn keep_ends(s: &str) -> String {
+    if s.len() <= CMD_HEAD + CMD_TAIL {
+        return s.to_string();
+    }
+    let mut a = CMD_HEAD;
+    while !s.is_char_boundary(a) {
+        a -= 1;
+    }
+    let mut b = s.len() - CMD_TAIL;
+    while !s.is_char_boundary(b) {
+        b += 1;
+    }
+    format!("{}\n… ({} bytes left out) …\n{}", &s[..a], b - a, &s[b..])
+}
+
+/// Run `cmd` with the system shell in `root`; stopped after `max_secs` or
+/// when `cancel` is set.
+pub fn run_command(root: &Path, cmd: &str, max_secs: u64, cancel: &AtomicBool) -> Result<CmdResult, String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
+    let mut c = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(format!("{cmd} 2>&1"));
+        c
+    } else {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(format!("exec 2>&1\n{cmd}"));
+        c
+    };
+    c.current_dir(root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    c.env("TERM", "dumb").env("NO_COLOR", "1").env("CI", "1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    let mut child = c.spawn().map_err(|e| e.to_string())?;
+    let mut out = child.stdout.take().ok_or("no output")?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        buf
+    });
+    let start = std::time::Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            break Some(st);
+        }
+        let late = start.elapsed().as_secs() >= max_secs;
+        if late || cancel.load(Ordering::Relaxed) {
+            timed_out = late;
+            #[cfg(unix)]
+            {
+                // The whole group: the shell and what it started.
+                let _ = Command::new("kill").arg("-TERM").arg(format!("-{}", child.id())).status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let bytes = reader.join().unwrap_or_default();
+    let text = crate::encoding::decode_auto(&bytes, None).text;
+    Ok(CmdResult { code: status.and_then(|s| s.code()), output: keep_ends(&text), timed_out })
+}
+
 /// The tools of `app_defs`.
 pub fn is_app(tool: &str) -> bool {
     matches!(tool, "list_projects" | "update_projects" | "open_project")
@@ -328,6 +436,21 @@ mod tests {
         let w = propose(&root, "write_file", &json!({ "path": "src/lib.rs", "content": "pub fn f() {}\n" })).unwrap();
         assert!(w.created && w.old.is_empty());
         assert!(run(&root, "read_file", &json!({ "__invalid_json": "{\"pa" })).unwrap_err().contains("not valid JSON"));
+
+        // Commands, in the project folder, output and exit code.
+        let never = AtomicBool::new(false);
+        let cmd = if cfg!(windows) { "type README.md && exit 3" } else { "cat README.md; echo oops >&2; exit 3" };
+        let r = run_command(&root, cmd, 30, &never).unwrap();
+        assert_eq!(r.code, Some(3));
+        assert!(r.output.contains("中文说明"), "{}", r.output);
+        if cfg!(unix) {
+            assert!(r.output.contains("oops"), "stderr too: {}", r.output);
+            let t0 = std::time::Instant::now();
+            let r = run_command(&root, "sleep 30", 1, &never).unwrap();
+            assert!(r.timed_out && r.code.is_none() && t0.elapsed().as_secs() < 10);
+        }
+        let long = "x".repeat(50_000);
+        assert!(keep_ends(&long).len() < 21_000);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

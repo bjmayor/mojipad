@@ -84,8 +84,10 @@ pub(super) struct BigView {
     thumb: bool,
     follow: bool,
     pub query: Entity<InputState>,
-    regex: bool,
-    case: bool,
+    /// Replace All's replacement.
+    pub replace: Entity<InputState>,
+    pub regex: bool,
+    pub case: bool,
     found: Arc<Mutex<Found>>,
     cancel: Arc<AtomicBool>,
     /// The match last jumped to.
@@ -111,7 +113,7 @@ pub(super) struct BigView {
     _poll: Task<()>,
 }
 
-fn size_label(n: u64) -> String {
+pub(super) fn size_label(n: u64) -> String {
     let n = n as f64;
     if n >= (1u64 << 30) as f64 {
         format!("{:.2} GB", n / (1u64 << 30) as f64)
@@ -154,6 +156,30 @@ impl BigView {
     }
 
     /// Rows shown: the file's, or the filter's.
+    /// The selected rows of the file (not while filtering).
+    pub(super) fn selected_file_rows(&self) -> Option<(u64, u64)> {
+        if self.spec.is_some() {
+            return None;
+        }
+        self.sel.map(|(a, b)| (a.min(b), a.max(b)))
+    }
+
+    pub(super) fn select_rows(&mut self, a: u64, b: u64) {
+        self.sel = Some((a, b));
+    }
+
+    /// The file was rewritten: read the new one.
+    pub(super) fn replace_file(&mut self, file: Arc<BigFile>) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.filter_cancel.store(true, Ordering::Relaxed);
+        self.last = file.progress();
+        self.file = file;
+        *self.cache.borrow_mut() = None;
+        self.found = Default::default();
+        self.current = None;
+        self.searched_for.clear();
+    }
+
     fn total(&self) -> u64 {
         if self.spec.is_some() { self.filtered.lock().map_or(0, |f| f.rows.len() as u64) } else { self.file.progress().rows }
     }
@@ -234,6 +260,7 @@ impl Workspace {
         file.scan_in_background();
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(tr("查找（回车）", "Find (Enter)")));
         let exclude = cx.new(|cx| InputState::new(window, cx).placeholder(tr("排除（回车）", "Exclude (Enter)")));
+        let replace = cx.new(|cx| InputState::new(window, cx).placeholder(tr("替换为", "Replace with")));
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let slot = Rc::new(Cell::new(0u64));
         let s = slot.clone();
@@ -272,6 +299,7 @@ impl Workspace {
             thumb: false,
             follow: false,
             query,
+            replace,
             regex: false,
             case: false,
             found: Default::default(),
@@ -673,7 +701,7 @@ impl Workspace {
             count_label(p.rows),
             tr("行", "lines"),
             mojipad_core::encoding::display_name(v.file.encoding),
-            if p.len > BIG_FILE_BYTES { tr("大文件只读查看", "large file, read-only") } else { tr("日志视图，只读", "log view, read-only") },
+            if p.len > BIG_FILE_BYTES { tr("大文件", "large file") } else { tr("日志视图", "log view") },
         );
         if !p.done && p.len > 0 {
             info.push_str(&format!(" · {} {}%", tr("正在建立行索引", "indexing lines"), p.scanned * 100 / p.len.max(1)));
@@ -728,6 +756,16 @@ impl Workspace {
             .child(Button::new("big-prev").xsmall().ghost().label("↑").on_click(cx.listener(move |this, _, _, cx| this.big_step(id, false, cx))))
             .child(Button::new("big-next").xsmall().ghost().label("↓").on_click(cx.listener(move |this, _, _, cx| this.big_step(id, true, cx))))
             .child(toggle("big-follow", tr("跟随末尾", "Follow"), v.follow).on_click(cx.listener(move |this, _, w, cx| this.big_toggle_follow(id, w, cx))))
+            .child(div().w(px(140.)).child(Input::new(&v.replace).small()))
+            .child(Button::new("big-replace").xsmall().ghost().label(tr("全部替换", "Replace All")).on_click(cx.listener(move |this, _, w, cx| this.big_replace_all(id, w, cx))))
+            .child(
+                Button::new("big-edit-lines")
+                    .xsmall()
+                    .ghost()
+                    .label(tr("编辑选中行", "Edit Selected Lines"))
+                    .tooltip(tr("选中的行在新标签里编辑，⌘S 写回这个文件", "Edit the selected lines in a tab of their own; ⌘S puts them back"))
+                    .on_click(cx.listener(move |this, _, w, cx| this.big_edit_lines(id, w, cx))),
+            )
             .when(p.len <= super::MAX_FILE_BYTES, |d| {
                 d.child(Button::new("big-edit").xsmall().ghost().label(tr("在编辑器中打开", "Open in Editor")).on_click(cx.listener(move |this, _, w, cx| this.big_to_editor(id, w, cx))))
             });

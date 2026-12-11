@@ -223,6 +223,11 @@ impl Workspace {
         .detach();
     }
 
+    /// Read the remote folder's list again (tests).
+    pub fn refresh_remote_folder_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_remote_folder(window, cx);
+    }
+
     /// The shell on the server, in the remote folder (for a terminal).
     pub(super) fn remote_shell(&self) -> Option<(String, Vec<String>)> {
         let t = self.remote_folder()?;

@@ -1368,6 +1368,22 @@ pub fn resolution(text: &str, c: &Conflict, keep: Keep) -> String {
     s
 }
 
+/// `text` with every conflict resolved the same way.
+pub fn resolve_all(text: &str, keep: Keep) -> String {
+    let mut out = text.to_string();
+    for c in conflicts(text).iter().rev() {
+        let span = line_span(&out, c.start, c.end);
+        let with = resolution(&out, c, keep);
+        out.replace_range(span, &with);
+    }
+    out
+}
+
+/// The text of lines `r` (with their line endings).
+pub fn lines_of(text: &str, r: std::ops::Range<usize>) -> String {
+    text.split_inclusive('\n').skip(r.start).take(r.len()).collect()
+}
+
 /// Byte range of lines `start..=end` in `text`.
 pub fn line_span(text: &str, start: usize, end: usize) -> std::ops::Range<usize> {
     let mut offs = vec![0];
@@ -1715,6 +1731,16 @@ u UU N... 100644 100644 100644 100644 a b c both.rs\0\
         assert_eq!(parse_iso("1970-01-02T00:00:01.5Z"), 86_401);
         assert_eq!(ymd_utc(parse_iso("2024-02-29T23:59:59Z")), "2024-02-29");
         assert_eq!(svn_branch("^/branches/foo/src"), "branches/foo");
+    }
+
+    #[test]
+    fn resolving_every_conflict() {
+        let t = "a\n<<<<<<< HEAD\nx1\n=======\ny1\n>>>>>>> b\nmid\n<<<<<<< HEAD\nx2\n||||||| base\nz\n=======\ny2\n>>>>>>> b";
+        assert_eq!(resolve_all(t, Keep::Ours), "a\nx1\nmid\nx2");
+        assert_eq!(resolve_all(t, Keep::Theirs), "a\ny1\nmid\ny2");
+        let c = conflicts(t);
+        assert_eq!(lines_of(t, c[1].ours()), "x2\n");
+        assert_eq!(lines_of(t, c[0].theirs()), "y1\n");
     }
 
     #[test]

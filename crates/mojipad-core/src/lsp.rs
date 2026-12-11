@@ -119,15 +119,62 @@ impl Client {
     /// handshake.
     pub fn start(server: Server, root: &Path) -> Result<Client, String> {
         let mut cmd = Command::new(&server.exe);
-        cmd.args(server.args).env("PATH", crate::servers::spawn_path_with(&server.path_first, &server.exe)).envs(server.env.iter().map(|(k, v)| (k, v))).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.args(server.args).env("PATH", crate::servers::spawn_path_with(&server.path_first, &server.exe)).envs(server.env.iter().map(|(k, v)| (k, v))).current_dir(root);
+        Self::launch(server, cmd, root, None)
+    }
+
+    /// Start the language server for `lang` on the server of the remote
+    /// folder whose local copy is `root` (the server's own install, found
+    /// with its login shell). Paths are translated both ways.
+    pub fn start_remote(lang: Lang, t: &crate::remote::Target, root: &Path) -> Result<Client, String> {
+        use crate::remote::{Ssh, quote, quote_arg};
+        let ssh = Ssh::default();
+        let names: Vec<&str> = remote_servers(lang).iter().map(|c| c.0).collect();
+        if names.is_empty() {
+            return Err("no language server for this language on servers".into());
+        }
+        // Where the folder really is, and which server is installed there.
+        let probe = format!("cd {} && pwd && for c in {}; do if command -v \"$c\" >/dev/null 2>&1; then echo \"$c\"; break; fi; done", quote(&t.path), names.join(" "));
+        let out = ssh.output(t, &format!("exec \"$SHELL\" -lc {}", quote_arg(&probe)))?;
+        let mut lines = out.lines();
+        let remote_root = lines.next().map(str::trim).filter(|l| l.starts_with('/')).ok_or("couldn't find the folder on the server")?.to_string();
+        let name = lines.next().map(str::trim).unwrap_or("");
+        // Tests: a stand-in server.
+        let stand_in = std::env::var("MOJIPAD_REMOTE_LSP").ok().filter(|s| !s.is_empty());
+        let (exe, args): (&'static str, &[&str]) = match (&stand_in, remote_servers(lang).iter().find(|c| c.0 == name)) {
+            (Some(_), _) => ("stand-in", &[]),
+            (None, Some((e, a))) => (e, a),
+            (None, None) => return Err(format!("none of {} is installed on {}", names.join(", "), t.place())),
+        };
+        let program = stand_in.as_deref().map_or_else(|| exe.to_string(), quote_arg);
+        let run = format!("cd {} && exec {} {}", quote(&remote_root), program, args.join(" "));
+        let cmd = ssh.command_for(t, &format!("exec \"$SHELL\" -lc {}", quote_arg(&run)));
+        let local = crate::file::simplify(root).to_string_lossy().into_owned();
+        let map = vec![(file_uri(root), unix_uri(&remote_root)), (local, remote_root.clone())];
+        let server = Server { name: exe, exe: PathBuf::from(format!("{}:{remote_root}", t.place())), args: &[], path_first: Vec::new(), env: Vec::new() };
+        Self::launch(server, cmd, root, Some(map))
+    }
+
+    fn launch(server: Server, mut cmd: Command, root: &Path, map: Option<Vec<(String, String)>>) -> Result<Client, String> {
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
         let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", server.name))?;
-        let stdin = child.stdin.take().ok_or("no stdin")?;
-        let stdout = child.stdout.take().ok_or("no stdout")?;
+        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+        let mut stdout: Box<dyn Read + Send> = Box::new(child.stdout.take().ok_or("no stdout")?);
+        // A server elsewhere: paths rewritten on the way out and back in.
+        if let Some(map) = map {
+            let back: Vec<(String, String)> = map.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
+            let (to_reader, to_writer) = std::io::pipe().map_err(|e| e.to_string())?;
+            let real_in = std::mem::replace(&mut stdin, pipe_as_stdin(to_writer)?);
+            std::thread::spawn(move || pump(to_reader, real_in, &map));
+            let (from_reader, from_writer) = std::io::pipe().map_err(|e| e.to_string())?;
+            let real_out = std::mem::replace(&mut stdout, Box::new(from_reader));
+            std::thread::spawn(move || pump(real_out, from_writer, &back));
+        }
         let pending: Pending = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
         let progress: Arc<Mutex<HashMap<String, String>>> = Arc::default();
@@ -324,6 +371,101 @@ impl Drop for Client {
             }
             let _ = c.kill();
             let _ = c.wait();
+        }
+    }
+}
+
+/// Language servers looked for on a server, in order: (command, args).
+pub fn remote_servers(lang: Lang) -> &'static [(&'static str, &'static [&'static str])] {
+    match lang {
+        Lang::Rust => &[("rust-analyzer", &[])],
+        Lang::Go => &[("gopls", &[])],
+        Lang::Python => &[("basedpyright-langserver", &["--stdio"]), ("pyright-langserver", &["--stdio"]), ("pylsp", &[])],
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => &[("typescript-language-server", &["--stdio"])],
+        Lang::C | Lang::Cpp => &[("clangd", &[])],
+        Lang::Java => &[("jdtls", &[])],
+        Lang::CSharp => &[("csharp-ls", &[])],
+        Lang::Ruby => &[("ruby-lsp", &[]), ("solargraph", &["stdio"])],
+        Lang::Php => &[("intelephense", &["--stdio"]), ("phpactor", &["language-server"])],
+    }
+}
+
+/// `file://` URI of a path on a Unix server.
+pub fn unix_uri(path: &str) -> String {
+    let mut out = String::from("file://");
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/:".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// A pipe's writing end, standing in for a child's stdin.
+fn pipe_as_stdin(w: std::io::PipeWriter) -> Result<ChildStdin, String> {
+    #[cfg(unix)]
+    {
+        let fd: std::os::fd::OwnedFd = w.into();
+        Ok(ChildStdin::from(fd))
+    }
+    #[cfg(windows)]
+    {
+        let h: std::os::windows::io::OwnedHandle = w.into();
+        Ok(ChildStdin::from(h))
+    }
+}
+
+/// Rewrite `text` with each (from, to) of `map`.
+/// One pass: what's put in is never rewritten again; at a place where
+/// several match, the first pair wins.
+pub fn translate(text: &str, map: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let next = map.iter().filter(|(a, _)| !a.is_empty()).filter_map(|(a, b)| rest.find(a.as_str()).map(|i| (i, a.len(), b))).min_by_key(|&(i, _, _)| i);
+        match next {
+            Some((i, n, b)) => {
+                out.push_str(&rest[..i]);
+                out.push_str(b);
+                rest = &rest[i + n..];
+            }
+            None => {
+                out.push_str(rest);
+                return out;
+            }
+        }
+    }
+}
+
+/// Copy framed messages from `from` to `to`, translating paths.
+fn pump(from: impl Read, mut to: impl Write, map: &[(String, String)]) {
+    let mut r = BufReader::new(from);
+    loop {
+        let mut len = None;
+        loop {
+            let mut line = String::new();
+            match r.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("Content-Length:") {
+                len = v.trim().parse::<usize>().ok();
+            }
+        }
+        let Some(len) = len else { continue };
+        let mut body = vec![0; len];
+        if r.read_exact(&mut body).is_err() {
+            return;
+        }
+        let text = translate(&String::from_utf8_lossy(&body), map);
+        if write!(to, "Content-Length: {}\r\n\r\n", text.len()).and_then(|_| to.write_all(text.as_bytes())).and_then(|_| to.flush()).is_err() {
+            return;
         }
     }
 }
@@ -616,6 +758,18 @@ mod edit_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_translated_for_a_remote_server() {
+        let local = "/Users/a/Library/Mojipad/remote/web1/var/www";
+        let map = vec![(format!("file://{local}"), "file:///var/www".to_string()), (local.to_string(), "/var/www".to_string())];
+        let back: Vec<(String, String)> = map.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
+        let out = format!("{{\"uri\":\"file://{local}/src/a.rs\",\"rootPath\":\"{local}\"}}");
+        let there = translate(&out, &map);
+        assert_eq!(there, "{\"uri\":\"file:///var/www/src/a.rs\",\"rootPath\":\"/var/www\"}");
+        assert_eq!(translate(&there, &back), out, "and back, nothing translated twice");
+        assert_eq!(unix_uri("/srv/my app"), "file:///srv/my%20app");
+    }
 
     #[test]
     fn positions() {

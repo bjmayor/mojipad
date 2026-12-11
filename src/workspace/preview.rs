@@ -38,6 +38,8 @@ pub(super) enum Kind {
     Csv,
     /// .http requests: the response beside.
     Http,
+    /// A Jupyter notebook.
+    Notebook,
     Other,
 }
 
@@ -54,6 +56,7 @@ impl Kind {
             "html" | "htm" | "xhtml" => Kind::Html,
             "csv" | "tsv" | "tab" => Kind::Csv,
             "http" | "rest" => Kind::Http,
+            "ipynb" => Kind::Notebook,
             "json" | "jsonc" | "json5" | "geojson" | "webmanifest" | "babelrc" | "eslintrc" => {
                 let types = diagram::archify_types(diagram::archify_home().as_deref());
                 diagram::archify_type(path, &types).map_or(Kind::Json, Kind::Archify)
@@ -65,7 +68,7 @@ impl Kind {
 
     /// Has a picture to show.
     pub fn previews(&self) -> bool {
-        matches!(self, Kind::Markdown | Kind::Html | Kind::Excalidraw | Kind::Csv | Kind::Http)
+        matches!(self, Kind::Markdown | Kind::Html | Kind::Excalidraw | Kind::Csv | Kind::Http | Kind::Json | Kind::Notebook)
     }
 
     fn tags(&self) -> Option<bool> {
@@ -89,7 +92,7 @@ pub(super) enum View {
 impl View {
     pub fn initial(kind: &Kind) -> View {
         match kind {
-            Kind::Excalidraw | Kind::Csv => View::Preview,
+            Kind::Excalidraw | Kind::Csv | Kind::Notebook => View::Preview,
             Kind::Http => View::Split,
             _ => View::Edit,
         }
@@ -179,6 +182,10 @@ impl Workspace {
             Kind::Html => "HTML".to_string(),
             Kind::Excalidraw => "Excalidraw".to_string(),
             Kind::Archify(t) => format!("Archify · {t}"),
+            Kind::Csv => "CSV".to_string(),
+            Kind::Http => "HTTP".to_string(),
+            Kind::Json => "JSON".to_string(),
+            Kind::Notebook => "Jupyter".to_string(),
             _ => return None,
         };
         let mut bar = h_flex()
@@ -194,6 +201,8 @@ impl Workspace {
             let shown = match d.kind {
                 Kind::Csv => tr("表格", "Table"),
                 Kind::Http => tr("响应", "Response"),
+                Kind::Json => tr("树", "Tree"),
+                Kind::Notebook => tr("笔记本", "Notebook"),
                 _ => tr("预览", "Preview"),
             };
             for (v, l, key) in [(View::Edit, tr("编辑", "Edit"), "v-edit"), (View::Split, tr("并排", "Split"), "v-split"), (View::Preview, shown, "v-preview")] {
@@ -230,6 +239,12 @@ impl Workspace {
         }
         if d.kind == Kind::Http {
             return self.render_http(ix, cx);
+        }
+        if d.kind == Kind::Json {
+            return self.render_json(ix, cx);
+        }
+        if d.kind == Kind::Notebook {
+            return self.render_notebook(ix, cx);
         }
         let text = d.editor.read(cx).text().to_string();
         let base = d.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf);
