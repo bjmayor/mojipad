@@ -46,7 +46,17 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 # files in the running app and returns, instead of tying up the terminal.
 cat > "$APP/Contents/Resources/mojipad" <<'SH'
 #!/bin/sh
-# Usage: mojipad [FILE...]
+# Usage: mojipad [FILE...]   |   mojipad project ...
+if [ "$1" = "project" ]; then
+  # The command line runs here, without a window.
+  # Homebrew links this script; find the app it's in.
+  p="$0"
+  while [ -h "$p" ]; do
+    l="$(readlink "$p")"
+    case "$l" in /*) p="$l" ;; *) p="$(dirname "$p")/$l" ;; esac
+  done
+  exec "$(cd "$(dirname "$p")" && pwd -P)/../MacOS/mojipad" "$@"
+fi
 exec open -b io.github.bjmayor.mojipad "$@"
 SH
 chmod +x "$APP/Contents/Resources/mojipad"

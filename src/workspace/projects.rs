@@ -15,6 +15,10 @@ use mojipad_core::projects::{self, VsCodeProjects};
 use super::Workspace;
 use crate::i18n::tr;
 
+/// A proposed project list: the file, its text before and after, and one
+/// line per change.
+pub(super) type ListChange = (std::path::PathBuf, String, String, Vec<String>);
+
 impl Workspace {
     /// File → Save as Project…: name the open folder.
     pub(super) fn save_project_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -106,10 +110,21 @@ impl Workspace {
         self.quick_visible_rows()
     }
 
+    pub fn close_folder_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_folder(window, cx);
+    }
+
     /// The first time the switcher opens: VS Code's list, if there is one.
     pub(super) fn import_vscode_projects_once(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !crate::windows::managed(cx) || self.saved.borrow().exists() {
+        if !crate::windows::managed(cx) {
             return;
+        }
+        {
+            let mut s = self.saved.borrow_mut();
+            s.reload();
+            if s.list.vscode_imported {
+                return;
+            }
         }
         let found = dirs::home_dir().map(|h| projects::find_vscode(&h)).unwrap_or_default();
         self.import_projects(&found, false, window, cx);
@@ -127,6 +142,7 @@ impl Workspace {
                 added += a;
                 folders += b;
             }
+            s.list.vscode_imported = true;
             // Written even when empty: the import happens once.
             s.save()
         };
@@ -150,4 +166,71 @@ impl Workspace {
             self.open_project_switcher(window, cx);
         }
     }
+
+    // ---------------------------------------------------------------------
+    // The AI chat's Mojipad tools.
+
+    /// `list_projects`: what's saved, opened, found and in VS Code.
+    pub(super) fn ai_list_projects(&mut self, cx: &mut Context<Self>) -> Task<Result<String, String>> {
+        let (list, git_known) = {
+            let mut s = self.saved.borrow_mut();
+            s.reload();
+            (s.list.clone(), s.git_at.map(|_| s.git.clone()))
+        };
+        let history = self.projects.borrow().paths().to_vec();
+        // Not in tests: they mustn't depend on the computer's VS Code.
+        let with_vscode = crate::windows::managed(cx);
+        cx.background_executor().spawn(async move {
+            let home = dirs::home_dir();
+            let home = home.as_deref();
+            let git = git_known.unwrap_or_else(|| {
+                let bases: Vec<std::path::PathBuf> = list.git_base_folders.iter().map(|f| projects::expand(f, home)).collect();
+                projects::scan_git(&bases, list.git_max_depth, &std::sync::atomic::AtomicBool::new(false))
+            });
+            let vscode = if with_vscode { home.map(projects::find_vscode).unwrap_or_default() } else { Vec::new() };
+            let entries = projects::overview(&list, &history, &git, &vscode, home);
+            serde_json::to_string(&serde_json::json!({ "projects": entries, "git_base_folders": list.git_base_folders })).map_err(|e| e.to_string())
+        })
+    }
+
+    /// `update_projects`: the list file before and after (for the user to
+    /// review), and what changes; None when nothing would.
+    pub(super) fn ai_project_changes(&mut self, input: &serde_json::Value) -> Result<Option<ListChange>, String> {
+        let mut s = self.saved.borrow_mut();
+        s.reload();
+        if let Some(e) = &s.error {
+            return Err(format!("the project list file can't be read ({e}); ask the user to fix it (File → Projects → Edit Project List)"));
+        }
+        let home = dirs::home_dir();
+        let (new, lines) = projects::apply(&s.list, input, home.as_deref())?;
+        if new == s.list {
+            return Ok(None);
+        }
+        let old = std::fs::read_to_string(&s.file).unwrap_or_default();
+        let text = serde_json::to_string_pretty(&new).map_err(|e| e.to_string())?;
+        Ok(Some((s.file.clone(), old, text, lines)))
+    }
+
+    /// `open_project`: by saved name or folder.
+    pub(super) fn ai_open_project(&mut self, input: &serde_json::Value, window: &mut Window, cx: &mut Context<Self>) -> Result<String, String> {
+        let want = input["project"].as_str().ok_or("project is required")?.trim().to_string();
+        let home = dirs::home_dir();
+        self.saved.borrow_mut().reload();
+        let dir = {
+            let s = self.saved.borrow();
+            let named: Vec<&projects::Project> = s.list.projects.iter().filter(|p| p.name == want).collect();
+            match named.as_slice() {
+                [p] => projects::expand(&p.root_path, home.as_deref()),
+                [] => projects::expand(&want, home.as_deref()),
+                _ => return Err(format!("several saved projects are named \"{want}\"; give the path")),
+            }
+        };
+        if !dir.is_dir() {
+            return Err(format!("no saved project is named \"{want}\", and it isn't a folder"));
+        }
+        let shown = projects::tilde(&dir, home.as_deref());
+        self.open_folder(dir, window, cx);
+        Ok(format!("Opened {shown} in Mojipad."))
+    }
 }
+

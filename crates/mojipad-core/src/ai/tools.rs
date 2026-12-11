@@ -248,6 +248,43 @@ pub fn run(root: &Path, tool: &str, args: &Value) -> Result<String, String> {
     }
 }
 
+/// Tools that act on Mojipad itself (its project list), available with or
+/// without an open folder. Changes are shown to the user to accept.
+pub fn app_defs() -> Vec<Tool> {
+    vec![
+        Tool {
+            name: "list_projects",
+            description: "List the user's Mojipad projects and candidates: saved projects (source \"saved\"), folders opened in Mojipad (\"opened\", opened_rank 1 = most recent), Git repositories under the Git base folders (\"git\") and VS Code Project Manager entries not imported (\"vscode\"). git_activity_days is how long ago the repository last had a commit, checkout or pull; languages comes from files like go.mod or package.json. Use these to judge which projects the user works on.",
+            schema: json!({ "type": "object", "properties": {} }),
+        },
+        Tool {
+            name: "update_projects",
+            description: "Change the user's saved Mojipad projects (what Switch Project lists first). The user sees the change to the project list file and may reject it. Adding a folder that is saved already renames it (if a name is given) and adds the tags.",
+            schema: json!({ "type": "object", "properties": {
+                "add": { "type": "array", "items": { "type": "object", "properties": {
+                    "path": { "type": "string", "description": "Folder; ~ for the home folder" },
+                    "name": { "type": "string", "description": "Optional; e.g. \"go/api\". Defaults to the folder name" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                }, "required": ["path"] } },
+                "remove": { "type": "array", "items": { "type": "string" }, "description": "Saved projects to remove, by name or path" },
+                "add_git_base_folders": { "type": "array", "items": { "type": "string" }, "description": "Folders whose Git repositories all count as projects" }
+            } }),
+        },
+        Tool {
+            name: "open_project",
+            description: "Open a project in Mojipad (its window comes to the front, or a new window opens).",
+            schema: json!({ "type": "object", "properties": {
+                "project": { "type": "string", "description": "A saved project's name, or a folder path" }
+            }, "required": ["project"] }),
+        },
+    ]
+}
+
+/// The tools of `app_defs`.
+pub fn is_app(tool: &str) -> bool {
+    matches!(tool, "list_projects" | "update_projects" | "open_project")
+}
+
 /// The edit tools, which need the user's go-ahead.
 pub fn is_edit(tool: &str) -> bool {
     matches!(tool, "edit_file" | "write_file")

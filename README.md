@@ -216,6 +216,20 @@ and the like. The switcher shows open projects, saved ones (most recently
 used first), folders opened before and the repositories found; pick one and
 its window comes up (or it opens).
 
+Projects from the command line, for scripts and AI agents:
+
+```
+mojipad project list [--all] [--json]   # --all: candidates, with how recently each was used
+mojipad project add ~/code/shop --name "go/shop" --tag work
+mojipad project remove go/shop
+mojipad project add-git-base ~/code     # every repository under it is a project
+mojipad project import-vscode
+```
+
+The AI chat can manage them too: ask it to "save the projects I've worked on
+this month" and it looks at your folders and Git activity, then shows the
+change to your project list for you to accept.
+
 **Replace in folder**: Find in Folder (⇧⌘F) → Replace All; files keep their
 encoding (GBK stays GBK) and line endings, open files change in their
 editor (undoable). A path bar above the editor shows folders › file › the

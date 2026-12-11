@@ -1844,6 +1844,46 @@ mod live {
         }
     }
 
+    /// A real model with the project tools: does it look first, then
+    /// propose sensible changes?
+    #[test]
+    #[ignore]
+    fn live_project_tools() {
+        use agent::{Event, Msg, Stop};
+        let id = std::env::var("MOJIPAD_LIVE_AI").unwrap_or_else(|_| "minimax".into());
+        let store = KeyStore::File(std::env::temp_dir().join("mojipad-live-none.json"));
+        let (key, _) = store.find(&id).expect("key in the environment");
+        let ep = Endpoint::new(Settings { provider: id.clone(), ..Default::default() }.current(), key, "");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tools = tools::app_defs();
+        let system = "You are the AI assistant inside Mojipad, a code editor. You can manage the user's Mojipad projects with list_projects, update_projects and open_project. Reply in the user's language.";
+        let mut msgs = vec![Msg::user("把我最近一个月常用的项目都存成 Mojipad 项目，按语言打标签。")];
+        let listing = serde_json::json!({ "projects": [
+            { "name": "shop-api", "path": "~/code/shop-api", "source": "git", "git_activity_days": 2, "languages": ["Go"] },
+            { "name": "blog", "path": "~/code/blog", "source": "opened", "opened_rank": 1, "git_activity_days": 5, "languages": ["PHP"] },
+            { "name": "old-crm", "path": "~/code/old-crm", "source": "git", "git_activity_days": 400 },
+            { "name": "golang/hy88-go", "path": "~/code/hy88-go", "source": "vscode", "tags": [], "git_activity_days": 9 },
+            { "name": "notes", "path": "~/notes", "source": "saved" }
+        ], "git_base_folders": ["~/code"] });
+        for round in 0..4 {
+            let (m, stop) = agent::turn(&ep, system, &msgs, &tools, &cancel, &mut |_e: Event| {}).expect("turn");
+            let calls = m.tool_uses();
+            println!("round {round}: {stop:?} text={:?}", m.text());
+            for (_, n, i) in &calls {
+                println!("  call {n} {i}");
+            }
+            msgs.push(m);
+            if stop != Stop::ToolUse || calls.is_empty() {
+                break;
+            }
+            let results: Vec<(String, String, bool)> = calls
+                .iter()
+                .map(|(cid, n, _)| (cid.clone(), if n == "list_projects" { listing.to_string() } else { "The user accepted.".to_string() }, false))
+                .collect();
+            msgs.push(Msg::tool_results(&results));
+        }
+    }
+
     #[test]
     #[ignore]
     fn live_complete() {

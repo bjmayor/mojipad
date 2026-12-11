@@ -1868,6 +1868,54 @@ async fn switch_project(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn ai_chat_manages_projects(cx: &mut TestAppContext) {
+    let dir = scratch("aiprojects");
+    for p in ["code/shop/.git/logs", "code/blog"] {
+        std::fs::create_dir_all(dir.join(p)).unwrap();
+    }
+    std::fs::write(dir.join("code/shop/.git/logs/HEAD"), "x").unwrap();
+    let shop = mojipad_core::file::canonical(&dir.join("code/shop"));
+    let blog = mojipad_core::file::canonical(&dir.join("code/blog"));
+    let (h, view) = open(cx, &dir.join("data"), vec![]).await;
+    // No folder open: the Mojipad tools work anyway.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(blog.clone(), window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.close_folder_for_test(window, cx))).unwrap();
+
+    let d = |v: serde_json::Value| format!("data: {v}\n\n");
+    let call = |id: &str, name: &str, args: serde_json::Value| {
+        d(serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]})) + "data: [DONE]\n\n"
+    };
+    let shop_s = shop.to_string_lossy().to_string();
+    let (base, server) = mock_model(vec![
+        call("c1", "list_projects", serde_json::json!({})),
+        call("c2", "update_projects", serde_json::json!({"add":[{"path": shop_s, "name":"Shop", "tags":["work"]}]})),
+        d(serde_json::json!({"choices":[{"delta":{"content":"Saved Shop."},"finish_reason":"stop"}]})) + "data: [DONE]\n\n",
+    ]);
+    cx.update(|cx| view.update(cx, |w, cx| w.set_ai_endpoint("openai", &base, "m", "good", cx)));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.chat_ask("Save the project I use", window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).tabs(cx).iter().any(|t| t.title.starts_with("✻")))), "no proposed change");
+    let file = dir.join("data/saved-projects.json");
+    assert!(!file.exists(), "nothing written before accepting");
+    cx.update_window(h, |_, window, cx| window.click("ide-accept", cx)).unwrap();
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).chat_busy())), "chat didn't finish");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("\"Shop\"") && saved.contains("work"), "{saved}");
+
+    let seen = server.join().unwrap();
+    assert!(seen[0].contains("\"list_projects\"") && seen[0].contains("\"update_projects\""), "the tools are offered without a folder");
+    // What list_projects told the model: the opened folder and the repository's activity.
+    let listed: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+    let result = listed["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_string();
+    assert!(result.contains("\"source\":\"opened\"") && result.contains("blog"), "{result}");
+    assert!(seen[2].contains("accepted"), "{}", seen[2]);
+
+    // The switcher has it, by name.
+    cx.update_window(h, |_, window, cx| window.press("secondary-alt-p", cx)).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).quick_rows()).iter().any(|r| r.0 == "Shop" && r.1.contains("#work"))), "{:?}", cx.update(|cx| view.read(cx).quick_rows()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
 async fn ai_chat_reads_and_edits_with_approval(cx: &mut TestAppContext) {
     use mojipad::workspace::{ChatItem, ChatToolState};
     let dir = scratch("chat");

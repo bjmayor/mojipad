@@ -39,11 +39,14 @@ pub struct ProjectList {
     /// How deep to look for repositories under a base folder.
     #[serde(default = "default_depth", rename = "gitMaxDepth")]
     pub git_max_depth: usize,
+    /// VS Code's list was imported (automatically only once).
+    #[serde(default, rename = "importedFromVSCode", skip_serializing_if = "std::ops::Not::not")]
+    pub vscode_imported: bool,
 }
 
 impl Default for ProjectList {
     fn default() -> Self {
-        ProjectList { projects: Vec::new(), git_base_folders: Vec::new(), git_max_depth: default_depth() }
+        ProjectList { projects: Vec::new(), git_base_folders: Vec::new(), git_max_depth: default_depth(), vscode_imported: false }
     }
 }
 
@@ -109,6 +112,206 @@ impl ProjectList {
         }
         (added, folders)
     }
+}
+
+/// One project or candidate, as the AI and `mojipad project list --json`
+/// see it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// "saved", "opened" (in Mojipad before), "git" (under a base folder)
+    /// or "vscode" (in VS Code's list, not imported).
+    pub source: &'static str,
+    /// 1 = the folder opened most recently in Mojipad.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opened_rank: Option<usize>,
+    /// Days since the last commit / checkout / pull.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_activity_days: Option<u64>,
+    /// From the files at the top of the folder (go.mod → Go …).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<&'static str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+}
+
+/// Everything known about projects: saved ones first, then folders opened
+/// in Mojipad, Git repositories found and VS Code's list (each folder once).
+pub fn overview(list: &ProjectList, history: &[PathBuf], git: &[PathBuf], vscode: &[VsCodeProjects], home: Option<&Path>) -> Vec<Entry> {
+    let now = std::time::SystemTime::now();
+    let history: Vec<PathBuf> = history.iter().map(|p| crate::file::canonical(p)).collect();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut out = Vec::new();
+    let mut push = |name: String, dir: PathBuf, tags: Vec<String>, source: &'static str, disabled: bool| {
+        let dir = crate::file::canonical(&dir);
+        if seen.contains(&dir) {
+            return;
+        }
+        let missing = !dir.is_dir();
+        out.push(Entry {
+            name,
+            path: tilde(&dir, home),
+            tags,
+            source,
+            opened_rank: history.iter().position(|h| *h == dir).map(|i| i + 1),
+            git_activity_days: if missing { None } else { git_activity_days(&dir, now) },
+            languages: if missing { Vec::new() } else { languages(&dir) },
+            disabled,
+            missing,
+        });
+        seen.push(dir);
+    };
+    for p in &list.projects {
+        push(p.name.clone(), expand(&p.root_path, home), p.tags.clone(), "saved", !p.enabled);
+    }
+    for d in &history {
+        push(folder_name(d), d.clone(), Vec::new(), "opened", false);
+    }
+    for d in git {
+        push(folder_name(d), d.clone(), Vec::new(), "git", false);
+    }
+    for v in vscode {
+        for p in &v.projects {
+            push(p.name.clone(), expand(&p.root_path, home), p.tags.clone(), "vscode", !p.enabled);
+        }
+    }
+    out
+}
+
+fn folder_name(d: &Path) -> String {
+    d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// What a project is written in, from the files at its top.
+pub fn languages(dir: &Path) -> Vec<&'static str> {
+    const MARKERS: [(&str, &str); 18] = [
+        ("Cargo.toml", "Rust"),
+        ("go.mod", "Go"),
+        ("package.json", "JavaScript/TypeScript"),
+        ("tsconfig.json", "JavaScript/TypeScript"),
+        ("composer.json", "PHP"),
+        ("pyproject.toml", "Python"),
+        ("requirements.txt", "Python"),
+        ("setup.py", "Python"),
+        ("pubspec.yaml", "Dart/Flutter"),
+        ("pom.xml", "Java"),
+        ("build.gradle", "Java/Kotlin"),
+        ("build.gradle.kts", "Kotlin"),
+        ("Package.swift", "Swift"),
+        ("Gemfile", "Ruby"),
+        ("CMakeLists.txt", "C/C++"),
+        ("mix.exs", "Elixir"),
+        ("deno.json", "JavaScript/TypeScript"),
+        ("project.godot", "Godot"),
+    ];
+    fn add(out: &mut Vec<&'static str>, l: &'static str) {
+        if !out.contains(&l) {
+            out.push(l);
+        }
+    }
+    let mut out: Vec<&'static str> = Vec::new();
+    for (f, l) in MARKERS {
+        if dir.join(f).exists() {
+            add(&mut out, l);
+        }
+    }
+    let marked = !out.is_empty();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten().take(400) {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            if n.ends_with(".xcodeproj") || n.ends_with(".xcworkspace") {
+                add(&mut out, "Swift/Objective-C");
+            } else if n.ends_with(".csproj") || n.ends_with(".sln") {
+                add(&mut out, "C#");
+            } else if n.ends_with(".php") && !marked {
+                add(&mut out, "PHP");
+            }
+        }
+    }
+    out
+}
+
+/// Days since the repository last moved (its reflog changed), if it is one.
+pub fn git_activity_days(dir: &Path, now: std::time::SystemTime) -> Option<u64> {
+    let git = dir.join(".git");
+    let t = [git.join("logs/HEAD"), git.join("HEAD")].iter().find_map(|f| fs::metadata(f).and_then(|m| m.modified()).ok())?;
+    Some(now.duration_since(t).map_or(0, |d| d.as_secs() / 86_400))
+}
+
+/// Changes asked for by the AI or the command line:
+/// `{"add": [{"name", "path", "tags"}], "remove": ["name or path"],
+///   "add_git_base_folders": ["~/code"]}`.
+/// Returns the new list and one line per change.
+pub fn apply(list: &ProjectList, changes: &serde_json::Value, home: Option<&Path>) -> Result<(ProjectList, Vec<String>), String> {
+    let mut list = list.clone();
+    let mut done = Vec::new();
+    let strs = |v: &serde_json::Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+    for r in strs(&changes["remove"]) {
+        let by_path = crate::file::canonical(&expand(&r, home));
+        let hits: Vec<usize> = list
+            .projects
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.name == r || same_dir(&expand(&p.root_path, home), &by_path))
+            .map(|(i, _)| i)
+            .collect();
+        match hits.len() {
+            0 => return Err(format!("no saved project is named or at \"{r}\"")),
+            1 => {
+                let p = list.projects.remove(hits[0]);
+                done.push(format!("- {} ({})", p.name, p.root_path));
+            }
+            n => return Err(format!("{n} saved projects are named \"{r}\"; remove by path instead")),
+        }
+    }
+    if let Some(adds) = changes["add"].as_array() {
+        for a in adds {
+            let path = a["path"].as_str().ok_or("each project to add needs a path")?;
+            let dir = expand(path, home);
+            if !dir.is_dir() {
+                return Err(format!("{path} is not a folder"));
+            }
+            let dir = crate::file::canonical(&dir);
+            let given = a["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+            let tags = strs(&a["tags"]);
+            match list.projects.iter_mut().find(|p| same_dir(&expand(&p.root_path, home), &dir)) {
+                Some(p) => {
+                    if let Some(n) = given {
+                        p.name = n;
+                    }
+                    let name = p.name.clone();
+                    p.enabled = true;
+                    for t in tags {
+                        if !p.tags.contains(&t) {
+                            p.tags.push(t);
+                        }
+                    }
+                    done.push(format!("~ {name} ({})", tilde(&dir, home)));
+                }
+                None => {
+                    let name = given.unwrap_or_else(|| folder_name(&dir));
+                    list.projects.push(Project { name: name.clone(), root_path: dir.to_string_lossy().into_owned(), tags, enabled: true });
+                    done.push(format!("+ {name} ({})", tilde(&dir, home)));
+                }
+            }
+        }
+    }
+    for f in strs(&changes["add_git_base_folders"]) {
+        let dir = expand(&f, home);
+        if !dir.is_dir() {
+            return Err(format!("{f} is not a folder"));
+        }
+        if !list.git_base_folders.iter().any(|g| same_dir(&expand(g, home), &dir)) {
+            list.git_base_folders.push(f.clone());
+            done.push(format!("+ Git base folder {f}"));
+        }
+    }
+    Ok((list, done))
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -304,6 +507,39 @@ mod tests {
         assert_eq!(ProjectList::load(&d.join("none.json")).unwrap(), ProjectList::default());
         fs::write(&file, "{ broken").unwrap();
         assert!(ProjectList::load(&file).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn overview_and_changes() {
+        let d = scratch("apply");
+        let home = d.as_path();
+        for p in ["code/a/.git/logs", "code/b", "code/c/.git"] {
+            fs::create_dir_all(d.join(p)).unwrap();
+        }
+        fs::write(d.join("code/a/go.mod"), "module a\n").unwrap();
+        fs::write(d.join("code/b/index.php"), "<?php\n").unwrap();
+        fs::write(d.join("code/a/.git/logs/HEAD"), "x").unwrap();
+        fs::write(d.join("code/c/.git/HEAD"), "ref").unwrap();
+        let mut list = ProjectList::default();
+        list.save_project("A", &d.join("code/a"), Some(home));
+        let (list, done) = apply(&list, &serde_json::json!({ "add": [{ "name": "Bee", "path": "~/code/b", "tags": ["web"] }, { "path": "~/code/a", "tags": ["go"] }], "add_git_base_folders": ["~/code"] }), Some(home)).unwrap();
+        assert_eq!(done.len(), 3, "{done:?}");
+        assert_eq!(list.projects.len(), 2);
+        assert_eq!((list.projects[0].name.as_str(), list.projects[0].tags.clone()), ("A", vec!["go".to_string()]), "a path saved already: tags added, name kept");
+        assert_eq!(list.git_base_folders, ["~/code"]);
+        assert!(apply(&list, &serde_json::json!({ "add": [{ "path": "~/nope" }] }), Some(home)).is_err());
+        assert!(apply(&list, &serde_json::json!({ "remove": ["Zed"] }), Some(home)).is_err());
+        let (gone, _) = apply(&list, &serde_json::json!({ "remove": ["Bee"] }), Some(home)).unwrap();
+        assert_eq!(gone.projects.len(), 1);
+
+        let c = crate::file::canonical(&d.join("code/c"));
+        let all = overview(&list, std::slice::from_ref(&c), std::slice::from_ref(&c), &[], Some(home));
+        let rows: Vec<(&str, &str, Option<usize>, Option<u64>)> = all.iter().map(|e| (e.name.as_str(), e.source, e.opened_rank, e.git_activity_days)).collect();
+        assert_eq!(rows, [("A", "saved", None, Some(0)), ("Bee", "saved", None, None), ("c", "opened", Some(1), Some(0))], "each folder once");
+        assert_eq!((all[0].languages.clone(), all[1].languages.clone(), all[2].languages.clone()), (vec!["Go"], vec!["PHP"], vec![]));
+        let json = serde_json::to_string(&all[1]).unwrap();
+        assert!(json.contains("\"tags\":[\"web\"]") && !json.contains("missing"), "{json}");
         let _ = fs::remove_dir_all(&d);
     }
 

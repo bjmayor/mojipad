@@ -71,6 +71,9 @@ impl Chat {
 
 const MAX_ROUNDS: usize = 40;
 
+/// A tool's answer for the model, and how it shows in the chat.
+type ToolOutcome = (Result<String, String>, ToolState);
+
 fn system_prompt(root: Option<&std::path::Path>) -> String {
     let place = match root {
         Some(r) => format!("You work in the user's project folder {} — tool paths are relative to it.", r.display()),
@@ -81,6 +84,8 @@ fn system_prompt(root: Option<&std::path::Path>) -> String {
          Look at the code with the tools (list_files, search, read_file) before answering questions about it; don't guess file contents. \
          To change files, use edit_file (replace an exact, unique piece of text) or write_file (new or fully rewritten files). \
          The user reviews every change side by side and accepts or rejects it; the tool result tells you which. Keep changes focused. \
+         You can also manage the user's Mojipad projects (what Switch Project lists): list_projects shows saved projects and candidates with how recently each was used, \
+         update_projects proposes changes for the user to accept, open_project opens one. \
          Reply in the language the user writes in, concisely, in Markdown."
     )
 }
@@ -98,6 +103,9 @@ fn tool_label(name: &str, input: &Value) -> String {
         "search" => format!("{} “{}”", tr("搜索", "Search"), s("query")),
         "edit_file" => format!("{} {}", tr("修改", "Edit"), s("path")),
         "write_file" => format!("{} {}", tr("写入", "Write"), s("path")),
+        "list_projects" => tr("查看项目列表", "List projects").to_string(),
+        "update_projects" => tr("修改项目列表", "Change the project list").to_string(),
+        "open_project" => format!("{} {}", tr("打开项目", "Open project"), s("project")),
         other => other.to_string(),
     }
 }
@@ -247,7 +255,8 @@ impl Workspace {
         self.chat.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.chat.cancel.clone();
         let system = system_prompt(root.as_deref());
-        let tools = if root.is_some() { tools::defs() } else { Vec::new() };
+        let mut tools = if root.is_some() { tools::defs() } else { Vec::new() };
+        tools.extend(tools::app_defs());
         self.chat.task = Some(cx.spawn_in(window, async move |this, cx| {
             for _ in 0..MAX_ROUNDS {
                 let Ok(msgs) = this.update(cx, |w, _| w.chat.msgs.clone()) else { return };
@@ -287,7 +296,6 @@ impl Workspace {
                 if stop != Stop::ToolUse || calls.is_empty() {
                     break;
                 }
-                let Some(root) = root.clone() else { break };
                 let mut results = Vec::new();
                 for (id, name, input) in calls {
                     let label = tool_label(&name, &input);
@@ -298,7 +306,14 @@ impl Workspace {
                     }) else {
                         return;
                     };
-                    let (content, state) = if tools::is_edit(&name) {
+                    let (content, state) = if tools::is_app(&name) {
+                        let Ok(r) = Self::chat_app_tool(&this, &id, &name, &input, cx).await else { return };
+                        r
+                    } else if root.is_none() {
+                        let e = "No folder is open in Mojipad, so the file tools are unavailable.".to_string();
+                        (Err(e.clone()), ToolState::Failed(e))
+                    } else if tools::is_edit(&name) {
+                        let root = root.clone().unwrap_or_default();
                         match tools::propose(&root, &name, &input) {
                             Err(e) => (Err(e.clone()), ToolState::Failed(e)),
                             Ok(p) => {
@@ -311,7 +326,7 @@ impl Workspace {
                             }
                         }
                     } else {
-                        let (root2, name2, input2) = (root.clone(), name.clone(), input.clone());
+                        let (root2, name2, input2) = (root.clone().unwrap_or_default(), name.clone(), input.clone());
                         let r = cx.background_executor().spawn(async move { tools::run(&root2, &name2, &input2) }).await;
                         let state = match &r {
                             Ok(_) => ToolState::Done,
@@ -340,6 +355,36 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Run one of the Mojipad tools (`tools::app_defs`). Err: the window is gone.
+    async fn chat_app_tool(this: &WeakEntity<Self>, id: &str, name: &str, input: &Value, cx: &mut AsyncWindowContext) -> Result<ToolOutcome, ()> {
+        let done = |r: Result<String, String>| {
+            let state = match &r {
+                Ok(_) => ToolState::Done,
+                Err(e) => ToolState::Failed(e.clone()),
+            };
+            (r, state)
+        };
+        match name {
+            "list_projects" => {
+                let task = this.update(cx, |w, cx| w.ai_list_projects(cx)).map_err(|_| ())?;
+                Ok(done(task.await))
+            }
+            "open_project" => this.update_in(cx, |w, window, cx| done(w.ai_open_project(input, window, cx))).map_err(|_| ()),
+            _ => match this.update(cx, |w, _| w.ai_project_changes(input)).map_err(|_| ())? {
+                Err(e) => Ok(done(Err(e))),
+                Ok(None) => Ok(done(Ok("Nothing to change: the project list already has that.".into()))),
+                Ok(Some((path, old, new, lines))) => {
+                    let (otx, orx) = futures::channel::oneshot::channel();
+                    this.update_in(cx, |w, window, cx| w.propose_change(format!("chat-{id}"), path, old, new, "AI", Asker::Chat(otx), window, cx)).map_err(|_| ())?;
+                    Ok(match orx.await {
+                        Ok(true) => (Ok(format!("The user accepted; the project list now has these changes:\n{}", lines.join("\n"))), ToolState::Accepted),
+                        _ => (Err("The user rejected this change to the project list. Ask what they would like instead.".to_string()), ToolState::Rejected),
+                    })
+                }
+            },
+        }
+    }
+
     fn chat_done(&mut self, cx: &mut Context<Self>) {
         self.chat.busy = false;
         self.chat.status = None;
@@ -360,7 +405,7 @@ impl Workspace {
                 _ => self.chat.items.push(Item::Thinking(t)),
             },
             Event::ToolStart(name) => {
-                self.chat.status = Some(if tools::is_edit(&name) { tr("正在写修改…", "Writing a change…").into() } else { tr("正在查看项目…", "Looking at the project…").into() });
+                self.chat.status = Some(if tools::is_edit(&name) || name == "update_projects" { tr("正在写修改…", "Writing a change…").into() } else { tr("正在查看项目…", "Looking at the project…").into() });
             }
         }
         self.chat.scroll.scroll_to_bottom();

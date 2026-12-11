@@ -4532,7 +4532,7 @@ dependencies = [
 
 [[package]]
 name = "mojipad"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -4545,13 +4545,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sys-locale",
+ "windows-sys 0.61.2",
  "winresource",
  "zip",
 ]
 
 [[package]]
 name = "mojipad-core"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",

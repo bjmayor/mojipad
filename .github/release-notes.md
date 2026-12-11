@@ -1,6 +1,13 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.13.2 / 新功能 — let AI manage your projects
+
+- **`mojipad project` on the command line** — `list [--all] [--json]`, `add <folder> --name … --tag …`, `remove`, `add-git-base`, `import-vscode`: for scripts and AI agents (Claude Code, Codex …). `--all` lists candidates with how recently each was used and their languages.
+  命令行 `mojipad project`：`list [--all] [--json]`、`add <文件夹> --name … --tag …`、`remove`、`add-git-base`、`import-vscode`，方便脚本和 AI 助手（Claude Code、Codex 等）调用。`--all` 列出候选项目，附带最近使用情况和语言。
+- **The AI chat manages projects**: ask it to "save the projects I worked on this month, tagged by language" — it looks at your folders, Git activity and languages, then shows the change to your project list for you to accept. It can open a project too.
+  AI 对话管理项目：比如「把我这个月常用的项目存起来，按语言打标签」——它查看你的文件夹、Git 活动和语言，把对项目列表的修改给你确认后才生效；也能帮你打开项目。
+
 ### What's new in 0.13.1 / 新功能 — projects, the Project Manager way
 
 - **Saved projects**: File → Projects → Save as Project… names the open folder; Edit Project List opens the list (VS Code Project Manager's fields: name, rootPath, tags, enabled). Git base folders: every repository under them is a project too.

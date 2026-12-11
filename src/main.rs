@@ -10,6 +10,16 @@ use mojipad::instance::{self, Instance};
 use mojipad::{actions, windows, workspace};
 
 fn main() {
+    // `mojipad project …`: the command line, no window.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("project") {
+        #[cfg(windows)]
+        unsafe {
+            // A GUI-subsystem program: print to the terminal it was run from.
+            windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
+        }
+        std::process::exit(mojipad::cli::project(&args[1..], &workspace::default_data_dir()));
+    }
     mojipad::trace::start();
     let initial: Vec<PathBuf> = std::env::args_os()
         .skip(1)
