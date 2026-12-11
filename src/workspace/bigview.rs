@@ -756,16 +756,6 @@ impl Workspace {
             .child(Button::new("big-prev").xsmall().ghost().label("↑").on_click(cx.listener(move |this, _, _, cx| this.big_step(id, false, cx))))
             .child(Button::new("big-next").xsmall().ghost().label("↓").on_click(cx.listener(move |this, _, _, cx| this.big_step(id, true, cx))))
             .child(toggle("big-follow", tr("跟随末尾", "Follow"), v.follow).on_click(cx.listener(move |this, _, w, cx| this.big_toggle_follow(id, w, cx))))
-            .child(div().w(px(140.)).child(Input::new(&v.replace).small()))
-            .child(Button::new("big-replace").xsmall().ghost().label(tr("全部替换", "Replace All")).on_click(cx.listener(move |this, _, w, cx| this.big_replace_all(id, w, cx))))
-            .child(
-                Button::new("big-edit-lines")
-                    .xsmall()
-                    .ghost()
-                    .label(tr("编辑选中行", "Edit Selected Lines"))
-                    .tooltip(tr("选中的行在新标签里编辑，⌘S 写回这个文件", "Edit the selected lines in a tab of their own; ⌘S puts them back"))
-                    .on_click(cx.listener(move |this, _, w, cx| this.big_edit_lines(id, w, cx))),
-            )
             .when(p.len <= super::MAX_FILE_BYTES, |d| {
                 d.child(Button::new("big-edit").xsmall().ghost().label(tr("在编辑器中打开", "Open in Editor")).on_click(cx.listener(move |this, _, w, cx| this.big_to_editor(id, w, cx))))
             });
@@ -815,8 +805,18 @@ impl Workspace {
             .child(level_chip(Level::Warn, tr("警告", "Warn"), cx))
             .child(level_chip(Level::Info, tr("信息", "Info"), cx))
             .child(level_chip(Level::Debug, tr("调试", "Debug"), cx))
+            .child(div().text_xs().text_color(theme.muted_foreground).whitespace_nowrap().child(filter_label))
             .child(div().flex_1())
-            .child(div().text_xs().text_color(theme.muted_foreground).whitespace_nowrap().child(filter_label));
+            .child(div().w(px(140.)).child(Input::new(&v.replace).small()))
+            .child(Button::new("big-replace").xsmall().ghost().label(tr("全部替换", "Replace All")).on_click(cx.listener(move |this, _, w, cx| this.big_replace_all(id, w, cx))))
+            .child(
+                Button::new("big-edit-lines")
+                    .xsmall()
+                    .ghost()
+                    .label(tr("编辑选中行", "Edit Selected Lines"))
+                    .tooltip(tr("选中的行在新标签里编辑，⌘S 写回这个文件", "Edit the selected lines in a tab of their own; ⌘S puts them back"))
+                    .on_click(cx.listener(move |this, _, w, cx| this.big_edit_lines(id, w, cx))),
+            );
 
         // Rows on screen.
         let n = v.visible(row_h) as usize + 1;
