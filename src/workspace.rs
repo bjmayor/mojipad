@@ -40,6 +40,7 @@ mod httpview;
 mod lineblame;
 mod mdpaste;
 mod nextedit;
+mod novel;
 mod pr;
 mod projects;
 mod remote;
@@ -232,6 +233,8 @@ struct Doc {
     /// The matching tags at the caret.
     tag_marks: Option<gpui_kit::component::input::RangeDecorationCollection>,
     tag_at: Option<(u64, usize)>,
+    /// Word counts (status bar), cached.
+    counts: novel::CountCache,
     _sub: Subscription,
 }
 
@@ -369,6 +372,8 @@ pub struct Workspace {
     terms: terminal::Terminals,
     chat: chat::Chat,
     timeline: timeline::Timeline,
+    /// Writing mode (`novel.toml`) and focus mode.
+    novel: novel::Novel,
     quick: sidebar::QuickOpen,
     /// Predict Next Edit.
     next: nextedit::State,
@@ -557,6 +562,7 @@ impl Workspace {
             terms: Default::default(),
             chat,
             timeline: Default::default(),
+            novel: Default::default(),
             quick,
             next: Default::default(),
             quick_hovered: false,
@@ -574,6 +580,7 @@ impl Workspace {
         this.restore_session(window, cx);
         crate::trace::mark("window: session restored");
         this.start_index(cx);
+        this.novel_load(cx);
         for p in initial {
             this.open_path(p, window, cx);
         }
@@ -607,6 +614,10 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_millis(800)).await;
                 if what == "http-send" {
                     let _ = this.update_in(cx, |this, window, cx| this.http_send(window, cx));
+                    return;
+                }
+                if what == "focus" {
+                    let _ = this.update_in(cx, |this, window, cx| this.toggle_focus(window, cx));
                     return;
                 }
                 let _ = this.update(cx, |this, cx| this.debug_view(&what, cx));
@@ -812,6 +823,7 @@ impl Workspace {
                 this.schedule_conflict_scan(id, false, cx);
                 this.schedule_lsp_sync(id, cx);
                 this.next_edit_changed(id, cx);
+                this.novel_doc_changed(id, cx);
             }
             cx.notify();
         });
@@ -861,6 +873,7 @@ impl Workspace {
             viewport: Default::default(),
             tag_marks: None,
             tag_at: None,
+            counts: Default::default(),
             _sub: sub,
         });
         let ix = self.docs.len() - 1;
@@ -1155,6 +1168,7 @@ impl Workspace {
                 }
                 if let Some(p) = self.doc_ix(id).and_then(|ix| self.docs[ix].path.clone()) {
                     self.index_saved(&p, &text);
+                    self.novel_saved(&p, cx);
                 }
                 self.lsp_saved(id, cx);
                 self.scm_refresh(cx);
@@ -2020,6 +2034,8 @@ impl Workspace {
         } else if self.find.open {
             self.close_find(window, cx);
         } else if self.ai_escape(window, cx) {
+        } else if self.novel.focus.is_some() && !self.settings.vim_mode {
+            self.exit_focus(window, cx);
         } else {
             cx.propagate();
         }
@@ -2416,12 +2432,14 @@ impl Workspace {
                 })
         });
         let problems = self.render_problem_counts(cx);
+        let word_count = self.render_word_count(doc, cx);
         StatusBar::new()
             .when_some(vim_label, |bar, l| bar.left(l))
             .when_some(problems, |bar, p| bar.left(p))
             .left(div().text_xs().text_color(cx.theme().muted_foreground).child(path_label))
             .when_some(blame, |bar, b| bar.left(b))
             .when_some(index_label, |bar, l| bar.left(l))
+            .when_some(word_count, |bar, w| bar.right(w))
             .right(
                 Button::new("cursor")
                     .ghost()
@@ -2538,6 +2556,7 @@ impl Render for Workspace {
         }
         self.sync_vim_cursor(cx);
         self.sync_tag_match(cx);
+        let focus = self.render_focus(window, cx);
         self.sync_compare_scroll(cx);
         self.ensure_csv(window, cx);
         self.ensure_json(window, cx);
@@ -2740,6 +2759,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleChat, w, cx| this.toggle_chat(w, cx)))
             .on_action(cx.listener(|this, _: &NewChat, _, cx| this.new_chat(cx)))
             .on_action(cx.listener(|this, _: &SplitEditor, w, cx| this.toggle_split(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleFocusMode, w, cx| this.toggle_focus(w, cx)))
+            .on_action(cx.listener(|this, _: &CopyAsBbcode, w, cx| this.copy_as(mojipad_core::novel::Format::Bbcode, w, cx)))
+            .on_action(cx.listener(|this, _: &CopyAsRoyalRoad, w, cx| this.copy_as(mojipad_core::novel::Format::RrHtml, w, cx)))
+            .on_action(cx.listener(|this, _: &CopyAsPlainText, w, cx| this.copy_as(mojipad_core::novel::Format::Text, w, cx)))
+            .on_action(cx.listener(|this, _: &ExportBook, w, cx| this.export_book(w, cx)))
             .on_action(cx.listener(|this, _: &CloseOtherTabs, w, cx| this.on_tab_action(CloseWhich::Others, w, cx)))
             .on_action(cx.listener(|this, _: &CloseSavedTabs, w, cx| this.on_tab_action(CloseWhich::Saved, w, cx)))
             .on_action(cx.listener(|this, _: &CloseAllTabs, w, cx| this.on_tab_action(CloseWhich::All, w, cx)))
@@ -2779,9 +2803,14 @@ impl Render for Workspace {
             }))
             .relative()
             // The tabs share the row with the traffic lights / window buttons.
-            .child(gpui_kit::component::TitleBar::new().child(div().flex_1().min_w_0().h_full().child(tabs)))
-            .child(div().flex_1().min_h_0().child(main_area))
-            .child(status)
+            .map(|d| match focus {
+                // Focus mode: the text alone.
+                Some(f) => d.child(div().flex_1().min_h_0().child(f)),
+                None => d
+                    .child(gpui_kit::component::TitleBar::new().child(div().flex_1().min_w_0().h_full().child(tabs)))
+                    .child(div().flex_1().min_h_0().child(main_area))
+                    .child(status),
+            })
             .children(quick)
             // Painted last: the frame is done (Help → Performance).
             .child(canvas(|_, _, _| {}, |_, _, _, _| crate::trace::painted()).absolute().size_0())

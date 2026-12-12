@@ -26,6 +26,8 @@ use crate::i18n::tr;
 pub(super) enum SideView {
     #[default]
     Files,
+    /// A book's chapters (folders with `novel.toml`).
+    Chapters,
     Scm,
     Timeline,
     Problems,
@@ -168,6 +170,7 @@ impl Workspace {
         self.projects.borrow_mut().add(&dir);
         self.rebuild_tree();
         self.start_index(cx);
+        self.novel_load(cx);
         self.scm_refresh(cx);
         self.timeline_snapshot(cx);
         self.after_tab_change(window, cx);
@@ -180,6 +183,7 @@ impl Workspace {
         self.sidebar = Sidebar::default();
         cx.defer(crate::ide::folders_changed);
         self.start_index(cx);
+        self.novel_load(cx);
         self.scm_refresh(cx);
         self.after_tab_change(window, cx);
         self.schedule_persist(cx);
@@ -264,6 +268,7 @@ impl Workspace {
             self.sidebar.expanded.retain(|p| p.is_dir());
             self.rebuild_tree();
             self.start_index(cx);
+            self.novel_load(cx);
             self.scm_refresh(cx);
             cx.notify();
         }
@@ -322,16 +327,33 @@ impl Workspace {
         };
         let n = self.scm.count();
         let scm_label = if n > 0 { format!("{} {n}", tr("版本控制", "Source Control")) } else { tr("版本控制", "Source Control").to_string() };
+        let book = self.novel.root.is_some();
         let tabs = h_flex()
             .h(px(30.))
             .px_1()
             .gap_1()
+            .overflow_hidden()
+            .whitespace_nowrap()
             .border_b_1()
             .border_color(cx.theme().border)
+            .when(book, |d| d.child(tab("side-chapters", tr("章节", "Chapters").to_string(), view == SideView::Chapters, SideView::Chapters, cx)))
             .child(tab("side-files", tr("文件", "Files").to_string(), view == SideView::Files, SideView::Files, cx))
             .child(tab("side-scm", scm_label, view == SideView::Scm, SideView::Scm, cx))
             .child(tab("side-timeline", tr("时间线", "Timeline").to_string(), view == SideView::Timeline, SideView::Timeline, cx))
-            .child(tab("side-problems", tr("问题", "Problems").to_string(), view == SideView::Problems, SideView::Problems, cx));
+            // A book has little use for it (and no room): ⇧⌘M still shows it.
+            .when(!book || view == SideView::Problems, |d| d.child(tab("side-problems", tr("问题", "Problems").to_string(), view == SideView::Problems, SideView::Problems, cx)));
+        if view == SideView::Chapters && book {
+            return Some(
+                v_flex()
+                    .size_full()
+                    .bg(cx.theme().sidebar)
+                    .border_r_1()
+                    .border_color(cx.theme().border)
+                    .child(tabs)
+                    .child(self.render_chapters(cx))
+                    .into_any_element(),
+            );
+        }
         if view == SideView::Problems {
             return Some(
                 v_flex()

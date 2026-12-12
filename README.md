@@ -81,6 +81,14 @@ keys, nothing installed on the server; edit and save back (with a check
 that nobody changed it meanwhile), or follow a remote log live. Binary files
 open as hex.
 
+**Writes books.** A `novel.toml` in a folder turns on writing mode: the
+sidebar lists chapters with their counts, today's words against a daily goal,
+and counts Chinese right (one per character, as Word does). Copy a chapter as
+Bahamut BBCode, Royal Road HTML or indented plain text, or export the whole
+book. Focus mode leaves only the text, with typewriter scrolling and the other
+paragraphs faded. Plain Markdown files, git-friendly. See
+[writing mode](docs/novel-mode.md) (in Chinese).
+
 **Trustworthy.** No telemetry, no account. Nothing goes online unless you
 ask for it (AI with your own key, Git fetch/push, installing a language
 server). Signed and notarized on macOS. MIT licensed.
@@ -144,6 +152,7 @@ Ctrl instead of ⌘ on Windows and Linux.
 | Source Control / commit from the message box | ⌃⇧G / ⌘↩ |
 | Ask AI (on the selection) / accept the result | ⌘K / ⌘↩ |
 | Markdown / HTML preview beside the text | ⇧⌘V |
+| Focus mode (writing) | ⇧⌘↩ |
 | Format document (JSON, Markdown tables) | ⇧⌥F |
 | Terminal: show / hide, new | ⌃\` / ⌃⇧\` |
 | Definition / references / callers | F12 or ⌘-click / ⇧F12 / ⌥⇧H |

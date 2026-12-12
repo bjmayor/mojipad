@@ -24,6 +24,7 @@ pub mod mdimage;
 pub mod memory;
 pub mod mojibake;
 pub mod notebook;
+pub mod novel;
 pub mod recent;
 pub mod remote;
 pub mod scm;

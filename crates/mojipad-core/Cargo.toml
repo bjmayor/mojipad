@@ -43,6 +43,8 @@ parquet = { version = "60.2.0", default-features = false, features = ["snap", "f
 jaq-core = "3.1.2"
 jaq-std = "3.0.4"
 jaq-json = "2.0.3"
+markdown = "1"
+globset = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["apple-native"] }

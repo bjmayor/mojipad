@@ -410,6 +410,11 @@ impl Workspace {
             return;
         }
         let Some(ix) = self.doc_ix(r.doc) else { return };
+        // Writing a book: the files as they were before AI touched them.
+        if self.novel.root.is_some() {
+            self.timeline_snapshot(cx);
+        }
+        let Some(r) = &self.ai.run else { return };
         let editor = self.docs[ix].editor.clone();
         let all = editor.read(cx).text().to_string();
         // The text may have moved since: find it again.

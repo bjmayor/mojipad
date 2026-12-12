@@ -2833,3 +2833,120 @@ async fn big_files_change_by_lines_and_replace_all(cx: &mut TestAppContext) {
     assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).big_view_rows(3)).first().is_some_and(|r| r.ends_with("user=bob"))), "the view shows the new file: {:?}", cx.update(|cx| view.read(cx).big_view_rows(3)));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Writing mode
+
+fn write_book(dir: &Path) {
+    let files = [
+        ("novel.toml", "title = \"九灯录\"\nlang = \"zh-CN\"\nchapters = \"zh-CN/**/*.md\"\nnotes = [\"设定/**\"]\n\n[goal]\ndaily = 100\nchapter = [5, 50]\n\n[[export]]\nname = \"巴哈姆特\"\nsource = \"zh-TW/**/*.md\"\nformat = \"bbcode\"\n"),
+        ("zh-CN/01-青冥山/01.md", "---\ntitle: 第一章 灯\nstatus: 草稿\n---\n# 第一章 灯\n\n他推开门，看见**一盏灯**。\n"),
+        ("zh-CN/01-青冥山/02.md", "第二章没有标题。\n"),
+        ("zh-TW/01.md", "# 第一章 燈\n\n他推開門，看見**一盞燈**。\n"),
+        ("设定/人物.md", "沈青灯：主角。\n"),
+        ("README.md", "# 说明\n"),
+    ];
+    for (rel, text) in files {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+}
+
+#[gpui_kit::test]
+async fn book_folder_lists_chapters_and_logs_todays_words(cx: &mut TestAppContext) {
+    let base = scratch("novel");
+    let book = base.join("book");
+    write_book(&book);
+    let (h, view) = open(cx, &base.join("data"), vec![book.clone()]).await;
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).chapters(cx).len()) == 2));
+    cx.update(|cx| {
+        let w = view.read(cx);
+        assert!(w.shows_chapters(), "a book opens on its chapters");
+        // Han characters + full-width punctuation; front matter and markup left out.
+        assert_eq!(w.chapters(cx), [("第一章 灯".to_string(), 4 + 11), ("02".to_string(), 8)]);
+    });
+    // The log starts the day where the book is.
+    let stats = book.join(".mojipad/novel-stats.json");
+    assert!(wait_for(cx, |_| stats.exists()));
+
+    // Open the first chapter and write.
+    let ch1 = book.join("zh-CN/01-青冥山/01.md");
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(ch1.clone(), window, cx))).unwrap();
+    cx.update(|cx| assert_eq!(view.read(cx).word_count(cx), Some(15)));
+    cx.update_window(h, |_, window, cx| {
+        view.update(cx, |w, cx| w.set_cursor_offset(w.tabs(cx)[w.active_index()].text.len(), cx));
+        window.input("灯下有人。", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let w = view.read(cx);
+        assert_eq!(w.word_count(cx), Some(20), "counted as typed");
+        assert_eq!(w.chapters(cx)[0].1, 20, "the sidebar follows unsaved text");
+        assert_eq!(w.written_today(cx), 5);
+    });
+    // After a pause the log has today's words.
+    assert!(wait_for(cx, |_| std::fs::read_to_string(&stats).is_ok_and(|s| s.contains("\"start\":23") && s.contains("\"end\":28"))), "{:?}", std::fs::read_to_string(&stats));
+
+    // Not a book any more: the Chapters tab goes.
+    std::fs::remove_file(book.join("novel.toml")).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(book.clone(), window, cx))).unwrap();
+    cx.update(|cx| assert!(!view.read(cx).shows_chapters()));
+}
+
+#[gpui_kit::test]
+async fn copy_as_site_formats_and_export_book(cx: &mut TestAppContext) {
+    let base = scratch("novel-export");
+    let book = base.join("book");
+    write_book(&book);
+    let (h, view) = open(cx, &base.join("data"), vec![book.join("zh-TW/01.md")]).await;
+    cx.update(|cx| assert_eq!(view.read(cx).word_count(cx), Some(4 + 11), "any Markdown file is counted"));
+    let copy = |cx: &mut TestAppContext, action: Box<dyn gpui_kit::Action>| {
+        cx.update_window(h, |_, window, cx| window.dispatch_action(action, cx)).unwrap();
+        cx.read_from_clipboard().and_then(|c| c.text()).unwrap()
+    };
+    assert_eq!(copy(cx, Box::new(mojipad::actions::CopyAsBbcode)), "他推開門，看見[b]一盞燈[/b]。\n");
+    assert_eq!(copy(cx, Box::new(mojipad::actions::CopyAsRoyalRoad)), "<p>他推開門，看見<strong>一盞燈</strong>。</p>\n");
+    assert_eq!(copy(cx, Box::new(mojipad::actions::CopyAsPlainText)), "第一章 燈\n\n\u{3000}\u{3000}他推開門，看見一盞燈。\n");
+
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(book.clone(), window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(mojipad::actions::ExportBook), cx)).unwrap();
+    let merged = book.join("dist/巴哈姆特.bbcode.txt");
+    assert!(wait_for(cx, |_| merged.exists()));
+    assert_eq!(std::fs::read_to_string(&merged).unwrap(), "[size=5]第一章 燈[/size]\n\n他推開門，看見[b]一盞燈[/b]。\n");
+    assert_eq!(std::fs::read_to_string(book.join("dist/巴哈姆特/01.bbcode.txt")).unwrap(), "他推開門，看見[b]一盞燈[/b]。\n");
+}
+
+#[gpui_kit::test]
+async fn focus_mode_shows_only_the_text(cx: &mut TestAppContext) {
+    let dir = scratch("focus");
+    let file = dir.join("chapter.md");
+    std::fs::write(&file, "第一段。\n第二段。\n第三段。\n").unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![file.clone()]).await;
+    cx.update_window(h, |_, window, cx| {
+        window.press("secondary-shift-enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| assert!(view.read(cx).focus_mode()));
+    // Typing still goes into the text.
+    cx.update_window(h, |_, window, cx| {
+        window.input("好", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| assert!(view.read(cx).tabs(cx)[0].text.starts_with("好第一段")));
+    // Esc leaves it.
+    cx.update_window(h, |_, window, cx| window.press("escape", cx)).unwrap();
+    cx.update(|cx| assert!(!view.read(cx).focus_mode()));
+    // …and so does its button.
+    cx.update_window(h, |_, window, cx| {
+        window.dispatch_action(Box::new(mojipad::actions::ToggleFocusMode), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| assert!(view.read(cx).focus_mode()));
+    cx.update_window(h, |_, window, cx| window.click("focus-exit", cx)).unwrap();
+    cx.update(|cx| assert!(!view.read(cx).focus_mode()));
+}
