@@ -1201,6 +1201,20 @@ async fn previews_and_formatting(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| window.press("secondary-shift-v", cx)).unwrap();
     assert_eq!(cx.update(|cx| view.read(cx).active_view()), "split");
     cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap();
+    // The choice follows to other Markdown files (reading stays reading),
+    // not to other kinds.
+    let md2 = dir.join("n2.md");
+    std::fs::write(&md2, "# two").unwrap();
+    let open_at = |cx: &mut TestAppContext, p: &std::path::Path| {
+        let p = p.to_path_buf();
+        cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(p, window, cx))).unwrap();
+        cx.update(|cx| view.read(cx).active_view())
+    };
+    assert_eq!(open_at(cx, &md2), "split");
+    assert_eq!(open_at(cx, &json), "edit");
+    assert_eq!(open_at(cx, &md2), "split");
+    cx.update_window(h, |_, window, cx| window.press("secondary-shift-v", cx)).unwrap();
+    assert_eq!(open_at(cx, &md), "edit", "back to the text: every Markdown tab follows");
 
     // XMind opens as a mind map.
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(xmind.clone(), window, cx))).unwrap();

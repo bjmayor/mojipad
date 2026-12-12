@@ -159,12 +159,18 @@ impl Workspace {
             return;
         }
         d.view = if d.view == View::Edit { View::Split } else { View::Edit };
+        if kind == Kind::Markdown {
+            self.md_view = d.view;
+        }
         cx.notify();
     }
 
     fn set_view(&mut self, id: u64, v: View, cx: &mut Context<Self>) {
         if let Some(ix) = self.doc_ix(id) {
             self.docs[ix].view = v;
+            if self.docs[ix].kind == Kind::Markdown {
+                self.md_view = v;
+            }
         }
         cx.notify();
     }

@@ -374,6 +374,9 @@ pub struct Workspace {
     timeline: timeline::Timeline,
     /// Writing mode (`novel.toml`) and focus mode.
     novel: novel::Novel,
+    /// How Markdown shows (text, side by side, preview): the last choice,
+    /// for every Markdown tab — reading a book stays reading.
+    md_view: preview::View,
     quick: sidebar::QuickOpen,
     /// Predict Next Edit.
     next: nextedit::State,
@@ -563,6 +566,7 @@ impl Workspace {
             chat,
             timeline: Default::default(),
             novel: Default::default(),
+            md_view: Default::default(),
             quick,
             next: Default::default(),
             quick_hovered: false,
@@ -868,7 +872,7 @@ impl Workspace {
             vim_block_at: None,
             conflicts: Default::default(),
             kind: kind.clone(),
-            view: preview::View::initial(&kind),
+            view: if kind == preview::Kind::Markdown { self.md_view } else { preview::View::initial(&kind) },
             scene: None,
             viewport: Default::default(),
             tag_marks: None,
@@ -982,6 +986,10 @@ impl Workspace {
                 self.split = Some((cur, !left));
             }
             self.active = ix;
+            let d = &mut self.docs[ix];
+            if d.kind == preview::Kind::Markdown && d.panel.is_none() && d.compare.is_none() {
+                d.view = self.md_view;
+            }
             self.after_tab_change(window, cx);
         }
     }
