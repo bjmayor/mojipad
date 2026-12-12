@@ -62,8 +62,7 @@ pub(super) struct Follower(pub Child);
 
 impl Drop for Follower {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        remote::stop(&mut self.0);
     }
 }
 

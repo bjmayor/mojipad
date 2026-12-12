@@ -56,10 +56,20 @@ recovered exactly in 89–100% of cases.
   if you have unsaved edits.
 
 **Fast.** A 100 MB log opens in about half a second and stays responsive.
-Bigger files (over 64 MB) open in a read-only large-file view: a 1 GB log
-opens in a few milliseconds using about 2 MB of memory, with find (regex),
-go to line, copy and Follow for logs that keep growing. Help → Performance
-shows the numbers on your machine (start-up, keystroke to frame, memory).
+Bigger files (over 64 MB) open in a large-file view: a 1 GB log opens in a
+few milliseconds using about 2 MB of memory, with find (regex), go to line,
+copy, Follow for logs that keep growing, and editing of selected lines.
+Help → Performance shows the numbers on your machine (start-up, keystroke
+to frame, memory).
+
+**Next to VS Code** (same Mac, [measured](docs/vs-vscode.md)):
+
+| | Mojipad | VS Code |
+|---|---|---|
+| Memory, empty | 42 MB | 774 MB |
+| 1 GB log | opens, 46 MB | "not displayed … very large" |
+| Busy after opening a 100 MB log | 0.7 s | 13 s |
+| GBK file | reads right | garbled |
 
 **Reads logs.** Logs (`*.log` over 2 MB, or View → Open in Log View) show
 ERROR / WARN in color; "Matching lines only" with an exclude box and level

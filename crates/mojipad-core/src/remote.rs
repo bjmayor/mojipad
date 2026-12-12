@@ -389,6 +389,12 @@ impl Ssh {
     pub fn follow(&self, t: &Target, from: u64, local: &Path) -> Result<Child, String> {
         let mut c = self.command(t, &format!("tail -c +{} -F -- {} 2>/dev/null", from + 1, quote(&t.path)));
         c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // A group of its own: stopping it stops whatever it started.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0);
+        }
         let mut child = c.spawn().map_err(|e| format!("ssh: {e}"))?;
         let mut out = child.stdout.take().ok_or("ssh: no output")?;
         let mut file = fs::OpenOptions::new().append(true).open(local).map_err(|e| e.to_string())?;
@@ -402,6 +408,16 @@ impl Ssh {
         });
         Ok(child)
     }
+}
+
+/// Stop a child started by `follow`, and what it started.
+pub fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill").args(["-s", "TERM", "--", &format!("-{}", child.id())]).stderr(Stdio::null()).status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[derive(Debug, PartialEq)]
@@ -507,8 +523,7 @@ mod tests {
                 break;
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        stop(&mut child);
         assert!(ok, "{:?}", fs::read_to_string(&local));
         assert!(ssh.stat(&Target { path: "/nope/none".into(), ..t.clone() }).is_err());
 
