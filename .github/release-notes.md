@@ -1,6 +1,11 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### 0.17.1
+
+- Fix: a chapter that opens with a volume heading and then its own (「# 卷一」「## 第一章」) is listed by its own title; copying for a site drops both headings.
+  修复：章节开头先写卷名再写章名（「# 卷一」「## 第一章」）时，侧栏显示章名；复制到连载站时两个标题都会去掉。
+
 ### What's new in 0.17 / 新功能 — writing mode for serial novels
 
 - **Writing mode**: a `novel.toml` in a folder lists the chapters in a sidebar (in file-name order, grouped by volume, with status dots), counts Chinese right (as Word does) in every Markdown file, and logs today's words against a daily goal, with streaks and the pace to a deadline (`.mojipad/novel-stats.json`).
