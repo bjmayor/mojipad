@@ -104,6 +104,8 @@ struct Settings {
     /// Remove AI Tells sends passages of the book's own chapters as style
     /// samples (`None`: not asked yet).
     style_samples: Option<bool>,
+    /// Mark words from the sensitive-word lists (View → Mark Sensitive Words).
+    sensitive: bool,
 }
 
 impl Default for Settings {
@@ -122,6 +124,7 @@ impl Default for Settings {
             terminal_shell: None,
             tells: false,
             style_samples: None,
+            sensitive: false,
         }
     }
 }
@@ -2572,7 +2575,7 @@ impl Render for Workspace {
         }
         self.sync_vim_cursor(cx);
         self.sync_tag_match(cx);
-        self.sync_tells(cx);
+        self.sync_marks(cx);
         let focus = self.render_focus(window, cx);
         self.sync_compare_scroll(cx);
         self.ensure_csv(window, cx);
@@ -2765,6 +2768,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &AiSummarize, w, cx| this.ai_start(mojipad_core::ai::Task::Summarize, String::new(), w, cx)))
             .on_action(cx.listener(|this, _: &AiHumanize, w, cx| this.ai_start(mojipad_core::ai::Task::Humanize, String::new(), w, cx)))
             .on_action(cx.listener(|this, _: &ToggleAiTells, w, cx| this.toggle_tells(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleSensitive, w, cx| this.toggle_sensitive(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleStyleSamples, w, cx| this.toggle_style_samples(w, cx)))
             .on_action(cx.listener(|this, _: &AiCommitMessage, w, cx| this.scm_ai_message(w, cx)))
             .on_action(cx.listener(|this, _: &AiSettings, w, cx| this.open_ai_settings(w, cx)))

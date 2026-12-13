@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::{
@@ -26,6 +27,7 @@ use mojipad_core::novel::{
     self, Chapter, Counts, Format, Project, Rule, Stats,
     project::status_stage,
     stats::{minute_now, today},
+    sensitive::{self, Hit, List, Matcher},
     tells::{self, Kind as TellKind, Style, Tell},
 };
 
@@ -56,6 +58,14 @@ pub(super) struct Novel {
     stats_task: Option<Task<()>>,
     snapshot_task: Option<Task<()>>,
     pub focus: Option<Focus>,
+    /// The book's word lists by name, and those that couldn't be read.
+    lists: HashMap<String, Arc<List>>,
+    list_errors: Vec<String>,
+    /// A matcher per set of lists (chapters of one site share one).
+    matchers: RefCell<HashMap<Vec<String>, Rc<Matcher>>>,
+    /// Bumped when what's marked changes (a check turned on or off, the
+    /// lists changed): the underlines are redone.
+    marks_gen: u64,
 }
 
 /// Focus mode.
@@ -70,6 +80,8 @@ pub(super) struct Focus {
 
 /// (version, length, AI tells)
 type TellCache = (u64, usize, Rc<Vec<Tell>>);
+/// (version, length, sensitive words)
+type WordCache = (u64, usize, Rc<Vec<Hit>>);
 
 /// A document's counts, kept until it changes.
 #[derive(Default)]
@@ -79,8 +91,10 @@ pub(super) struct CountCache {
     /// (version, selection start, end, counts)
     sel: Cell<Option<(u64, usize, usize, Counts)>>,
     tells: RefCell<Option<TellCache>>,
-    /// The version the editor's AI-tell underlines are for.
-    marked: Cell<Option<u64>>,
+    /// (version, length, sensitive words)
+    sensitive: RefCell<Option<WordCache>>,
+    /// The (version, marks generation) the editor's underlines are for.
+    marked: Cell<Option<(u64, u64)>>,
     /// The underlines (the editor draws diagnostics only with a syntax
     /// highlighter; these show in Markdown and plain text too). The
     /// diagnostics stay for their hover text.
@@ -127,6 +141,16 @@ fn tell_message(t: &Tell) -> String {
         }
     };
     format!("{why}{}", tr("（右键 → AI → 去 AI 味）", " (right-click → AI → Remove AI Tells)"))
+}
+
+/// Why a word is flagged, for its underline.
+fn word_message(h: &Hit) -> String {
+    let list = if h.list == sensitive::BUILTIN_KEY { tr("内置基础词表", "the built-in list").to_string() } else { h.list.clone() };
+    let mut s = if is_zh() { format!("敏感词「{}」（{list}）", h.word) } else { format!("Sensitive word \u{201c}{}\u{201d} ({list})", h.word) };
+    if let Some(x) = &h.suggest {
+        s.push_str(&format!("{}{x}", tr("：", ": ")));
+    }
+    s
 }
 
 /// "12 处" / "12".
@@ -236,13 +260,24 @@ impl Workspace {
             return;
         }
         self.novel.scanning = true;
-        let task = cx.background_executor().spawn(async move { p.chapter_paths(&root).map(|paths| paths.iter().map(|c| Chapter::read_checked(c, &p.style)).collect::<Vec<_>>()) });
+        let task = cx.background_executor().spawn(async move { novel::scan(&root, &p) });
         cx.spawn(async move |this, cx| {
             let found = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.novel.scanning = false;
                 match found {
-                    Ok(ch) => this.novel.chapters = ch,
+                    Ok(scan) => {
+                        this.novel.chapters = scan.chapters;
+                        this.novel.list_errors = scan.list_errors;
+                        if this.novel.lists != scan.lists {
+                            this.novel.lists = scan.lists;
+                            this.novel.matchers.borrow_mut().clear();
+                            this.novel.marks_gen += 1;
+                            for d in &this.docs {
+                                d.counts.sensitive.take();
+                            }
+                        }
+                    }
                     Err(e) => this.novel.error = Some(e),
                 }
                 this.novel_observe(cx);
@@ -422,6 +457,11 @@ impl Workspace {
         {
             tip.push_str(&format!("\n{}", tells_label(t.len(), total)));
         }
+        if self.settings.sensitive
+            && let Some(h) = self.doc_sensitive(d, cx)
+        {
+            tip.push_str(&if is_zh() { format!("\n敏感词 {} 处", h.len()) } else { format!("\nSensitive words: {}", h.len()) });
+        }
         tip.push_str(tr("\n各平台的计数口径以作者后台为准。", "\nEach site counts its own way; its dashboard has the final word."));
         Some(
             Button::new("word-count")
@@ -473,15 +513,63 @@ impl Workspace {
         }
     }
 
-    /// Keep the underlines in step with the text (the editor drops them on
-    /// every edit). Not in files a language server reports on.
-    pub(super) fn sync_tells(&mut self, cx: &mut Context<Self>) {
-        let on = self.settings.tells;
+    /// The words of the lists a document is checked against (cached until
+    /// it changes): the book's and its sites' inside a book, the built-in
+    /// list elsewhere.
+    pub(super) fn doc_sensitive(&self, d: &Doc, cx: &App) -> Option<Rc<Vec<Hit>>> {
+        if !counts_words(d) {
+            return None;
+        }
+        let ed = d.editor.read(cx);
+        let len = ed.text().len();
+        if len > MAX_TELLS_BYTES {
+            return None;
+        }
+        if let Some((v, l, h)) = &*d.counts.sensitive.borrow()
+            && *v == d.version
+            && *l == len
+        {
+            return Some(h.clone());
+        }
+        let text = ed.text().to_string();
+        let hits = match (&self.novel.project, &self.novel.root, d.path.as_deref()) {
+            // A word list is all words.
+            (Some(p), Some(root), Some(path)) if p.sensitive_lists().iter().any(|l| root.join(l) == path) => Vec::new(),
+            (Some(p), Some(root), Some(path)) if path.starts_with(root) => self.matcher(p.sensitive_lists_for(root, path)).check(&text),
+            _ => Matcher::builtin().check(&text),
+        };
+        let hits = Rc::new(hits);
+        *d.counts.sensitive.borrow_mut() = Some((d.version, len, hits.clone()));
+        Some(hits)
+    }
+
+    fn matcher(&self, names: Vec<String>) -> Rc<Matcher> {
+        if let Some(m) = self.novel.matchers.borrow().get(&names) {
+            return m.clone();
+        }
+        let m = Rc::new(Matcher::new(&names.iter().filter_map(|n| self.novel.lists.get(n).cloned()).collect::<Vec<_>>()));
+        self.novel.matchers.borrow_mut().insert(names, m.clone());
+        m
+    }
+
+    /// A chapter's sensitive words: from its tab while it has unsaved changes.
+    fn chapter_sensitive(&self, c: &Chapter, cx: &App) -> Option<usize> {
+        match self.docs.iter().find(|d| d.path.as_ref() == Some(&c.path)) {
+            Some(d) if d.dirty => self.doc_sensitive(d, cx).map(|h| h.len()).or(c.sensitive),
+            _ => c.sensitive,
+        }
+    }
+
+    /// Keep the marks (AI tells, sensitive words) in step with the text (the
+    /// editor drops diagnostics on every edit). Not in files a language
+    /// server reports on.
+    pub(super) fn sync_marks(&mut self, cx: &mut Context<Self>) {
+        let (tells_on, words_on, generation) = (self.settings.tells, self.settings.sensitive, self.novel.marks_gen);
         for ix in 0..self.docs.len() {
             let d = &self.docs[ix];
             let marked = d.counts.marked.get();
             let served = d.lsp.lock().ok().is_some_and(|l| l.client.is_some());
-            if !(on && !served && counts_words(d)) {
+            if !((tells_on || words_on) && !served && counts_words(d)) {
                 if marked.is_some() {
                     d.counts.marked.set(None);
                     if let Some(u) = d.counts.underlines.borrow().as_ref() {
@@ -497,17 +585,35 @@ impl Workspace {
                 }
                 continue;
             }
-            if marked == Some(d.version) {
+            if marked == Some((d.version, generation)) {
                 continue;
             }
-            let Some(list) = self.doc_tells(d, cx) else { continue };
-            d.counts.marked.set(Some(d.version));
-            let line = HighlightStyle {
-                underline: Some(UnderlineStyle { color: Some(cx.theme().warning.opacity(0.85)), thickness: px(1.), wavy: true }),
-                background_color: Some(cx.theme().warning.opacity(0.12)),
+            let tells = if tells_on { self.doc_tells(d, cx) } else { None };
+            let words = if words_on { self.doc_sensitive(d, cx) } else { None };
+            d.counts.marked.set(Some((d.version, generation)));
+            // Drawn as decorations: the editor paints diagnostics only with a
+            // syntax highlighter; the diagnostics stay for their hover text.
+            let mark = |c: Hsla| HighlightStyle {
+                underline: Some(UnderlineStyle { color: Some(c.opacity(0.85)), thickness: px(1.), wavy: true }),
+                background_color: Some(c.opacity(0.13)),
                 ..Default::default()
             };
-            let decos: Vec<TextDecoration> = list.iter().map(|t| TextDecoration::new(t.range.clone(), line)).collect();
+            let (tell_style, word_style) = (mark(cx.theme().warning), mark(cx.theme().danger));
+            let mut decos: Vec<TextDecoration> = Vec::new();
+            let mut diags: Vec<lsp_types::Diagnostic> = Vec::new();
+            let text = d.editor.read(cx).text().clone();
+            let diag = |r: &std::ops::Range<usize>, severity, source: &str, message: String| {
+                let (a, b) = (text.offset_to_position(r.start), text.offset_to_position(r.end));
+                lsp_types::Diagnostic { range: lsp_types::Range::new(a, b), severity: Some(severity), source: Some(source.to_string()), message, ..Default::default() }
+            };
+            for t in tells.iter().flat_map(|l| l.iter()) {
+                decos.push(TextDecoration::new(t.range.clone(), tell_style));
+                diags.push(diag(&t.range, lsp_types::DiagnosticSeverity::HINT, tr("AI 腔", "AI tell"), tell_message(t)));
+            }
+            for h in words.iter().flat_map(|l| l.iter()) {
+                decos.push(TextDecoration::new(h.range.clone(), word_style));
+                diags.push(diag(&h.range, lsp_types::DiagnosticSeverity::WARNING, tr("敏感词", "Sensitive word"), word_message(h)));
+            }
             let have = d.counts.underlines.borrow().is_some();
             if have {
                 if let Some(u) = d.counts.underlines.borrow().as_ref() {
@@ -517,20 +623,11 @@ impl Workspace {
                 let u = d.editor.update(cx, |e, cx| e.create_decorations_collection(decos, cx));
                 *d.counts.underlines.borrow_mut() = Some(u);
             }
-            let source = tr("AI 腔", "AI tell");
             d.editor.update(cx, |e, cx| {
-                let text = e.text().clone();
                 if let Some(set) = e.diagnostics_mut() {
                     set.reset(&text);
-                    for t in list.iter() {
-                        let range = text.offset_to_position(t.range.start)..text.offset_to_position(t.range.end);
-                        set.push(lsp_types::Diagnostic {
-                            range: lsp_types::Range::new(range.start, range.end),
-                            severity: Some(lsp_types::DiagnosticSeverity::HINT),
-                            source: Some(source.to_string()),
-                            message: tell_message(t),
-                            ..Default::default()
-                        });
+                    for x in diags {
+                        set.push(x);
                     }
                 }
                 cx.notify();
@@ -538,14 +635,60 @@ impl Workspace {
         }
     }
 
+    /// View → Mark Sensitive Words.
+    pub(super) fn toggle_sensitive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.sensitive = !self.settings.sensitive;
+        self.novel.marks_gen += 1;
+        self.schedule_persist(cx);
+        let msg = if !self.settings.sensitive {
+            tr("不再标出敏感词。", "Sensitive words are no longer marked.")
+        } else if self.novel.project.is_some() {
+            tr(
+                "已标出敏感词（红色）：按 novel.toml 里 [sensitive] 和各平台 [[export]] 的词表，加上内置基础词表。各家平台都不公开词表，以平台审核为准。",
+                "Sensitive words are marked (red): from the lists in novel.toml ([sensitive] and each [[export]]) and the built-in list. Sites don't publish theirs; their review has the final word.",
+            )
+        } else {
+            tr(
+                "已标出敏感词（红色），用的是内置基础词表（色情、赌博、毒品等，不含时政）。在书里可以用自己的词表，见文档。",
+                "Sensitive words are marked (red) from the built-in list (sex, gambling, drugs …; no politics). A book can use its own lists; see the docs.",
+            )
+        };
+        window.push_notification(Notification::info(msg), cx);
+        cx.notify();
+    }
+
+    /// Put a copy of the built-in list in the book, to edit.
+    fn copy_builtin_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.novel.root.clone() else { return };
+        let rel = tr("敏感词/基础词表.txt", "sensitive/base.txt");
+        let path = root.join(rel);
+        if !path.exists() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Err(e) = std::fs::write(&path, sensitive::BUILTIN) {
+                return self.notify_error(format!("{}{e}", tr("没能写入：", "Couldn't write it: ")), window, cx);
+            }
+            self.refresh_tree(cx);
+        }
+        self.open_path(path, window, cx);
+        let msg = if is_zh() {
+            format!("内置词表在 {rel}，可以随意改。要让 Mojipad 用它代替内置的那份，在 novel.toml 里写：\n[sensitive]\nlists = [\"{rel}\"]\nbuiltin = false")
+        } else {
+            format!("The built-in list is in {rel}; edit it as you like. To use it instead of the built-in one, put in novel.toml:\n[sensitive]\nlists = [\"{rel}\"]\nbuiltin = false")
+        };
+        window.push_notification(Notification::info(msg), cx);
+    }
+
     /// View → Mark AI Tells.
     pub(super) fn toggle_tells(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.tells = !self.settings.tells;
+        self.novel.marks_gen += 1;
         self.schedule_persist(cx);
         let msg = if self.settings.tells {
             tr(
-                "已标出 AI 腔：波浪线下是 AI 写作里常见的套话和句式，鼠标停上去看原因。这只是提醒，人也会这样写；书里可以在 novel.toml 的 [style] 里增减。",
-                "AI tells are marked: the wavy lines are phrases and patterns common in AI prose; hover for why. Only a hint (people write these too); a book can tune the list under [style] in novel.toml.",
+                "已标出 AI 腔（淡黄）：AI 写作里常见的套话和句式，鼠标停上去看原因。这只是提醒，人也会这样写；书里可以在 novel.toml 的 [style] 里增减。",
+                "AI tells are marked (yellow): phrases and patterns common in AI prose; hover for why. Only a hint (people write these too); a book can tune the list under [style] in novel.toml.",
             )
         } else {
             tr("不再标出 AI 腔。", "AI tells are no longer marked.")
@@ -656,7 +799,14 @@ impl Workspace {
         if is_zh() { format!("AI 腔 {a} → {b} 处") } else { format!("AI tells {a} → {b}") }
     }
 
-    /// The active document's tells as their underlines say (tests).
+    pub fn set_sensitive(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.sensitive = on;
+        self.novel.marks_gen += 1;
+        cx.notify();
+    }
+
+    /// The active document's marks (AI tells, sensitive words) as its
+    /// underlines say (tests).
     pub fn tell_marks(&self, cx: &App) -> Vec<String> {
         let Some(d) = self.docs.get(self.active) else { return Vec::new() };
         let ed = d.editor.read(cx);
@@ -667,6 +817,7 @@ impl Workspace {
     pub fn set_tells(&mut self, on: bool, samples: Option<bool>, cx: &mut Context<Self>) {
         self.settings.tells = on;
         self.settings.style_samples = samples;
+        self.novel.marks_gen += 1;
         cx.notify();
     }
 
@@ -709,7 +860,8 @@ impl Workspace {
         }
     }
 
-    /// File → Export Book: every `[[export]]` into `dist/`.
+    /// File → Export Book: every `[[export]]` into `dist/`, after checking
+    /// each site's chapters against its word lists.
     pub(super) fn export_book(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(root), Some(p)) = (self.novel.root.clone(), self.novel.project.clone()) else {
             let msg = match &self.novel.error {
@@ -719,8 +871,77 @@ impl Workspace {
             self.notify_error(msg, window, cx);
             return;
         };
-        let open: HashMap<PathBuf, String> =
-            self.docs.iter().filter(|d| d.dirty).filter_map(|d| Some((d.path.clone()?, d.editor.read(cx).text().to_string()))).collect();
+        let open = self.unsaved_texts(cx);
+        let lists = self.novel.lists.clone();
+        let task = cx.background_executor().spawn(async move { novel::export_check(&root, &p, &open, &lists) });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match found {
+                Ok(hits) if !hits.is_empty() => this.confirm_export(hits, window, cx),
+                Ok(_) => this.export_book_now(window, cx),
+                Err(e) => this.notify_error(format!("{}{e}", tr("导出失败：", "Export failed: ")), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn unsaved_texts(&self, cx: &App) -> HashMap<PathBuf, String> {
+        self.docs.iter().filter(|d| d.dirty).filter_map(|d| Some((d.path.clone()?, d.editor.read(cx).text().to_string()))).collect()
+    }
+
+    /// Words were found: say where, and export only if asked to.
+    fn confirm_export(&mut self, hits: Vec<novel::ExportHit>, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.novel.root.clone().unwrap_or_default();
+        let title = |path: &Path| {
+            self.novel.chapters.iter().find(|c| c.path == path).map(|c| c.title.clone()).unwrap_or_else(|| path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/"))
+        };
+        const SHOWN: usize = 12;
+        let mut lines: Vec<String> = hits
+            .iter()
+            .take(SHOWN)
+            .map(|h| {
+                let list = if h.hit.list == sensitive::BUILTIN_KEY { tr("内置基础词表", "built-in list").to_string() } else { h.hit.list.clone() };
+                format!("{} · {} · 「{}」（{list}）", h.target, title(&h.path), h.hit.word)
+            })
+            .collect();
+        if hits.len() > SHOWN {
+            lines.push(if is_zh() { format!("……还有 {} 处", hits.len() - SHOWN) } else { format!("… and {} more", hits.len() - SHOWN) });
+        }
+        let first = hits[0].path.clone();
+        let n = hits.len();
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (v1, v2, first) = (view.clone(), view.clone(), first.clone());
+            let msg = if is_zh() { format!("按各平台的词表，要导出的章节里有 {n} 处敏感词：") } else { format!("By each site's word lists, the chapters to export have {n} sensitive words:") };
+            dialog
+                .title(tr("导出前检查", "Before Exporting"))
+                .child(v_flex().gap_2().child(msg).child(div().text_sm().children(lines.iter().map(|l| div().child(l.clone())))))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(Button::new("export-review").label(tr("去看看", "Review")).on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            v1.update(cx, |w, cx| {
+                                if !w.settings.sensitive {
+                                    w.toggle_sensitive(window, cx);
+                                }
+                                w.open_path(first.clone(), window, cx);
+                            });
+                        }))
+                        .child(Button::new("export-anyway").primary().label(tr("仍然导出", "Export Anyway")).on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            v2.update(cx, |w, cx| w.export_book_now(window, cx));
+                        })),
+                )
+        });
+    }
+
+    /// Write the exports.
+    fn export_book_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(root), Some(p)) = (self.novel.root.clone(), self.novel.project.clone()) else { return };
+        let open = self.unsaved_texts(cx);
         let r = root.clone();
         let task = cx.background_executor().spawn(async move { novel::export_book(&r, &p, &open) });
         cx.spawn_in(window, async move |this, cx| {
@@ -766,19 +987,21 @@ impl Workspace {
                 .gap_1()
                 .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_sm().font_weight(FontWeight::SEMIBOLD).child(p.title.clone()))
                 .child({
-                    let n: usize = self.novel.chapters.iter().filter_map(|c| self.chapter_tells(c, cx)).sum();
-                    Button::new("novel-tells")
+                    let tells_n: usize = self.novel.chapters.iter().filter_map(|c| self.chapter_tells(c, cx)).sum();
+                    let words_n: usize = self.novel.chapters.iter().filter_map(|c| self.chapter_sensitive(c, cx)).sum();
+                    let on = self.settings.tells || self.settings.sensitive;
+                    let words_label = if is_zh() { format!("敏感词 {words_n} 处") } else { format!("Sensitive words: {words_n}") };
+                    Button::new("novel-check")
                         .ghost()
                         .xsmall()
-                        .selected(self.settings.tells)
-                        .label(tr("AI 腔", "AI Tells"))
-                        .tooltip(format!(
-                            "{}\n{}{}",
-                            if self.settings.tells { tr("正在标出 AI 腔（点一下关掉）", "Marking AI tells (click to stop)") } else { tr("标出 AI 腔：AI 写作里常见的套话和句式", "Mark AI tells: phrases and patterns common in AI prose") },
-                            tr("全书", "The book: "),
-                            tells_label(n, total)
-                        ))
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_tells(window, cx)))
+                        .selected(on)
+                        .label(tr("检查", "Check"))
+                        .tooltip(format!("{}{}\n{}", tr("全书：", "The book: "), tells_label(tells_n, total), words_label))
+                        .dropdown_menu_with_anchor(Anchor::TopRight, {
+                            let view = view.clone();
+                            let (tells, words) = (self.settings.tells, self.settings.sensitive);
+                            move |menu: PopupMenu, window, _| check_menu(menu, tells, words, &view, window)
+                        })
                 })
                 .child(
                     Button::new("novel-export")
@@ -829,6 +1052,10 @@ impl Workspace {
             } else {
                 format!("To finish by {by}: {}{} a day", num(need), unit(rule))
             }));
+        }
+
+        if !self.novel.list_errors.is_empty() {
+            header = header.child(div().text_color(cx.theme().warning).child(format!("{}{}", tr("读不到词表：", "Can't read word lists: "), self.novel.list_errors.join(tr("；", "; ")))));
         }
 
         // The chapters, under their folders (volumes) when there are several.
@@ -898,6 +1125,11 @@ impl Workspace {
                 tip.push_str(&format!("\n{}", tells_label(t, n)));
             }
             let badge = tells_n.filter(|&t| self.settings.tells && t > 0);
+            let words_n = self.chapter_sensitive(c, cx);
+            if let Some(w) = words_n.filter(|&w| w > 0) {
+                tip.push_str(&if is_zh() { format!("\n敏感词 {w} 处") } else { format!("\nSensitive words: {w}") });
+            }
+            let words_badge = words_n.filter(|&w| self.settings.sensitive && w > 0);
             let path = c.path.clone();
             let (p1, has_notes) = (c.path.clone(), c.front.get("note_before").is_some() || c.front.get("note_after").is_some());
             list = list.child(
@@ -913,6 +1145,9 @@ impl Workspace {
                     .hover(|s| s.bg(hover))
                     .child(div().flex_none().size(px(7.)).rounded_full().bg(dot))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(c.title.clone()))
+                    .when_some(words_badge, |d, w| {
+                        d.child(div().flex_none().px_1().rounded(px(3.)).text_xs().text_color(cx.theme().danger).bg(cx.theme().danger.opacity(0.12)).child(format!("{}{w}", tr("敏 ", "S "))))
+                    })
                     .when_some(badge, |d, t| {
                         d.child(div().flex_none().px_1().rounded(px(3.)).text_xs().text_color(cx.theme().warning).bg(cx.theme().warning.opacity(0.12)).child(format!("AI {t}")))
                     })
@@ -1144,6 +1379,14 @@ fn export_menu(menu: PopupMenu, view: &Entity<Workspace>, window: &mut Window) -
     menu.separator().item(
         PopupMenuItem::new(tr("导出全书到 dist/", "Export Book to dist/")).on_click(window.listener_for(view, |this, _, window, cx| this.export_book(window, cx))),
     )
+}
+
+/// The Chapters sidebar's Check menu.
+fn check_menu(menu: PopupMenu, tells: bool, words: bool, view: &Entity<Workspace>, window: &mut Window) -> PopupMenu {
+    menu.item(PopupMenuItem::new(tr("标出 AI 腔", "Mark AI Tells")).checked(tells).on_click(window.listener_for(view, |this, _, window, cx| this.toggle_tells(window, cx))))
+        .item(PopupMenuItem::new(tr("标出敏感词", "Mark Sensitive Words")).checked(words).on_click(window.listener_for(view, |this, _, window, cx| this.toggle_sensitive(window, cx))))
+        .separator()
+        .item(PopupMenuItem::new(tr("把内置敏感词表复制到书里…", "Copy the Built-in Word List into the Book…")).on_click(window.listener_for(view, |this, _, window, cx| this.copy_builtin_list(window, cx))))
 }
 
 fn copy_labels() -> [(Format, &'static str); 3] {

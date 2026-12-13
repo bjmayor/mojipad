@@ -31,6 +31,23 @@ pub struct Project {
     pub export: Vec<ExportTarget>,
     /// Tuning the AI-tell check.
     pub style: super::tells::Style,
+    /// Word lists for the whole book.
+    pub sensitive: Sensitive,
+}
+
+/// `[sensitive]`: the book's word lists (files relative to the root).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Sensitive {
+    pub lists: Vec<String>,
+    /// Also the built-in list (sex, gambling, drugs …; no politics).
+    pub builtin: bool,
+}
+
+impl Default for Sensitive {
+    fn default() -> Self {
+        Sensitive { lists: Vec::new(), builtin: true }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -54,6 +71,9 @@ pub struct ExportTarget {
     #[serde(default)]
     pub source: Option<String>,
     pub format: Format,
+    /// Word lists only this site needs.
+    #[serde(default)]
+    pub sensitive: Vec<String>,
 }
 
 /// One glob or a list of them.
@@ -189,6 +209,41 @@ impl Project {
         self.export.iter().find(|e| e.source.as_deref().is_some_and(|s| glob_set(&[s]).is_ok_and(|g| g.is_match(&rel))))
     }
 
+    /// Every word list named: the book's, the built-in one, each site's.
+    pub fn sensitive_lists(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.sensitive.builtin {
+            out.push(super::sensitive::BUILTIN_KEY.to_string());
+        }
+        out.extend(self.sensitive.lists.iter().cloned());
+        for e in &self.export {
+            out.extend(e.sensitive.iter().cloned());
+        }
+        out.dedup();
+        out
+    }
+
+    /// The word lists a chapter is checked against: the book's, and those of
+    /// each site that takes it.
+    pub fn sensitive_lists_for(&self, root: &Path, path: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.sensitive.builtin {
+            out.push(super::sensitive::BUILTIN_KEY.to_string());
+        }
+        out.extend(self.sensitive.lists.iter().cloned());
+        let rel = path.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        for e in &self.export {
+            let takes = match &e.source {
+                None => true,
+                Some(s) => glob_set(&[s]).is_ok_and(|g| g.is_match(&rel)),
+            };
+            if takes {
+                out.extend(e.sensitive.iter().filter(|l| !out.contains(l)).cloned().collect::<Vec<_>>());
+            }
+        }
+        out
+    }
+
     /// Words a day still needed to make the deadline (`total` words by
     /// `deadline`), counting today.
     pub fn needed_per_day(&self, written: usize, today: jiff::civil::Date) -> Option<usize> {
@@ -249,6 +304,8 @@ pub struct Chapter {
     pub counts: Counts,
     /// AI tells found (see [`super::tells`]), when checked.
     pub tells: Option<usize>,
+    /// Sensitive words found (see [`super::sensitive`]), when checked.
+    pub sensitive: Option<usize>,
 }
 
 impl Chapter {
@@ -257,11 +314,12 @@ impl Chapter {
         Self::from_text(path, &text)
     }
 
-    /// Read, and check for AI tells.
-    pub fn read_checked(path: &Path, style: &super::tells::Style) -> Chapter {
+    /// Read, and check for AI tells and the words of `words`.
+    pub fn read_checked(path: &Path, style: &super::tells::Style, words: &super::sensitive::Matcher) -> Chapter {
         let text = crate::file::load(path, None).map(|l| l.decoded.text).unwrap_or_default();
         let mut c = Self::from_text(path, &text);
         c.tells = Some(super::tells::check(&text, style).len());
+        c.sensitive = Some(words.check(&text).len());
         c
     }
 
@@ -273,7 +331,7 @@ impl Chapter {
             .map(str::to_string)
             .or_else(|| first_heading(body))
             .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-        Chapter { path: path.to_path_buf(), title, counts: count::count_markdown(text), front, tells: None }
+        Chapter { path: path.to_path_buf(), title, counts: count::count_markdown(text), front, tells: None, sensitive: None }
     }
 
     pub fn status(&self) -> Option<&str> {

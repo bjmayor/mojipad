@@ -4726,6 +4726,7 @@ dependencies = [
 name = "mojipad-core"
 version = "0.16.1"
 dependencies = [
+ "aho-corasick",
  "alacritty_terminal",
  "base64 0.22.1",
  "chardetng",

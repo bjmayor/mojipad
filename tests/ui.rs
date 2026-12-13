@@ -3032,3 +3032,57 @@ async fn ai_tells_are_marked_and_removed_with_style_samples(cx: &mut TestAppCont
         assert_eq!(w.tabs(cx)[w.active_index()].text, "---\nstatus: 草稿\n---\n她笑了。");
     });
 }
+
+#[gpui_kit::test]
+async fn sensitive_words_per_site_and_before_export(cx: &mut TestAppContext) {
+    let base = scratch("sensitive");
+    let book = base.join("book");
+    let files = [
+        ("novel.toml", "title = \"灯\"\n[sensitive]\nlists = [\"词表/通用.txt\"]\n[[export]]\nname = \"晋江\"\nsource = \"zh-CN/**/*.md\"\nformat = \"txt\"\nsensitive = [\"词表/晋江.txt\"]\n"),
+        ("zh-CN/01.md", "他走进赌场。网吧里很吵。\n"),
+        ("词表/晋江.txt", "网吧 => 网咖\n"),
+        ("词表/通用.txt", "# 自己的词\n"),
+    ];
+    for (rel, text) in files {
+        let p = book.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    let (h, view) = open(cx, &base.join("data"), vec![book.clone()]).await;
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).chapters(cx).len()) == 1));
+    let marks = |cx: &mut TestAppContext| {
+        cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.update(|cx| view.read(cx).tell_marks(cx))
+    };
+
+    // The built-in list and the site's own.
+    cx.update(|cx| view.update(cx, |w, cx| w.set_sensitive(true, cx)));
+    let ch = book.join("zh-CN/01.md");
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(ch.clone(), window, cx))).unwrap();
+    assert_eq!(marks(cx), ["赌场", "网吧"]);
+    // A word list isn't checked against itself.
+    let list = book.join("词表/晋江.txt");
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(list.clone(), window, cx))).unwrap();
+    assert!(marks(cx).is_empty());
+
+    // Export Book stops to say where; nothing is written until asked.
+    cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(mojipad::actions::ExportBook), cx)).unwrap();
+    cx.run_until_parked();
+    assert!(!book.join("dist").exists());
+    cx.update_window(h, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("export-anyway", cx);
+    })
+    .unwrap();
+    assert!(wait_for(cx, |_| book.join("dist/晋江.txt").exists()));
+
+    // Changing a list (saved in Mojipad) changes what's marked.
+    cx.update_window(h, |_, window, cx| {
+        window.press("secondary-a", cx);
+        window.input("吵\n", cx);
+        window.press("secondary-s", cx);
+    })
+    .unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(ch.clone(), window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| marks(cx) == ["赌场", "吵"]));
+}
