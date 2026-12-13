@@ -86,7 +86,9 @@ sidebar lists chapters with their counts, today's words against a daily goal,
 and counts Chinese right (one per character, as Word does). Copy a chapter as
 Bahamut BBCode, Royal Road HTML or indented plain text, or export the whole
 book. Focus mode leaves only the text, with typewriter scrolling and the other
-paragraphs faded. Plain Markdown files, git-friendly. See
+paragraphs faded. AI tells (stock phrases and patterns of machine prose) are
+marked, and Remove AI Tells rewrites in your own voice; sensitive words are
+checked against your lists for each site. Plain Markdown files, git-friendly. See
 [writing mode](docs/novel-mode.md) (in Chinese).
 
 **Trustworthy.** No telemetry, no account. Nothing goes online unless you

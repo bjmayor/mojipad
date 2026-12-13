@@ -1,6 +1,23 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### What's new in 0.17 / 新功能 — writing mode for serial novels
+
+- **Writing mode**: a `novel.toml` in a folder lists the chapters in a sidebar (in file-name order, grouped by volume, with status dots), counts Chinese right (as Word does) in every Markdown file, and logs today's words against a daily goal, with streaks and the pace to a deadline (`.mojipad/novel-stats.json`).
+  写作模式：文件夹里放 `novel.toml`，侧栏按顺序列出章节（按卷分组、带状态色点）；所有 Markdown 的字数按汉字算对（和 Word 一致）；记录今天写了多少、每日目标、连续天数和截止日前每天要写多少。
+- **Copy for serial sites**: a chapter as Bahamut BBCode, Royal Road HTML or indented plain text; Export Book writes each site's chapters and a merged book into `dist/`.
+  一键复制成巴哈姆特 BBCode、Royal Road HTML 或段首缩进的纯文本；「导出全书」按平台写进 `dist/`，每章一个文件加一个合稿。
+- **Focus mode** (⇧⌘↩): only the text, centered in a serif, typewriter scrolling, the other paragraphs faded.
+  专注写作（⇧⌘↩）：只留正文，居中宋体，打字机滚动，其他段落变淡。
+- **AI tells (AI 腔)**: stock phrases and patterns of machine prose (嘴角勾起一抹, 不是……而是……, delve …) marked locally, no network; **Remove AI Tells** sends what was found — and, if you agree, a passage of your own chapters as a style sample — and shows "12 → 3" before you replace.
+  AI 腔：本地标出 AI 写作常见的套话和句式，不联网；「去 AI 味」把查出的问题逐条交给 AI，经你同意还会附上自己章节的一段做文风样本，替换前显示「AI 腔 12 → 3 处」。
+- **Sensitive words**: your own lists for the whole book or per site (晋江's list isn't Bahamut's), a small built-in list with no politics, and a check before Export Book. Found, never replaced.
+  敏感词：全书或按平台用你自己的词表，内置一份不涉时政的基础词表，「导出全书」前先检查。只找出来，不自动替换。
+- Hourly snapshots while writing, and one before AI replaces text. Markdown tabs keep the last view chosen (preview stays preview from one chapter to the next).
+  写作时每小时自动快照，AI 替换前也拍一次。Markdown 标签沿用上次选的视图（读下一章还是预览）。
+- See [writing mode](https://github.com/bjmayor/mojipad/blob/main/docs/novel-mode.md).
+  详见[写作模式](https://github.com/bjmayor/mojipad/blob/main/docs/novel-mode.md)。
+
 ### 0.16.1
 
 - Fix: the large-file view's Open in Editor stays in reach (Replace All and Edit Selected Lines moved to the second row).
