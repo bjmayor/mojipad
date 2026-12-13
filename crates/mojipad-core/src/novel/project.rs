@@ -329,7 +329,7 @@ impl Chapter {
         let title = front
             .get("title")
             .map(str::to_string)
-            .or_else(|| first_heading(body))
+            .or_else(|| title_heading(body))
             .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
         Chapter { path: path.to_path_buf(), title, counts: count::count_markdown(text), front, tells: None, sensitive: None }
     }
@@ -341,10 +341,28 @@ impl Chapter {
 
 /// The first ATX heading's text.
 pub fn first_heading(body: &str) -> Option<String> {
-    body.lines().map(str::trim).find_map(|l| {
-        let h = l.chars().take_while(|&c| c == '#').count();
-        ((1..=6).contains(&h) && l[h..].starts_with(' ')).then(|| l[h..].trim().trim_end_matches('#').trim().to_string())
-    })
+    body.lines().find_map(heading)
+}
+
+/// The chapter's title: the heading right above its text, so a volume's
+/// heading before the first chapter's ("# 卷一" then "## 第一章") isn't it.
+pub fn title_heading(body: &str) -> Option<String> {
+    let mut last = None;
+    for l in body.lines() {
+        match heading(l) {
+            Some(h) => last = Some(h),
+            None if l.trim().is_empty() => {}
+            None => break,
+        }
+    }
+    last.or_else(|| first_heading(body))
+}
+
+/// An ATX heading's text.
+fn heading(line: &str) -> Option<String> {
+    let l = line.trim();
+    let h = l.chars().take_while(|&c| c == '#').count();
+    ((1..=6).contains(&h) && l[h..].starts_with(' ')).then(|| l[h..].trim().trim_end_matches('#').trim().to_string())
 }
 
 /// How far along a chapter's status says it is: 0 draft, 1 revising,
@@ -455,6 +473,8 @@ format = "rr-html"
         assert_eq!(status_stage("定稿"), Some(2));
         assert_eq!(c.counts.han, 3 + 5);
         assert_eq!(Chapter::from_text(Path::new("01.md"), "# 第一章 山\n").title, "第一章 山");
+        // A volume's heading above the first chapter's isn't the title.
+        assert_eq!(Chapter::from_text(Path::new("ch01.md"), "# 卷一　一盏灯\n\n## 第一章　湖底的灯\n\n正文。\n## 小节\n").title, "第一章　湖底的灯");
         assert_eq!(Chapter::from_text(Path::new("dir/01-开篇.md"), "正文").title, "01-开篇");
     }
 

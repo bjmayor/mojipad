@@ -76,13 +76,14 @@ pub fn author_notes(md: &str) -> (Option<String>, Option<String>) {
     (f.get("note_before").map(str::to_string), f.get("note_after").map(str::to_string))
 }
 
-/// The text without a heading on its first line.
+/// The text without the headings at its top (the chapter's title, and a
+/// volume's above it): sites have a title box.
 fn drop_title(body: &str) -> &str {
-    let trimmed = body.trim_start();
-    if trimmed.starts_with('#') && super::project::first_heading(trimmed.lines().next().unwrap_or("")).is_some() {
-        return trimmed.split_once('\n').map_or("", |(_, rest)| rest);
+    let mut rest = body.trim_start();
+    while rest.starts_with('#') && super::project::first_heading(rest.lines().next().unwrap_or("")).is_some() {
+        rest = rest.split_once('\n').map_or("", |(_, r)| r).trim_start();
     }
-    body
+    if rest.len() == body.trim_start().len() { body } else { rest }
 }
 
 fn render(md: &str, fmt: Format) -> String {
@@ -284,6 +285,12 @@ mod tests {
             chapter(MD, Format::Bbcode),
             "他推开门，[b]看见[/b]\n\n[b]一盏灯[/b]。\n\n她说：[i]走吧[/i]。\n\n◇ ◇ ◇\n\n[quote]灯下有字。[/quote]\n\n去[url=https://example.com/?a=1&b=2]官网[/url]看看 [s]不[/s]。\n"
         );
+    }
+
+    #[test]
+    fn volume_and_chapter_headings_both_go_to_the_title_box() {
+        assert_eq!(chapter("# 卷一　一盏灯\n\n## 第一章　湖底的灯\n\n正文。\n", Format::Bbcode), "正文。\n");
+        assert_eq!(chapter("# 卷一\n\n## 第一章\n\n正文。\n", Format::Text), "卷一\n\n第一章\n\n\u{3000}\u{3000}正文。\n", "plain text keeps them");
     }
 
     #[test]
