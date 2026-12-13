@@ -1265,17 +1265,20 @@ pub enum Task {
     /// The user's own instruction.
     Custom,
     CommitMessage,
+    /// Rewrite fiction without AI tells; the instruction carries what the
+    /// rules found and the author's style samples ([`humanize_context`]).
+    Humanize,
 }
 
 impl Task {
     /// The reply replaces the text.
     pub fn edits(self) -> bool {
-        matches!(self, Task::Polish | Task::Fix | Task::Shorten | Task::Translate)
+        matches!(self, Task::Polish | Task::Fix | Task::Shorten | Task::Translate | Task::Humanize)
     }
 
     /// Little thinking needed.
     pub fn quick(self) -> bool {
-        !matches!(self, Task::Explain | Task::Custom)
+        !matches!(self, Task::Explain | Task::Custom | Task::Humanize)
     }
 }
 
@@ -1300,6 +1303,36 @@ fn is_wide(c: char) -> bool {
 const EDIT_RULES: &str = "You edit text inside a plain-text editor. The text is between <text> and </text>. \
 Reply with the result only: no preamble, no notes, no <text> tags, no quotes, and no code fence unless the text has one. \
 Keep the formatting (line breaks, indentation, Markdown, code) and leave code, names, URLs and numbers as they are.";
+
+const HUMANIZE: &str = "The text is part of a work of fiction. Revise it so it no longer reads like machine-written prose. \
+Fix the problems listed (found by rules; each is a phrase or pattern readers associate with AI writing) and others of the same kinds: \
+stock phrases and clichéd body language (glints in eyes, curling lips, deep breaths, hearts skipping), \"not X but Y\" constructions, \
+runs of parallel clauses, paragraphs that end by summing themselves up or stating a lesson, piled-up manner adverbs and similes, \
+and sentences all of one length. Prefer concrete, specific detail and plain verbs; vary sentence length. \
+Keep the plot, events, the content of the dialogue, names, facts, point of view and tense exactly; add no new events, characters or ideas; \
+keep about the same length and the same paragraph breaks. Where a sentence is already fine, leave it as it is. Keep the language of the text.";
+
+/// What goes with a [`Task::Humanize`] request: the problems the rules
+/// found (notes) and, if the author agreed, passages of their own writing.
+pub fn humanize_context(notes: &[String], samples: &[String]) -> String {
+    let mut s = String::new();
+    if notes.is_empty() {
+        s.push_str("Problems found: none by the rules; look for the kinds above.\n");
+    } else {
+        s.push_str("Problems found:\n");
+        for n in notes {
+            s.push_str("- ");
+            s.push_str(n);
+            s.push('\n');
+        }
+    }
+    if !samples.is_empty() {
+        s.push_str("\nThe author's own writing, between <samples> and </samples>: match its voice and rhythm (for style only; don't reuse its content).\n<samples>\n");
+        s.push_str(&samples.join("\n\n"));
+        s.push_str("\n</samples>\n");
+    }
+    s
+}
 
 /// The request for `task` on `text`. `instruction` is for
 /// [`Task::Custom`]; `zh` answers in Chinese.
@@ -1337,6 +1370,10 @@ pub fn prompt(task: Task, text: &str, instruction: &str, zh: bool) -> Ask {
 If the instruction asks to change the text or to write text, reply with the resulting text only: no preamble, no <text> tags, no code fence unless the text has one. \
 If it asks a question, answer briefly in {lang}."),
             format!("Instruction: {instruction}\n\n{wrapped}"),
+        ),
+        Task::Humanize => (
+            format!("{EDIT_RULES}\n{HUMANIZE}"),
+            if instruction.is_empty() { wrapped } else { format!("{instruction}\n\n{wrapped}") },
         ),
         Task::CommitMessage => (
             "Write a commit message for the changes below. First line: a summary in the imperative mood, at most 72 characters. \
@@ -1730,6 +1767,12 @@ mod tests {
         assert_eq!(a.user, "write a haiku");
         assert!(Task::Polish.edits() && !Task::Explain.edits());
         assert!(mostly_cjk("这是 a test 测试") && !mostly_cjk("plain English, 一"));
+        // Removing AI tells: the notes and samples go before the text.
+        let ctx = humanize_context(&["\"深吸一口气\": a stock phrase".into()], &["雨下到第三天。".into()]);
+        let a = prompt(Task::Humanize, "他深吸一口气。", &ctx, true);
+        assert!(a.system.contains("machine-written") && a.system.contains("Keep the plot") && Task::Humanize.edits());
+        assert!(a.user.starts_with("Problems found:\n- \"深吸一口气\"") && a.user.contains("<samples>\n雨下到第三天。\n</samples>") && a.user.ends_with("<text>\n他深吸一口气。\n</text>"));
+        assert!(!humanize_context(&[], &[]).contains("<samples>"));
     }
 
     #[test]

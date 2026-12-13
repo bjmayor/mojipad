@@ -3,15 +3,16 @@
 //! writing log goes to `.mojipad/novel-stats.json`; a snapshot is taken
 //! every hour. Word counts in the status bar, Copy As (Bahamut BBCode,
 //! Royal Road HTML, plain text) and focus mode work for any Markdown or
-//! text file.
+//! text file, and so does marking AI tells (AI 腔) and Remove AI Tells.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, RopeExt as _, TextDecoration, TextDecorationCollection},
@@ -21,13 +22,22 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mojipad_core::novel::{self, Chapter, Counts, Format, Project, Rule, Stats, project::status_stage, stats::{minute_now, today}};
+use mojipad_core::novel::{
+    self, Chapter, Counts, Format, Project, Rule, Stats,
+    project::status_stage,
+    stats::{minute_now, today},
+    tells::{self, Kind as TellKind, Style, Tell},
+};
 
 use super::{Doc, Workspace, sidebar::SideView};
 use crate::i18n::{is_zh, tr};
 
 /// Files above this size get no word count.
 const MAX_COUNT_BYTES: usize = 4 << 20;
+/// Files above this size aren't checked for AI tells.
+const MAX_TELLS_BYTES: usize = 1 << 20;
+/// Style samples sent with Remove AI Tells (characters, all together).
+const SAMPLE_CHARS: usize = 1500;
 /// How much the other paragraphs fade in focus mode.
 const DIM: f32 = 0.6;
 
@@ -58,6 +68,9 @@ pub(super) struct Focus {
     marked: Option<(u64, usize)>,
 }
 
+/// (version, length, AI tells)
+type TellCache = (u64, usize, Rc<Vec<Tell>>);
+
 /// A document's counts, kept until it changes.
 #[derive(Default)]
 pub(super) struct CountCache {
@@ -65,6 +78,61 @@ pub(super) struct CountCache {
     all: Cell<Option<(u64, usize, Counts)>>,
     /// (version, selection start, end, counts)
     sel: Cell<Option<(u64, usize, usize, Counts)>>,
+    tells: RefCell<Option<TellCache>>,
+    /// The version the editor's AI-tell underlines are for.
+    marked: Cell<Option<u64>>,
+    /// The underlines (the editor draws diagnostics only with a syntax
+    /// highlighter; these show in Markdown and plain text too). The
+    /// diagnostics stay for their hover text.
+    underlines: RefCell<Option<TextDecorationCollection>>,
+}
+
+impl CountCache {
+    /// Forget the AI tells (the book's `[style]` changed).
+    fn forget_tells(&self) {
+        self.tells.take();
+        self.marked.set(None);
+    }
+}
+
+/// Why a tell is flagged, for its underline.
+fn tell_message(t: &Tell) -> String {
+    let what = &t.label;
+    let n = t.n;
+    let why = if is_zh() {
+        match t.kind {
+            TellKind::Phrase => format!("套话「{what}」：换成这个人物此刻具体的动作、神情或感受"),
+            TellKind::Extra => format!("「{what}」：你在 novel.toml 的 [style] extra 里列的词"),
+            TellKind::NotBut => "「不是……而是……」句式：AI 很爱用，直接说正面那一半".to_string(),
+            TellKind::Parallel => "排比连用：留最有力的一个".to_string(),
+            TellKind::Summary => "段尾总结、拔高：让情节自己说话，删掉这句试试".to_string(),
+            TellKind::Dashes => format!("这一段用了 {n} 个破折号，偏多"),
+            TellKind::Adverbs => format!("「缓缓 / 微微 / 轻轻」这类词这一段用了 {n} 个"),
+            TellKind::Similes => format!("「仿佛 / 宛如 / 似乎」这类比喻词这一段用了 {n} 个"),
+            TellKind::Rhythm if n > 1 => format!("从这段起连续 {n} 段长度都差不多，读着像念稿"),
+            TellKind::Rhythm => "这一段的句子长短太平均，读着像念稿：长短交错一下".to_string(),
+        }
+    } else {
+        match t.kind {
+            TellKind::Phrase => format!("Stock phrase \u{201c}{what}\u{201d}: say what this character actually does or feels here"),
+            TellKind::Extra => format!("\u{201c}{what}\u{201d}: listed under [style] extra in novel.toml"),
+            TellKind::NotBut => "\u{201c}Not X, but Y\u{201d}: a favourite of AI prose; just say Y".to_string(),
+            TellKind::Parallel => "A run of parallel clauses: keep the strongest".to_string(),
+            TellKind::Summary => "The paragraph sums itself up: let the scene speak; try cutting this".to_string(),
+            TellKind::Dashes => format!("{n} dashes in this paragraph"),
+            TellKind::Adverbs => format!("{n} adverbs like softly / slowly in this paragraph"),
+            TellKind::Similes => format!("{n} similes (as if / as though …) in this paragraph"),
+            TellKind::Rhythm if n > 1 => format!("{n} paragraphs in a row of about the same length"),
+            TellKind::Rhythm => "Sentences all of about one length: vary them".to_string(),
+        }
+    };
+    format!("{why}{}", tr("（右键 → AI → 去 AI 味）", " (right-click → AI → Remove AI Tells)"))
+}
+
+/// "12 处" / "12".
+fn tells_label(n: usize, total: usize) -> String {
+    let per = tells::per_thousand(n, total);
+    if is_zh() { format!("AI 腔 {n} 处（每千字 {per:.1}）") } else { format!("AI tells: {n} ({per:.1} per 1,000)") }
 }
 
 /// 12,345
@@ -142,6 +210,11 @@ impl Workspace {
         }
         match loaded {
             Ok(p) => {
+                if self.novel.project.as_ref().is_none_or(|old| old.style != p.style) {
+                    for d in &self.docs {
+                        d.counts.forget_tells();
+                    }
+                }
                 self.novel.project = Some(p);
                 self.novel.error = None;
                 self.novel_rescan(cx);
@@ -163,7 +236,7 @@ impl Workspace {
             return;
         }
         self.novel.scanning = true;
-        let task = cx.background_executor().spawn(async move { p.chapter_paths(&root).map(|paths| paths.iter().map(|p| Chapter::read(p)).collect::<Vec<_>>()) });
+        let task = cx.background_executor().spawn(async move { p.chapter_paths(&root).map(|paths| paths.iter().map(|c| Chapter::read_checked(c, &p.style)).collect::<Vec<_>>()) });
         cx.spawn(async move |this, cx| {
             let found = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -343,6 +416,12 @@ impl Workspace {
             tip = format!("{}\n{tip}", tr("选中部分：", "Selection:"));
         }
         tip.push_str(&format!("\n{}{}", tr("计数：", "Counting: "), rule_label(rule)));
+        let in_book = d.path.as_ref().is_some_and(|p| self.novel.root.as_ref().is_some_and(|r| p.starts_with(r)));
+        if (self.settings.tells || in_book)
+            && let Some(t) = self.doc_tells(d, cx)
+        {
+            tip.push_str(&format!("\n{}", tells_label(t.len(), total)));
+        }
         tip.push_str(tr("\n各平台的计数口径以作者后台为准。", "\nEach site counts its own way; its dashboard has the final word."));
         Some(
             Button::new("word-count")
@@ -352,6 +431,243 @@ impl Workspace {
                 .tooltip(tip)
                 .into_any_element(),
         )
+    }
+
+    // ---------------------------------------------------------------------
+    // AI tells
+
+    /// `[style]` of the book a file is in; the defaults elsewhere.
+    fn style_for(&self, path: Option<&Path>) -> Style {
+        match (&self.novel.project, &self.novel.root, path) {
+            (Some(p), Some(root), Some(path)) if path.starts_with(root) => p.style.clone(),
+            _ => Style::default(),
+        }
+    }
+
+    /// The AI tells in a document (cached until it changes).
+    pub(super) fn doc_tells(&self, d: &Doc, cx: &App) -> Option<Rc<Vec<Tell>>> {
+        if !counts_words(d) {
+            return None;
+        }
+        let ed = d.editor.read(cx);
+        let len = ed.text().len();
+        if len > MAX_TELLS_BYTES {
+            return None;
+        }
+        if let Some((v, l, t)) = &*d.counts.tells.borrow()
+            && *v == d.version
+            && *l == len
+        {
+            return Some(t.clone());
+        }
+        let t = Rc::new(tells::check(&ed.text().to_string(), &self.style_for(d.path.as_deref())));
+        *d.counts.tells.borrow_mut() = Some((d.version, len, t.clone()));
+        Some(t)
+    }
+
+    /// A chapter's tells: from its tab while it has unsaved changes.
+    fn chapter_tells(&self, c: &Chapter, cx: &App) -> Option<usize> {
+        match self.docs.iter().find(|d| d.path.as_ref() == Some(&c.path)) {
+            Some(d) if d.dirty => self.doc_tells(d, cx).map(|t| t.len()).or(c.tells),
+            _ => c.tells,
+        }
+    }
+
+    /// Keep the underlines in step with the text (the editor drops them on
+    /// every edit). Not in files a language server reports on.
+    pub(super) fn sync_tells(&mut self, cx: &mut Context<Self>) {
+        let on = self.settings.tells;
+        for ix in 0..self.docs.len() {
+            let d = &self.docs[ix];
+            let marked = d.counts.marked.get();
+            let served = d.lsp.lock().ok().is_some_and(|l| l.client.is_some());
+            if !(on && !served && counts_words(d)) {
+                if marked.is_some() {
+                    d.counts.marked.set(None);
+                    if let Some(u) = d.counts.underlines.borrow().as_ref() {
+                        u.clear(cx);
+                    }
+                    d.editor.update(cx, |e, cx| {
+                        let text = e.text().clone();
+                        if let Some(set) = e.diagnostics_mut() {
+                            set.reset(&text);
+                        }
+                        cx.notify();
+                    });
+                }
+                continue;
+            }
+            if marked == Some(d.version) {
+                continue;
+            }
+            let Some(list) = self.doc_tells(d, cx) else { continue };
+            d.counts.marked.set(Some(d.version));
+            let line = HighlightStyle {
+                underline: Some(UnderlineStyle { color: Some(cx.theme().warning.opacity(0.85)), thickness: px(1.), wavy: true }),
+                background_color: Some(cx.theme().warning.opacity(0.12)),
+                ..Default::default()
+            };
+            let decos: Vec<TextDecoration> = list.iter().map(|t| TextDecoration::new(t.range.clone(), line)).collect();
+            let have = d.counts.underlines.borrow().is_some();
+            if have {
+                if let Some(u) = d.counts.underlines.borrow().as_ref() {
+                    u.set(decos, cx);
+                }
+            } else {
+                let u = d.editor.update(cx, |e, cx| e.create_decorations_collection(decos, cx));
+                *d.counts.underlines.borrow_mut() = Some(u);
+            }
+            let source = tr("AI 腔", "AI tell");
+            d.editor.update(cx, |e, cx| {
+                let text = e.text().clone();
+                if let Some(set) = e.diagnostics_mut() {
+                    set.reset(&text);
+                    for t in list.iter() {
+                        let range = text.offset_to_position(t.range.start)..text.offset_to_position(t.range.end);
+                        set.push(lsp_types::Diagnostic {
+                            range: lsp_types::Range::new(range.start, range.end),
+                            severity: Some(lsp_types::DiagnosticSeverity::HINT),
+                            source: Some(source.to_string()),
+                            message: tell_message(t),
+                            ..Default::default()
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }
+    }
+
+    /// View → Mark AI Tells.
+    pub(super) fn toggle_tells(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.tells = !self.settings.tells;
+        self.schedule_persist(cx);
+        let msg = if self.settings.tells {
+            tr(
+                "已标出 AI 腔：波浪线下是 AI 写作里常见的套话和句式，鼠标停上去看原因。这只是提醒，人也会这样写；书里可以在 novel.toml 的 [style] 里增减。",
+                "AI tells are marked: the wavy lines are phrases and patterns common in AI prose; hover for why. Only a hint (people write these too); a book can tune the list under [style] in novel.toml.",
+            )
+        } else {
+            tr("不再标出 AI 腔。", "AI tells are no longer marked.")
+        };
+        window.push_notification(Notification::info(msg), cx);
+        cx.notify();
+    }
+
+    /// AI → Send My Style Samples.
+    pub(super) fn toggle_style_samples(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = !self.settings.style_samples.unwrap_or(false);
+        self.settings.style_samples = Some(on);
+        self.schedule_persist(cx);
+        let msg = if on {
+            tr(
+                "去 AI 味时会附上你自己章节里的一两段（共约 1500 字，取自定稿、AI 腔最少的章节），让改写贴近你的文风。",
+                "Remove AI Tells now sends a passage or two of your own chapters (about 1,500 characters, from final chapters with the fewest tells) so the rewrite sounds like you.",
+            )
+        } else {
+            tr("去 AI 味时不再附上文风样本，只发要改的那段。", "Remove AI Tells now sends only the text being revised.")
+        };
+        window.push_notification(Notification::info(msg), cx);
+    }
+
+    /// What goes with Remove AI Tells: the tells in `text` and, when the
+    /// author agreed, style samples. `None` while asking.
+    pub(super) fn humanize_instruction(&mut self, text: &str, path: Option<&Path>, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        let style = self.style_for(path);
+        let notes: Vec<String> = tells::check(text, &style).iter().take(40).map(|t| t.prompt_note(text)).collect();
+        let in_book = path.is_some_and(|p| self.novel.root.as_ref().is_some_and(|r| p.starts_with(r)));
+        let mut samples = Vec::new();
+        if in_book {
+            match self.settings.style_samples {
+                None if self.novel.chapters.len() > 1 => {
+                    self.ask_style_samples(window, cx);
+                    return None;
+                }
+                Some(true) => samples = self.style_samples(path, &style, cx),
+                _ => {}
+            }
+        }
+        Some(mojipad_core::ai::humanize_context(&notes, &samples))
+    }
+
+    /// Passages of the book's own prose: final chapters first, then those
+    /// with the fewest tells; never the chapter being revised.
+    fn style_samples(&self, current: Option<&Path>, style: &Style, cx: &App) -> Vec<String> {
+        let rule = self.novel.project.as_ref().map_or(Rule::ZhCharsPunct, |p| p.rule());
+        let density = |c: &Chapter| tells::per_thousand(self.chapter_tells(c, cx).unwrap_or(0), c.counts.total(rule));
+        let mut picks: Vec<&Chapter> = self.novel.chapters.iter().filter(|c| Some(c.path.as_path()) != current && c.counts.total(rule) >= 300).collect();
+        picks.sort_by(|a, b| {
+            let fin = |c: &Chapter| c.status().and_then(status_stage) == Some(2);
+            fin(b).cmp(&fin(a)).then(density(a).total_cmp(&density(b)))
+        });
+        let mut out = Vec::new();
+        let mut n = 0;
+        for c in picks.into_iter().take(6) {
+            let s = tells::sample(&self.chapter_text(&c.path, cx), style, SAMPLE_CHARS / 2);
+            if s.is_empty() {
+                continue;
+            }
+            n += s.chars().count();
+            out.push(s);
+            if out.len() == 2 || n >= SAMPLE_CHARS {
+                break;
+            }
+        }
+        out
+    }
+
+    /// The first Remove AI Tells in a book: may passages of it go along?
+    fn ask_style_samples(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let answer = |yes: bool| {
+                let view = view.clone();
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    window.close_dialog(cx);
+                    view.update(cx, |w, cx| {
+                        w.settings.style_samples = Some(yes);
+                        w.schedule_persist(cx);
+                        w.ai_start(mojipad_core::ai::Task::Humanize, String::new(), window, cx);
+                    });
+                }
+            };
+            dialog
+                .title(tr("用你自己的章节做文风样本？", "Use your own chapters as style samples?"))
+                .child(tr(
+                    "去 AI 味时，可以从你标为「定稿」、AI 腔最少的章节里摘一两段（共约 1500 字），和要改的文字一起发给 AI，让改写贴近你的文风，而不是换成另一种 AI 腔。\n\n只在你点「去 AI 味」时发送。之后可以在 AI 菜单里随时改。",
+                    "Remove AI Tells can send a passage or two (about 1,500 characters) from your final chapters with the fewest tells, along with the text, so the rewrite sounds like you rather than like another AI.\n\nSent only when you use Remove AI Tells. Change this any time in the AI menu.",
+                ))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(Button::new("samples-no").label(tr("不用样本", "Without Samples")).on_click(answer(false)))
+                        .child(Button::new("samples-yes").primary().label(tr("使用样本", "Use Samples")).on_click(answer(true))),
+                )
+        });
+    }
+
+    /// "AI 腔 12 → 3" for a finished Remove AI Tells.
+    pub(super) fn humanize_result_label(&self, doc: u64, before: &str, after: &str) -> String {
+        let path = self.docs.iter().find(|d| d.id == doc).and_then(|d| d.path.clone());
+        let style = self.style_for(path.as_deref());
+        let (a, b) = (tells::check(before, &style).len(), tells::check(after, &style).len());
+        if is_zh() { format!("AI 腔 {a} → {b} 处") } else { format!("AI tells {a} → {b}") }
+    }
+
+    /// The active document's tells as their underlines say (tests).
+    pub fn tell_marks(&self, cx: &App) -> Vec<String> {
+        let Some(d) = self.docs.get(self.active) else { return Vec::new() };
+        let ed = d.editor.read(cx);
+        let text = ed.text().to_string();
+        ed.diagnostics().map(|set| set.iter().map(|e| text[e.range.clone()].to_string()).collect()).unwrap_or_default()
+    }
+
+    pub fn set_tells(&mut self, on: bool, samples: Option<bool>, cx: &mut Context<Self>) {
+        self.settings.tells = on;
+        self.settings.style_samples = samples;
+        cx.notify();
     }
 
     // ---------------------------------------------------------------------
@@ -449,6 +765,21 @@ impl Workspace {
             h_flex()
                 .gap_1()
                 .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_sm().font_weight(FontWeight::SEMIBOLD).child(p.title.clone()))
+                .child({
+                    let n: usize = self.novel.chapters.iter().filter_map(|c| self.chapter_tells(c, cx)).sum();
+                    Button::new("novel-tells")
+                        .ghost()
+                        .xsmall()
+                        .selected(self.settings.tells)
+                        .label(tr("AI 腔", "AI Tells"))
+                        .tooltip(format!(
+                            "{}\n{}{}",
+                            if self.settings.tells { tr("正在标出 AI 腔（点一下关掉）", "Marking AI tells (click to stop)") } else { tr("标出 AI 腔：AI 写作里常见的套话和句式", "Mark AI tells: phrases and patterns common in AI prose") },
+                            tr("全书", "The book: "),
+                            tells_label(n, total)
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_tells(window, cx)))
+                })
                 .child(
                     Button::new("novel-export")
                         .ghost()
@@ -562,6 +893,11 @@ impl Workspace {
             if let Some([lo, hi]) = range {
                 tip.push_str(&format!("\n{}{}–{}", tr("每章目标：", "Chapter goal: "), num(lo), num(hi)));
             }
+            let tells_n = self.chapter_tells(c, cx);
+            if let Some(t) = tells_n {
+                tip.push_str(&format!("\n{}", tells_label(t, n)));
+            }
+            let badge = tells_n.filter(|&t| self.settings.tells && t > 0);
             let path = c.path.clone();
             let (p1, has_notes) = (c.path.clone(), c.front.get("note_before").is_some() || c.front.get("note_after").is_some());
             list = list.child(
@@ -577,6 +913,9 @@ impl Workspace {
                     .hover(|s| s.bg(hover))
                     .child(div().flex_none().size(px(7.)).rounded_full().bg(dot))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(c.title.clone()))
+                    .when_some(badge, |d, t| {
+                        d.child(div().flex_none().px_1().rounded(px(3.)).text_xs().text_color(cx.theme().warning).bg(cx.theme().warning.opacity(0.12)).child(format!("AI {t}")))
+                    })
                     .child(div().flex_none().text_xs().when(off, |d| d.text_color(cx.theme().warning)).when(!off, |d| d.text_color(muted)).child(num(n)))
                     .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_path(path.clone(), window, cx)))
@@ -829,6 +1168,15 @@ fn chapter_menu(menu: PopupMenu, path: &Path, has_notes: bool, view: &Entity<Wor
             if this.novel.focus.is_none() {
                 this.toggle_focus(window, cx);
             }
+        })))
+        .item(PopupMenuItem::new(tr("去 AI 味（整章）", "Remove AI Tells (Whole Chapter)")).on_click(open(path.to_path_buf(), |this, window, cx| {
+            if let Some(d) = this.docs.get(this.active) {
+                d.editor.clone().update(cx, |e, cx| {
+                    let at = e.selected_range().start;
+                    e.set_selected_range(at..at, cx);
+                });
+            }
+            this.ai_start(mojipad_core::ai::Task::Humanize, String::new(), window, cx);
         })))
         .separator();
     for (fmt, label) in copy_labels() {

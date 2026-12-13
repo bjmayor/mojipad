@@ -29,6 +29,8 @@ pub struct Project {
     pub notes: Globs,
     pub goal: Goal,
     pub export: Vec<ExportTarget>,
+    /// Tuning the AI-tell check.
+    pub style: super::tells::Style,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -245,12 +247,22 @@ pub struct Chapter {
     pub title: String,
     pub front: FrontMatter,
     pub counts: Counts,
+    /// AI tells found (see [`super::tells`]), when checked.
+    pub tells: Option<usize>,
 }
 
 impl Chapter {
     pub fn read(path: &Path) -> Chapter {
         let text = crate::file::load(path, None).map(|l| l.decoded.text).unwrap_or_default();
         Self::from_text(path, &text)
+    }
+
+    /// Read, and check for AI tells.
+    pub fn read_checked(path: &Path, style: &super::tells::Style) -> Chapter {
+        let text = crate::file::load(path, None).map(|l| l.decoded.text).unwrap_or_default();
+        let mut c = Self::from_text(path, &text);
+        c.tells = Some(super::tells::check(&text, style).len());
+        c
     }
 
     pub fn from_text(path: &Path, text: &str) -> Chapter {
@@ -261,7 +273,7 @@ impl Chapter {
             .map(str::to_string)
             .or_else(|| first_heading(body))
             .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-        Chapter { path: path.to_path_buf(), title, counts: count::count_markdown(text), front }
+        Chapter { path: path.to_path_buf(), title, counts: count::count_markdown(text), front, tells: None }
     }
 
     pub fn status(&self) -> Option<&str> {

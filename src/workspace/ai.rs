@@ -132,6 +132,7 @@ fn job_label(job: Job) -> &'static str {
         Job::Summarize => tr("总结", "Summarize"),
         Job::Custom => tr("指令", "Instruction"),
         Job::CommitMessage => tr("提交说明", "Commit Message"),
+        Job::Humanize => tr("去 AI 味", "Remove AI Tells"),
     }
 }
 
@@ -310,7 +311,9 @@ impl Workspace {
                     );
                 }
             } else {
-                range = 0..all.len();
+                // Not the front matter: that's data, not prose.
+                let body = if job == Job::Humanize { mojipad_core::novel::front::split(&all).1.len() } else { all.len() };
+                range = all.len() - body..all.len();
             }
         }
         let original = all[range.clone()].to_string();
@@ -321,6 +324,13 @@ impl Workspace {
             return self.notify_error(tr("选中的文字太长了，请选一部分。", "That's too much text. Select a part of it."), window, cx);
         }
         let Some(ep) = self.ai_endpoint(window, cx) else { return };
+        if job == Job::Humanize {
+            let path = self.docs.iter().find(|d| d.id == doc_id).and_then(|d| d.path.clone());
+            match self.humanize_instruction(&original, path.as_deref(), window, cx) {
+                Some(i) => instruction = i,
+                None => return,
+            }
+        }
         if let Some(r) = self.ai.run.take() {
             r.cancel.store(true, Ordering::Relaxed);
         }
@@ -703,8 +713,12 @@ impl Workspace {
             .gap_2()
             .items_center()
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(job_label(r.job)))
-            .child(status)
-            .child(div().flex_1());
+            .child(status);
+        // Removing AI tells: did it? (The same rules, before and after.)
+        if r.job == Job::Humanize && r.done && r.error.is_none() && !r.text.trim().is_empty() {
+            info = info.child(div().text_xs().text_color(theme.success).child(self.humanize_result_label(r.doc, &r.original, &Self::ai_result(r))));
+        }
+        info = info.child(div().flex_1());
         if !r.thinking.is_empty() {
             let label = if r.show_thinking { tr("收起思考过程", "Hide Thinking") } else { tr("思考过程", "Thinking") };
             info = info.child(Button::new("ai-think").xsmall().ghost().label(label).on_click(cx.listener(|this, _, _, cx| {
@@ -847,6 +861,7 @@ impl Workspace {
             "translate" => Job::Translate,
             "explain" => Job::Explain,
             "summarize" => Job::Summarize,
+            "humanize" => Job::Humanize,
             _ => {
                 let p = self.ai.prompt.clone();
                 p.update(cx, |p, cx| p.set_value(job.to_string(), window, cx));

@@ -1021,6 +1021,8 @@ fn mock_ai(n: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
             let anthropic = t.starts_with("POST /v1/messages");
             let reply = if t.contains("Bearer bad") || t.to_ascii_lowercase().contains("x-api-key: bad") {
                 None
+            } else if t.contains("machine-written") {
+                Some("她笑了。")
             } else if t.contains("Rewrite the text") {
                 Some("Hello, world.")
             } else if t.contains("Translate the text into Simplified Chinese") {
@@ -2963,4 +2965,70 @@ async fn focus_mode_shows_only_the_text(cx: &mut TestAppContext) {
     cx.update(|cx| assert!(view.read(cx).focus_mode()));
     cx.update_window(h, |_, window, cx| window.click("focus-exit", cx)).unwrap();
     cx.update(|cx| assert!(!view.read(cx).focus_mode()));
+}
+
+#[gpui_kit::test]
+async fn ai_tells_are_marked_and_removed_with_style_samples(cx: &mut TestAppContext) {
+    let base = scratch("tells");
+    let book = base.join("book");
+    let prose = "雨下到第三天，镇上的狗都不叫了。\n沈青灯把伞靠在门边，鞋底在门槛上蹭了两下，泥没蹭掉。屋里有股霉味，混着灶膛里没烧透的湿柴。\n老周没回头，手里的刨子还在推，木花一卷一卷落在脚边。\n“账本呢？”她问。\n老周用下巴指了指柜子。柜门坏了一边，用麻绳拴着。她解了半天，指甲里全是木刺。\n账本比她想的薄。翻到最后一页，只有一行字，墨迹洇开了，写字的人手在抖。\n她把那一页撕下来，折了两折，塞进袖子里。外头的雨小了些，屋檐还在滴水，一滴，又一滴。\n";
+    let files = [
+        ("novel.toml", "title = \"灯\"\n".to_string()),
+        ("01.md", format!("---\nstatus: 定稿\n---\n{}", prose.repeat(2))),
+        ("02.md", "---\nstatus: 草稿\n---\n他深吸一口气。\n".to_string()),
+    ];
+    for (rel, text) in files {
+        std::fs::create_dir_all(&book).unwrap();
+        std::fs::write(book.join(rel), text).unwrap();
+    }
+    let (h, view) = open(cx, &base.join("data"), vec![book.clone()]).await;
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).chapters(cx).len()) == 2));
+    let marks = |cx: &mut TestAppContext| {
+        cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.update(|cx| view.read(cx).tell_marks(cx))
+    };
+
+    // Marked as typed; not when turned off.
+    cx.update(|cx| view.update(cx, |w, cx| w.set_tells(true, None, cx)));
+    let ch2 = book.join("02.md");
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(ch2.clone(), window, cx))).unwrap();
+    assert_eq!(marks(cx), ["深吸一口气"]);
+    cx.update_window(h, |_, window, cx| {
+        view.update(cx, |w, cx| w.set_cursor_offset(w.tabs(cx)[w.active_index()].text.len(), cx));
+        window.input("她嘴角勾起一抹笑。", cx);
+    })
+    .unwrap();
+    assert_eq!(marks(cx), ["深吸一口气", "嘴角勾起一抹"]);
+    cx.update(|cx| view.update(cx, |w, cx| w.set_tells(false, None, cx)));
+    assert!(marks(cx).is_empty());
+
+    // Remove AI Tells: asks once about style samples, then sends what the
+    // rules found and a passage of the final chapter — not the front matter.
+    let (base_url, server) = mock_ai(1);
+    cx.update(|cx| view.update(cx, |w, cx| w.set_ai_endpoint("openai", &base_url, "m", "good", cx)));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.run_ai("humanize", window, cx))).unwrap();
+    assert!(cx.update(|cx| view.read(cx).ai_state()).is_none(), "asking first");
+    cx.update_window(h, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("samples-yes", cx);
+    })
+    .unwrap();
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if cx.update(|cx| view.read(cx).ai_state()).is_some_and(|s| s.2) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let st = cx.update(|cx| view.read(cx).ai_state()).unwrap();
+    assert!(st.2 && st.3.is_none(), "{st:?}");
+    let req = server.join().unwrap().remove(0);
+    assert!(req.contains("Problems found") && req.contains("深吸一口气") && req.contains("嘴角勾起一抹"), "{req}");
+    assert!(req.contains("<samples>") && req.contains("账本比她想的薄"), "a passage of the final chapter");
+    assert!(!req.contains("status: 草稿"), "the front matter stays home");
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.accept_ai(false, window, cx))).unwrap();
+    cx.update(|cx| {
+        let w = view.read(cx);
+        assert_eq!(w.tabs(cx)[w.active_index()].text, "---\nstatus: 草稿\n---\n她笑了。");
+    });
 }

@@ -99,6 +99,11 @@ struct Settings {
     ai: mojipad_core::ai::Settings,
     /// The terminal's shell; the login shell when unset.
     terminal_shell: Option<String>,
+    /// Underline AI tells in prose (View → Mark AI Tells).
+    tells: bool,
+    /// Remove AI Tells sends passages of the book's own chapters as style
+    /// samples (`None`: not asked yet).
+    style_samples: Option<bool>,
 }
 
 impl Default for Settings {
@@ -115,6 +120,8 @@ impl Default for Settings {
             appearance: Default::default(),
             ai: Default::default(),
             terminal_shell: None,
+            tells: false,
+            style_samples: None,
         }
     }
 }
@@ -2530,6 +2537,7 @@ fn editor_menu(menu: gpui_kit::component::native_menu::NativeMenu, state: &Entit
         .menu_with_disabled(tr("改错（错别字和语法）", "Fix Spelling & Grammar"), !editable, Box::new(AiFix))
         .menu_with_disabled(tr("精简", "Make Shorter"), !editable, Box::new(AiShorten))
         .menu_with_disabled(tr("翻译（中⇄英）", "Translate (Chinese ⇄ English)"), !editable, Box::new(AiTranslate))
+        .menu_with_disabled(tr("去 AI 味", "Remove AI Tells"), !editable, Box::new(AiHumanize))
         .separator()
         .menu(tr("解释", "Explain"), Box::new(AiExplain))
         .menu(tr("总结", "Summarize"), Box::new(AiSummarize));
@@ -2564,6 +2572,7 @@ impl Render for Workspace {
         }
         self.sync_vim_cursor(cx);
         self.sync_tag_match(cx);
+        self.sync_tells(cx);
         let focus = self.render_focus(window, cx);
         self.sync_compare_scroll(cx);
         self.ensure_csv(window, cx);
@@ -2754,6 +2763,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &AiTranslate, w, cx| this.ai_start(mojipad_core::ai::Task::Translate, String::new(), w, cx)))
             .on_action(cx.listener(|this, _: &AiExplain, w, cx| this.ai_start(mojipad_core::ai::Task::Explain, String::new(), w, cx)))
             .on_action(cx.listener(|this, _: &AiSummarize, w, cx| this.ai_start(mojipad_core::ai::Task::Summarize, String::new(), w, cx)))
+            .on_action(cx.listener(|this, _: &AiHumanize, w, cx| this.ai_start(mojipad_core::ai::Task::Humanize, String::new(), w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleAiTells, w, cx| this.toggle_tells(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleStyleSamples, w, cx| this.toggle_style_samples(w, cx)))
             .on_action(cx.listener(|this, _: &AiCommitMessage, w, cx| this.scm_ai_message(w, cx)))
             .on_action(cx.listener(|this, _: &AiSettings, w, cx| this.open_ai_settings(w, cx)))
             .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
