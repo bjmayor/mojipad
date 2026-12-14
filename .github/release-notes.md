@@ -1,6 +1,11 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### 0.17.2
+
+- Terminal: selecting text copies it, no ⌘C needed (setting `terminal_copy_on_select`, on by default). Claude Code and other programs that use the mouse can now select by dragging; hold ⇧ or ⌥ to select in the terminal itself.
+  终端：选中即复制，不用再按 ⌘C（设置 `terminal_copy_on_select`，默认开）。Claude Code 等接管鼠标的程序现在可以拖动选择；按住 ⇧ 或 ⌥ 拖动则用终端自己的选择。
+
 ### 0.17.1
 
 - Fix: a chapter that opens with a volume heading and then its own (「# 卷一」「## 第一章」) is listed by its own title; copying for a site drops both headings.
