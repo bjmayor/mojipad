@@ -574,6 +574,17 @@ pub fn mouse_report(button: u8, col: usize, line: usize, pressed: bool, mode: Te
     }
 }
 
+/// A mouse move for programs that track it: with the left button held when
+/// they asked for drags (1002) or any motion (1003), with no button only
+/// for any motion. Programs like Claude Code select text this way.
+pub fn mouse_motion_report(col: usize, line: usize, held: bool, mode: TermMode) -> Option<Vec<u8>> {
+    let wanted = if held { TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION } else { TermMode::MOUSE_MOTION };
+    if !mode.intersects(wanted) {
+        return None;
+    }
+    mouse_report(if held { 32 } else { 35 }, col, line, true, mode)
+}
+
 /// How to draw a box-drawing or block character on the grid, so lines
 /// join between cells whatever the font does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -753,6 +764,16 @@ mod tests {
         assert_eq!(link_at("C:\\x\\y.rs:4", 2), p("C:\\x\\y.rs", Some(4), None));
     }
 
+    #[test]
+    fn mouse_motion() {
+        let s = |m: TermMode| mouse_motion_report(4, 2, true, m | TermMode::SGR_MOUSE).map(|b| String::from_utf8(b).unwrap());
+        assert_eq!(s(TermMode::MOUSE_REPORT_CLICK), None, "clicks only: no drags");
+        assert_eq!(s(TermMode::MOUSE_DRAG).as_deref(), Some("\x1b[<32;5;3M"));
+        assert_eq!(s(TermMode::MOUSE_MOTION).as_deref(), Some("\x1b[<32;5;3M"));
+        assert_eq!(mouse_motion_report(4, 2, false, TermMode::MOUSE_DRAG), None, "drags only: no hover");
+        assert_eq!(mouse_motion_report(4, 2, false, TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE), Some(b"\x1b[<35;5;3M".to_vec()));
+        assert_eq!(mouse_motion_report(4, 2, true, TermMode::MOUSE_DRAG), Some(vec![0x1b, b'[', b'M', 64, 37, 35]));
+    }
 
     #[test]
     fn box_glyphs() {

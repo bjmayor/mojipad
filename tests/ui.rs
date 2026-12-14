@@ -1271,6 +1271,26 @@ async fn terminal_runs_commands_and_reloads_changed_files(cx: &mut TestAppContex
 
     cx.update_window(h, |_, window, cx| assert!(view.read(cx).terminal_focused(window, cx), "reloading keeps the focus in the terminal")).unwrap();
 
+    // Dragging over text selects it and copies it, no ⌘C needed.
+    cx.update_window(h, |_, window, cx| window.input("echo copy-$((1+1))-me", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| term(cx).lines().any(|l| l == "copy-2-me")), "{}", term(cx));
+    let row = term(cx).lines().position(|l| l == "copy-2-me").unwrap();
+    let cell = |col| cx.update(|cx| view.read(cx).terminal_cell(row, col, cx)).unwrap();
+    let (from, to) = (cell(0), cell(8));
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let left = MouseButton::Left;
+    let modifiers = Modifiers::default();
+    for e in [
+        PlatformInput::MouseDown(MouseDownEvent { position: from, modifiers, button: left, click_count: 1, first_mouse: false }),
+        PlatformInput::MouseMove(MouseMoveEvent { position: to, modifiers, pressed_button: Some(left) }),
+        PlatformInput::MouseUp(MouseUpEvent { position: to, modifiers, button: left, click_count: 1 }),
+    ] {
+        cx.update_window(h, |_, window, cx| window.dispatch_event(e, cx)).unwrap();
+        cx.run_until_parked();
+    }
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("copy-2-me"));
+
     // Esc and ⌃C go to the shell, not to the app.
     cx.update_window(h, |_, window, cx| window.input("sleep 30", cx)).unwrap();
     cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();

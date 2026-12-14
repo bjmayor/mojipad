@@ -220,10 +220,12 @@ shared and change everywhere at once.
 in the folder you opened — run Claude Code, Codex or any CLI there (the ⌄
 next to + starts one). Files they change reload in the editor while you
 watch (unless you have unsaved edits there), and the file tree and Source
-Control follow. Full colors, Chinese input, mouse selection (⌘C / ⌘V, ⌘K
-clears), scrollback, ⇧Enter for a new line in agent prompts; ⌘-click a
-`path:line` or a URL in the output to open it. Esc, ⌃C and the other
-control keys go to the program; ⌘ shortcuts stay with Mojipad.
+Control follow. Full colors, Chinese input, mouse selection that copies as
+you select (⌘V pastes, ⌘K clears; in programs that use the mouse, such as
+Claude Code, hold ⇧ or ⌥ to select in the terminal itself), scrollback,
+⇧Enter for a new line in agent prompts; ⌘-click a `path:line` or a URL in
+the output to open it. Esc, ⌃C and the other control keys go to the
+program; ⌘ shortcuts stay with Mojipad.
 
 **AI chat** (⌃⌘I, AI → AI Chat): ask about the project — the model lists,
 searches and reads files itself, and every change it wants to make opens

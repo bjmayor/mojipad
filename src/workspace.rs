@@ -99,6 +99,8 @@ struct Settings {
     ai: mojipad_core::ai::Settings,
     /// The terminal's shell; the login shell when unset.
     terminal_shell: Option<String>,
+    /// Selecting text in the terminal copies it.
+    terminal_copy_on_select: bool,
     /// Underline AI tells in prose (View → Mark AI Tells).
     tells: bool,
     /// Remove AI Tells sends passages of the book's own chapters as style
@@ -122,6 +124,7 @@ impl Default for Settings {
             appearance: Default::default(),
             ai: Default::default(),
             terminal_shell: None,
+            terminal_copy_on_select: true,
             tells: false,
             style_samples: None,
             sensitive: false,

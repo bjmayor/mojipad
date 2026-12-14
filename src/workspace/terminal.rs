@@ -21,7 +21,7 @@ use mojipad_core::terminal::alacritty_terminal::selection::{Selection, Selection
 use mojipad_core::terminal::alacritty_terminal::term::TermMode;
 use mojipad_core::terminal::alacritty_terminal::term::cell::Flags;
 use mojipad_core::terminal::alacritty_terminal::vte::ansi::{CursorShape, Rgb};
-use mojipad_core::terminal::{BoxGlyph, Key, Link, Palette, Session, Size, Spawn, box_glyph, encode_key, link_at, mouse_report};
+use mojipad_core::terminal::{BoxGlyph, Key, Link, Palette, Session, Size, Spawn, box_glyph, encode_key, link_at, mouse_motion_report, mouse_report};
 
 use super::Workspace;
 use crate::actions::{TermClear, TermCopy, TermPaste};
@@ -37,6 +37,8 @@ pub(super) struct TermStyle {
     pub size: f32,
     pub palette: Palette,
     pub selection: Hsla,
+    /// Copy a selection to the clipboard as soon as the mouse lets go.
+    pub copy_on_select: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +61,11 @@ pub(super) struct TerminalView {
     layout: Rc<Cell<Option<Layout>>>,
     cursor: Rc<Cell<Option<Bounds<Pixels>>>>,
     selecting: bool,
+    /// The left button went down in a program tracking the mouse, so its
+    /// drag and release go there too.
+    forwarding: bool,
+    /// The last cell a move was reported at, so each cell is sent once.
+    reported: Option<(usize, usize)>,
     scroll_rest: f32,
     was_focused: bool,
 }
@@ -112,6 +119,8 @@ impl TerminalView {
             layout: Rc::default(),
             cursor: Rc::default(),
             selecting: false,
+            forwarding: false,
+            reported: None,
             scroll_rest: 0.0,
             was_focused: false,
         }
@@ -166,10 +175,15 @@ impl TerminalView {
             }
             return;
         }
+        // Shift, or Option on macOS as in iTerm2, selects here even when
+        // the program tracks the mouse.
+        let local = ev.modifiers.shift || (cfg!(target_os = "macos") && ev.modifiers.alt);
         let mode = self.session.mode();
-        if mode.intersects(TermMode::MOUSE_MODE) && !ev.modifiers.shift {
+        if mode.intersects(TermMode::MOUSE_MODE) && !local {
             if let Some(b) = mouse_report(0, col, row, true, mode) {
                 self.session.write(b);
+                self.forwarding = true;
+                self.reported = Some((col, row));
             }
             return;
         }
@@ -185,6 +199,18 @@ impl TerminalView {
 
     fn mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selecting {
+            let held = ev.pressed_button == Some(MouseButton::Left);
+            if held && !self.forwarding {
+                return;
+            }
+            self.forwarding &= held;
+            let Some((_, _, col, row)) = self.grid_at(ev.position) else { return };
+            if self.reported != Some((col, row))
+                && let Some(b) = mouse_motion_report(col, row, held, self.session.mode())
+            {
+                self.session.write(b);
+                self.reported = Some((col, row));
+            }
             return;
         }
         if ev.pressed_button != Some(MouseButton::Left) {
@@ -200,6 +226,8 @@ impl TerminalView {
 
     fn mouse_up(&mut self, ev: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         let mode = self.session.mode();
+        self.forwarding = false;
+        self.reported = None;
         if !self.selecting && mode.intersects(TermMode::MOUSE_MODE) {
             if let Some((_, _, col, row)) = self.grid_at(ev.position)
                 && let Some(b) = mouse_report(0, col, row, false, mode)
@@ -208,10 +236,16 @@ impl TerminalView {
             }
             return;
         }
-        self.selecting = false;
-        let mut term = self.session.term.lock();
-        if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
-            term.selection = None;
+        let selected = std::mem::take(&mut self.selecting);
+        let text = {
+            let mut term = self.session.term.lock();
+            if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
+                term.selection = None;
+            }
+            (selected && self.style.copy_on_select).then(|| term.selection_to_string()).flatten()
+        };
+        if let Some(t) = text.filter(|t| !t.is_empty()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(t));
         }
         cx.notify();
     }
@@ -286,6 +320,14 @@ impl Render for TerminalView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev, window, cx| {
+                    if this.forwarding || this.selecting {
+                        this.mouse_up(ev, window, cx);
+                    }
+                }),
+            )
             .on_scroll(cx.listener(Self::scroll))
             .on_action(cx.listener(|this, _: &TermCopy, _, cx| this.copy(cx)))
             .on_action(cx.listener(|this, _: &TermPaste, _, cx| this.paste(cx)))
@@ -600,7 +642,13 @@ impl Workspace {
         palette.background = rgb_of(theme.background);
         palette.foreground = rgb_of(theme.foreground);
         palette.cursor = rgb_of(theme.caret);
-        TermStyle { font: theme.mono_font_family.clone(), size: (self.settings.font_size - 1.0).max(8.0), palette, selection: theme.selection }
+        TermStyle {
+            font: theme.mono_font_family.clone(),
+            size: (self.settings.font_size - 1.0).max(8.0),
+            palette,
+            selection: theme.selection,
+            copy_on_select: self.settings.terminal_copy_on_select,
+        }
     }
 
     /// ⌃`: open the panel (and a shell), focus it, or hide it.
@@ -912,6 +960,12 @@ impl Workspace {
 
     pub fn terminal_text(&self, cx: &App) -> Option<String> {
         Some(self.terms.views.get(self.terms.active)?.read(cx).session.text())
+    }
+
+    /// The middle of a cell of the active terminal's screen, in the window.
+    pub fn terminal_cell(&self, row: usize, col: usize, cx: &App) -> Option<Point<Pixels>> {
+        let l = self.terms.views.get(self.terms.active)?.read(cx).layout.get()?;
+        Some(point(l.origin.x + l.cell_w * (col as f32 + 0.5), l.origin.y + l.cell_h * (row as f32 + 0.5)))
     }
 
     pub fn terminal_focused(&self, window: &Window, cx: &App) -> bool {
