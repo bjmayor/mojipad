@@ -244,8 +244,14 @@ provider than chat — DeepSeek's fill-in-the-middle API, or a local Ollama
 model (free, nothing leaves your computer). Off by default, since each
 suggestion is a request.
 
-**Projects** Click Switch Project in the title bar or press ⌥⌘P to search
-by name, path or `#tag`. You can also use File → Switch Project or click the
+**Sidebar** Right-click the tab strip to choose which tabs to show. Files
+stays visible. Your choices apply across windows. Outline lists the current
+file’s classes, functions and other definitions. Click a name to jump to it
+while keeping AI chat open on the right.
+
+**Projects** Select Projects next to Problems in the sidebar. Search by
+name, path or `#tag`, then choose Open to switch in place or New Window to
+keep your current window. For quick switching, press ⌥⌘P or click the
 project name above the file tree. As in VS Code's Project Manager, save the open
 folder under a name (File → Projects → Save as Project…), edit the list as
 JSON with tags, and give Git base folders whose repositories all count as

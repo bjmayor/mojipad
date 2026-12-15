@@ -229,7 +229,9 @@ impl Workspace {
         let fresh = self.novel.root.as_ref() != Some(&root);
         if fresh {
             self.novel = Novel { stats: Stats::load(&root), root: Some(root), focus: self.novel.focus.take(), ..Default::default() };
-            self.sidebar.view = SideView::Chapters;
+            if self.tab_visible(SideView::Chapters) {
+                self.sidebar.view = SideView::Chapters;
+            }
             self.novel_start_snapshots(cx);
         }
         match loaded {

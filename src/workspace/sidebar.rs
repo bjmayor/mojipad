@@ -10,7 +10,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
-    menu::ContextMenuExt as _,
+    menu::{ContextMenuExt as _, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -22,7 +22,8 @@ use super::Workspace;
 use crate::i18n::tr;
 
 /// What the sidebar shows.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum SideView {
     #[default]
     Files,
@@ -31,6 +32,22 @@ pub(super) enum SideView {
     Scm,
     Timeline,
     Problems,
+    Projects,
+    Outline,
+}
+
+impl SideView {
+    fn tabs(book: bool) -> impl Iterator<Item = (Self, &'static str, &'static str)> {
+        [
+            (Self::Chapters, "side-chapters", tr("章节", "Chapters")),
+            (Self::Files, "side-files", tr("文件", "Files")),
+            (Self::Scm, "side-scm", tr("版本控制", "Source Control")),
+            (Self::Timeline, "side-timeline", tr("时间线", "Timeline")),
+            (Self::Problems, "side-problems", tr("问题", "Problems")),
+            (Self::Projects, "side-projects", tr("项目", "Projects")),
+            (Self::Outline, "side-outline", tr("结构", "Outline")),
+        ].into_iter().filter(move |(v, _, _)| book || *v != Self::Chapters)
+    }
 }
 
 #[derive(Default)]
@@ -41,6 +58,7 @@ pub(super) struct Sidebar {
     pub(super) hidden: bool,
     cache: HashMap<PathBuf, Vec<DirEntry>>,
     rows: Vec<Row>,
+    projects: Option<ProjectPanel>,
 }
 
 #[derive(Clone)]
@@ -147,6 +165,154 @@ fn label(root: Option<&Path>, p: &Path) -> String {
     rel.to_string_lossy().replace('\\', "/")
 }
 
+struct ProjectPanel {
+    input: Entity<InputState>,
+    _sub: Subscription,
+    rows: Vec<(String, String, QuickTarget)>,
+    matches: Vec<usize>,
+    scroll: UniformListScrollHandle,
+}
+
+impl ProjectPanel {
+    fn filter(&mut self, cx: &App) {
+        let query = self.input.read(cx).value();
+        self.matches = if query.trim().is_empty() {
+            (0..self.rows.len()).collect()
+        } else {
+            let mut names = fuzzy::rank(&query, self.rows.iter().map(|r| r.0.as_str()), self.rows.len());
+            append_details(&mut names, &query, self.rows.iter().map(|r| r.1.as_str()), self.rows.len());
+            names.into_iter().map(|(i, _)| i).collect()
+        };
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+}
+
+// Path and tag matches follow name matches and have no name highlights.
+fn append_details<'a>(matches: &mut Vec<(usize, Vec<usize>)>, query: &str, details: impl Iterator<Item = &'a str>, limit: usize) {
+    if matches.len() >= limit {
+        return;
+    }
+    let named: BTreeSet<_> = matches.iter().map(|(i, _)| *i).collect();
+    let needle = query.trim().to_lowercase();
+    for (i, detail) in details.enumerate() {
+        if !named.contains(&i) && detail.to_lowercase().contains(&needle) {
+            matches.push((i, Vec::new()));
+            if matches.len() == limit {
+                break;
+            }
+        }
+    }
+}
+
+impl Workspace {
+    fn show_project_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.import_vscode_projects_once(window, cx);
+        self.saved.borrow_mut().reload();
+        self.scan_git_projects(cx);
+        if self.sidebar.projects.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索名称、路径或 #标签", "Name, path or #tag")));
+            let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && let Some(panel) = &mut this.sidebar.projects {
+                    panel.filter(cx);
+                    cx.notify();
+                }
+            });
+            self.sidebar.projects = Some(ProjectPanel {
+                input, _sub: sub, rows: Vec::new(), matches: Vec::new(), scroll: UniformListScrollHandle::new(),
+            });
+        }
+        self.refresh_project_panel(cx);
+        if let Some(panel) = &self.sidebar.projects {
+            panel.input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    fn refresh_project_panel(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar.view != SideView::Projects {
+            return;
+        }
+        let rows = self.project_items(cx);
+        if let Some(panel) = &mut self.sidebar.projects {
+            panel.rows = rows;
+            panel.filter(cx);
+            cx.notify();
+        }
+    }
+
+    fn open_project_row(&mut self, dir: PathBuf, new_window: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !dir.is_dir() {
+            self.notify_error(tr("这个文件夹已经不在了。", "That folder is gone."), window, cx);
+            self.refresh_project_panel(cx);
+            return;
+        }
+        if new_window {
+            cx.defer(move |cx| crate::windows::open_new(vec![dir], cx).detach());
+            return;
+        }
+        if self.unsaved_count() > 0 || self.chat.busy {
+            self.notify_error(tr("请先保存修改并等待 AI 完成，或选择「新窗口打开」。", "Save any edits and wait for AI to finish, or open in a new window."), window, cx);
+            return;
+        }
+        self.remember_project_layout(cx);
+        if let Some(root) = self.sidebar.root.clone() {
+            let next = self.project_chats.remove(&dir).unwrap_or_else(|| super::chat::Chat::new(window, cx));
+            self.project_chats.insert(root, std::mem::replace(&mut self.chat, next));
+        }
+        for ix in 0..self.docs.len() {
+            self.detach_doc(ix);
+        }
+        self.docs.clear();
+        self.active = 0;
+        self.split = None;
+        self.sidebar = Sidebar::default();
+        self.code = Default::default();
+        self.timeline = Default::default();
+        self.terms.open = false;
+        self.new_file(window, cx);
+        self.load_folder(dir, window, cx);
+    }
+
+    fn render_project_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(panel) = &self.sidebar.projects else { return div().into_any_element() };
+        let count = panel.matches.len();
+        let muted = cx.theme().muted_foreground;
+        let list = uniform_list(
+            "sidebar-projects",
+            count,
+            cx.processor(|this: &mut Workspace, range: std::ops::Range<usize>, _, cx| {
+                let Some(panel) = &this.sidebar.projects else { return Vec::new() };
+                range.filter_map(|i| {
+                    let (name, detail, QuickTarget::Project(dir)) = panel.rows.get(*panel.matches.get(i)?)? else { return None };
+                    let here = dir.clone();
+                    let other = dir.clone();
+                    let path = detail.clone();
+                    Some(v_flex()
+                        .id(("project-row", i))
+                        .w_full().h(px(82.)).px_2().py_1().gap_0p5()
+                        .border_b_1().border_color(cx.theme().border)
+                        .hover(|d| d.bg(cx.theme().list_hover))
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone()))
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).overflow_hidden().whitespace_nowrap().text_ellipsis().child(detail.clone()))
+                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(path.clone()).build(window, cx))
+                        .child(h_flex().gap_1().child(
+                            Button::new(("project-here", i)).xsmall().label(tr("直接打开", "Open"))
+                                .on_click(cx.listener(move |this, _, window, cx| this.open_project_row(here.clone(), false, window, cx)))
+                        ).child(
+                            Button::new(("project-new", i)).xsmall().label(tr("新窗口打开", "New Window"))
+                                .on_click(cx.listener(move |this, _, window, cx| this.open_project_row(other.clone(), true, window, cx)))
+                        )).into_any_element())
+                }).collect()
+            }),
+        ).track_scroll(&panel.scroll).flex_1();
+        v_flex().flex_1().min_h_0()
+            .child(h_flex().p_2().gap_1()
+                .child(div().flex_1().min_w_0().child(Input::new(&panel.input).small()))
+                .child(div().text_xs().text_color(muted).child(count.to_string())))
+            .when(count == 0, |d| d.child(div().p_2().text_sm().text_color(muted).child(tr("没有匹配的项目", "No matching projects"))))
+            .child(list).into_any_element()
+    }
+}
+
 impl Workspace {
     // ---------------------------------------------------------------------
     // Folder
@@ -159,6 +325,10 @@ impl Workspace {
             cx.defer(move |cx| crate::windows::route(vec![dir], cx));
             return;
         }
+        self.load_folder(dir, window, cx);
+    }
+
+    fn load_folder(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // An empty window: the project's files from last time come back.
         let fresh = self.sidebar.root.is_none() && (self.docs.is_empty() || self.shows_start(cx));
         if self.sidebar.root.as_ref() != Some(&dir) {
@@ -311,6 +481,26 @@ impl Workspace {
             .on_click(cx.listener(|this, _, window, cx| this.open_project_switcher(window, cx)))
     }
 
+    pub(super) fn tab_visible(&self, view: SideView) -> bool {
+        view == SideView::Files || !self.settings.hidden_sidebar_tabs.contains(&view)
+    }
+
+    fn toggle_side_tab(&mut self, view: SideView, cx: &mut Context<Self>) {
+        if view == SideView::Files {
+            return;
+        }
+        if self.tab_visible(view) {
+            self.settings.hidden_sidebar_tabs.push(view);
+            if self.sidebar.view == view {
+                self.sidebar.view = SideView::Files;
+            }
+        } else {
+            self.settings.hidden_sidebar_tabs.retain(|v| *v != view);
+        }
+        self.sync_settings(cx);
+        cx.notify();
+    }
+
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let root = self.sidebar.root.as_ref()?;
         if self.sidebar.hidden {
@@ -324,91 +514,66 @@ impl Workspace {
             None => root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned()),
         };
         let view = self.sidebar.view;
-        let tab = |id: &'static str, label: String, on: bool, v: SideView, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .px_2()
-                .py_0p5()
-                .rounded(px(4.))
-                .text_xs()
-                .when(on, |d| d.bg(cx.theme().list_active).font_weight(FontWeight::SEMIBOLD))
-                .when(!on, |d| d.text_color(cx.theme().muted_foreground).hover(|s| s.bg(cx.theme().list_hover)))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.sidebar.view = v;
-                    if v == SideView::Scm {
-                        this.scm_refresh(cx);
-                    }
-                    if v == SideView::Timeline {
-                        this.timeline_snapshot(cx);
-                    }
-                    cx.notify();
-                }))
-        };
-        let n = self.scm.count();
-        let scm_label = if n > 0 { format!("{} {n}", tr("版本控制", "Source Control")) } else { tr("版本控制", "Source Control").to_string() };
         let book = self.novel.root.is_some();
-        let tabs = h_flex()
-            .h(px(30.))
+        let mut tabs = h_flex()
+            .id("sidebar-tabs")
+            .flex_none()
+            .flex_wrap()
             .px_1()
-            .gap_1()
-            .overflow_hidden()
+            .py_1()
+            .gap_0p5()
             .whitespace_nowrap()
             .border_b_1()
-            .border_color(cx.theme().border)
-            .when(book, |d| d.child(tab("side-chapters", tr("章节", "Chapters").to_string(), view == SideView::Chapters, SideView::Chapters, cx)))
-            .child(tab("side-files", tr("文件", "Files").to_string(), view == SideView::Files, SideView::Files, cx))
-            .child(tab("side-scm", scm_label, view == SideView::Scm, SideView::Scm, cx))
-            .child(tab("side-timeline", tr("时间线", "Timeline").to_string(), view == SideView::Timeline, SideView::Timeline, cx))
-            // A book has little use for it (and no room): ⇧⌘M still shows it.
-            .when(!book || view == SideView::Problems, |d| d.child(tab("side-problems", tr("问题", "Problems").to_string(), view == SideView::Problems, SideView::Problems, cx)));
-        if view == SideView::Chapters && book {
-            return Some(
-                v_flex()
-                    .size_full()
-                    .bg(cx.theme().sidebar)
-                    .border_r_1()
-                    .border_color(cx.theme().border)
-                    .child(tabs)
-                    .child(self.render_chapters(cx))
-                    .into_any_element(),
+            .border_color(cx.theme().border);
+        for (v, id, label) in SideView::tabs(book).filter(|(v, _, _)| self.tab_visible(*v) || *v == view) {
+            let n = self.scm.count();
+            let label = if v == SideView::Scm && n > 0 { format!("{label} {n}") } else { label.to_string() };
+            tabs = tabs.child(
+                div()
+                    .id(id)
+                    .test_support()
+                    .flex_none()
+                    .px_1()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(view == v, |d| d.bg(cx.theme().list_active).font_weight(FontWeight::SEMIBOLD))
+                    .when(view != v, |d| d.text_color(cx.theme().muted_foreground).hover(|s| s.bg(cx.theme().list_hover)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.sidebar.view = v;
+                        match v {
+                            SideView::Scm => this.scm_refresh(cx),
+                            SideView::Timeline => this.timeline_snapshot(cx),
+                            SideView::Projects => this.show_project_panel(window, cx),
+                            _ => {}
+                        }
+                        cx.notify();
+                    })),
             );
         }
-        if view == SideView::Problems {
-            return Some(
-                v_flex()
-                    .size_full()
-                    .bg(cx.theme().sidebar)
-                    .border_r_1()
-                    .border_color(cx.theme().border)
-                    .child(tabs)
-                    .child(self.render_problems(cx))
-                    .into_any_element(),
-            );
-        }
-        if view == SideView::Timeline {
-            return Some(
-                v_flex()
-                    .size_full()
-                    .bg(cx.theme().sidebar)
-                    .border_r_1()
-                    .border_color(cx.theme().border)
-                    .child(tabs)
-                    .child(self.render_timeline(cx))
-                    .into_any_element(),
-            );
-        }
-        if view == SideView::Scm {
-            return Some(
-                v_flex()
-                    .size_full()
-                    .bg(cx.theme().sidebar)
-                    .border_r_1()
-                    .border_color(cx.theme().border)
-                    .child(tabs)
-                    .child(self.render_scm(cx))
-                    .into_any_element(),
-            );
+        let workspace = cx.entity();
+        let tabs = tabs.context_menu(move |mut menu, window, cx| {
+            for (v, _, label) in SideView::tabs(book) {
+                let checked = workspace.read(cx).tab_visible(v);
+                menu = menu.item(PopupMenuItem::new(label).checked(checked).disabled(v == SideView::Files)
+                    .on_click(window.listener_for(&workspace, move |this, _, _, cx| this.toggle_side_tab(v, cx))));
+            }
+            menu
+        });
+        let panel = match view {
+            SideView::Projects => Some(self.render_project_panel(cx)),
+            SideView::Outline => Some(self.render_outline_panel(cx)),
+            SideView::Chapters if book => Some(self.render_chapters(cx)),
+            SideView::Problems => Some(self.render_problems(cx)),
+            SideView::Timeline => Some(self.render_timeline(cx)),
+            SideView::Scm => Some(self.render_scm(cx)),
+            _ => None,
+        };
+        let side = v_flex().size_full().bg(cx.theme().sidebar).border_r_1().border_color(cx.theme().border).child(tabs);
+        if let Some(panel) = panel {
+            return Some(side.child(panel).into_any_element());
         }
         let header = h_flex()
             .h(px(30.))
@@ -534,17 +699,7 @@ impl Workspace {
             }),
         )
         .flex_1();
-        Some(
-            v_flex()
-                .size_full()
-                .bg(cx.theme().sidebar)
-                .border_r_1()
-                .border_color(cx.theme().border)
-                .child(tabs)
-                .child(header)
-                .child(list)
-                .into_any_element(),
-        )
+        Some(side.child(header).child(list).into_any_element())
     }
 
     // ---------------------------------------------------------------------
@@ -631,18 +786,8 @@ impl Workspace {
             (0..self.quick.targets.len().min(QUICK_LIMIT)).map(|i| (i, Vec::new())).collect()
         } else {
             let mut matches = fuzzy::rank(&q, self.quick.labels.iter().map(String::as_str), QUICK_LIMIT);
-            if self.quick.projects && matches.len() < QUICK_LIMIT {
-                // Prefer names. Path and tag offsets don't belong in the name highlights.
-                let named: BTreeSet<_> = matches.iter().map(|(i, _)| *i).collect();
-                let needle = q.trim().to_lowercase();
-                for (i, detail) in self.quick.details.iter().enumerate() {
-                    if !named.contains(&i) && detail.to_lowercase().contains(&needle) {
-                        matches.push((i, Vec::new()));
-                        if matches.len() == QUICK_LIMIT {
-                            break;
-                        }
-                    }
-                }
+            if self.quick.projects {
+                append_details(&mut matches, &q, self.quick.details.iter().map(String::as_str), QUICK_LIMIT);
             }
             matches
         };
@@ -789,7 +934,16 @@ impl Workspace {
                 s.git_at = Some(std::time::Instant::now());
                 s.scanning = false;
             }
+            // Other windows can join this shared scan while it is running.
+            cx.update(|cx| {
+                for view in crate::windows::workspaces(cx) {
+                    view.update(cx, |w, cx| w.refresh_project_panel(cx));
+                }
+            });
             let _ = this.update(cx, |w, cx| {
+                if !crate::windows::managed(cx) {
+                    w.refresh_project_panel(cx);
+                }
                 if w.quick.open && w.quick.projects {
                     let items = w.project_items(cx);
                     w.quick.labels = items.iter().map(|i| i.0.clone()).collect();

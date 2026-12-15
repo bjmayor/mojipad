@@ -83,6 +83,7 @@ const DEFAULT_FONT_SIZE: f32 = 14.0;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
+    hidden_sidebar_tabs: Vec<sidebar::SideView>,
     soft_wrap: bool,
     line_numbers: bool,
     font_size: f32,
@@ -116,6 +117,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             soft_wrap: false,
+            hidden_sidebar_tabs: Vec::new(),
             line_numbers: true,
             font_size: DEFAULT_FONT_SIZE,
             vim_mode: false,
@@ -387,6 +389,8 @@ pub struct Workspace {
     archify_busy: bool,
     terms: terminal::Terminals,
     chat: chat::Chat,
+    /// In-window project switches keep conversations and drafts separate.
+    project_chats: std::collections::HashMap<PathBuf, chat::Chat>,
     timeline: timeline::Timeline,
     /// Writing mode (`novel.toml`) and focus mode.
     novel: novel::Novel,
@@ -580,6 +584,7 @@ impl Workspace {
             archify_busy: false,
             terms: Default::default(),
             chat,
+            project_chats: Default::default(),
             timeline: Default::default(),
             novel: Default::default(),
             md_view: Default::default(),
@@ -1083,11 +1088,7 @@ impl Workspace {
 
     fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.doc_ix(id) else { return };
-        // Closing Claude's proposal rejects it.
-        if let Some(asker) = self.docs[ix].ide_diff.as_mut().and_then(|d| d.call.take()) {
-            asker.answer(false);
-        }
-        self.lsp_closed(ix);
+        self.detach_doc(ix);
         self.docs.remove(ix);
         if self.docs.is_empty() {
             self.new_file(window, cx);
@@ -1096,6 +1097,14 @@ impl Workspace {
         }
         self.after_tab_change(window, cx);
         self.schedule_persist(cx);
+    }
+
+    fn detach_doc(&mut self, ix: usize) {
+        // Closing Claude's proposal rejects it.
+        if let Some(asker) = self.docs[ix].ide_diff.as_mut().and_then(|d| d.call.take()) {
+            asker.answer(false);
+        }
+        self.lsp_closed(ix);
     }
 
     // ---------------------------------------------------------------------
@@ -1664,6 +1673,9 @@ impl Workspace {
     pub(crate) fn adopt_settings(&mut self, json: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(s) = serde_json::from_str::<Settings>(json) else { return };
         self.settings = s;
+        if !self.tab_visible(self.sidebar.view) {
+            self.sidebar.view = sidebar::SideView::Files;
+        }
         self.settings_json = json.to_string();
         self.appearance_dirty = true;
         self.editors_dirty = true;
@@ -2838,7 +2850,7 @@ impl Render for Workspace {
                 Some(f) => d.child(div().flex_1().min_h_0().child(f)),
                 None => d
                     .child(gpui_kit::component::TitleBar::new()
-                        .child(h_flex().px_1().flex_none().child(self.project_button(cx)))
+                        .when(self.sidebar.root.is_none() || self.sidebar.hidden, |bar| bar.child(h_flex().px_1().flex_none().child(self.project_button(cx))))
                         .child(div().flex_1().min_w_0().h_full().child(tabs)))
                     .child(div().flex_1().min_h_0().child(main_area))
                     .child(status),

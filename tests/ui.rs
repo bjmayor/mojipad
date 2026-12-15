@@ -2366,6 +2366,108 @@ async fn projects_reopen_with_their_files(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn sidebar_projects_and_outline(cx: &mut TestAppContext) {
+    use mojipad::windows;
+    let dir = scratch("side-projects");
+    let (a, b, c) = (dir.join("alpha"), dir.join("beta"), dir.join("gamma"));
+    for path in [&a, &b, &c] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(a.join("main.py"), "class Shop:\n    def cart(self):\n        return 1\n").unwrap();
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"language_servers":false}"#).unwrap();
+    let saved = serde_json::json!({"importedFromVSCode":true,"projects":[
+        {"name":"Beta","rootPath":b,"tags":["work"]},
+        {"name":"Gamma","rootPath":c}
+    ]});
+    std::fs::write(data.join("saved-projects.json"), saved.to_string()).unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        mojipad::actions::init(cx);
+    });
+    cx.update(|cx| windows::launch(data, vec![a.clone()], cx)).await;
+    cx.run_until_parked();
+    let view = cx.update(|cx| windows::workspaces(cx).remove(0));
+    let h = cx.update(|cx| windows::window_of(&view, cx)).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(a.join("main.py"), window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| {
+        window.click("side-outline", cx);
+        window.click(("outline-row", 1usize), cx);
+        assert_eq!(view.read(cx).selected_text(cx), "cart");
+        window.click("side-projects", cx);
+        window.render_frame(cx);
+        window.input("gamma", cx);
+    }).unwrap();
+    cx.update_window(h, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("project-new", 1usize)).is_none());
+        window.click(("project-new", 0usize), cx);
+    }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| windows::count(cx)), 2);
+    assert_eq!(cx.update(|cx| view.read(cx).folder()), Some(mojipad_core::file::canonical(&a)));
+    assert!(cx.update(|cx| windows::workspaces(cx).iter().any(|v| v.read(cx).folder() == Some(mojipad_core::file::canonical(&c)))));
+    cx.update_window(h, |_, window, cx| {
+        window.click("side-projects", cx);
+        window.press("secondary-a", cx);
+        window.input("#work", cx);
+    }).unwrap();
+    cx.update_window(h, |_, window, cx| {
+        window.click(("project-here", 0usize), cx);
+    }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| windows::count(cx)), 2);
+    assert_eq!(cx.update(|cx| view.read(cx).folder()), Some(mojipad_core::file::canonical(&b)));
+    cx.update_window(h, |_, window, cx| {
+        window.click("side-projects", cx);
+        window.input("alpha", cx);
+    }).unwrap();
+    cx.update_window(h, |_, window, cx| {
+        window.click(("project-here", 0usize), cx);
+    }).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).tabs(cx)[0].path.clone()), Some(mojipad_core::file::canonical(&a.join("main.py"))));
+    cx.update_window(h, |_, window, cx| window.input("draft", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| {
+        window.click("side-projects", cx);
+        window.click(("project-here", 0usize), cx);
+    }).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).folder()), Some(mojipad_core::file::canonical(&a)));
+    assert_eq!(cx.update(|cx| view.read(cx).unsaved_count()), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+async fn sidebar_tab_visibility(cx: &mut TestAppContext) {
+    let dir = scratch("side-visibility");
+    let root = dir.join("code");
+    std::fs::create_dir_all(&root).unwrap();
+    let (h, _) = open(cx, &dir.join("data"), vec![root]).await;
+    cx.update_window(h, |_, window, cx| window.right_click("side-files", cx)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(h, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_some());
+        window.press("up", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("side-outline").is_none());
+        assert!(window.try_find("side-files").is_some());
+    }).unwrap();
+    let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("data/settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["hidden_sidebar_tabs"], serde_json::json!(["outline"]));
+    cx.update_window(h, |_, window, cx| window.right_click("side-problems", cx)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(h, |_, window, cx| {
+        window.press("up", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("side-outline").is_some());
+    }).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
 async fn switch_project_long_list(cx: &mut TestAppContext) {
     let dir = scratch("many-projects");
     let projects: Vec<_> = (0..25).map(|i| {
@@ -2413,7 +2515,7 @@ async fn switch_project(cx: &mut TestAppContext) {
     let found = mojipad_core::projects::read_vscode("VS Code", &user).unwrap();
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.import_projects(&[found], true, window, cx))).unwrap();
 
-    cx.update_window(h, |_, window, cx| window.click("switch-project", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("secondary-alt-p", cx)).unwrap();
     let names = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).quick_rows()).into_iter().map(|r| r.0).collect::<Vec<_>>();
     // Saved projects, then folders opened before, then repositories found (in the background).
     assert!(wait_for(cx, |cx| names(cx).len() == 4), "{:?}", names(cx));

@@ -160,15 +160,17 @@ pub fn file_tags(path: &Path, text: &str) -> Option<FileTags> {
     for t in tags.flatten() {
         let Some(name) = text.get(t.name_range.clone()) else { continue };
         let line_text = text.get(t.line_range.clone()).unwrap_or("").trim();
+        // line_range can omit indentation. Editor columns start at the real line boundary.
+        let line = line_of(t.name_range.start);
         let tag = Tag {
             name: name.to_string(),
             kind: config.syntax_type_name(t.syntax_type_id).to_string(),
             is_definition: t.is_definition,
             name_range: t.name_range.clone(),
             range: t.range.clone(),
-            line: t.span.start.row,
+            line,
             end_line: line_of(t.range.end.saturating_sub(1).max(t.range.start)),
-            col: text.get(t.line_range.start..t.name_range.start).map_or(0, |s| s.chars().count()),
+            col: text.get(line_starts[line]..t.name_range.start).map_or(0, |s| s.chars().count()),
             len: name.chars().count(),
             text: line_text.chars().take(200).collect(),
             docs: t.docs.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()).or_else(|| {
