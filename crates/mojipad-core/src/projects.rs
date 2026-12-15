@@ -586,7 +586,7 @@ mod tests {
         assert_eq!(git.len(), 2);
         let rows = overview(&list, &roots, &git, &[], Some(&home));
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].path.ends_with("two/shop"));
+        assert!(Path::new(&rows[0].path).ends_with("two/shop"));
         let (restored, _) = apply(&list, &serde_json::json!({"add":[{"path":"~/one/shop"}]}), Some(&home)).unwrap();
         assert!(restored.excluded_folders.is_empty());
         assert_eq!(restored.projects.len(), 2);
