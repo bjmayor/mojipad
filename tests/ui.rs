@@ -2395,11 +2395,27 @@ async fn sidebar_project_rename_and_remove(cx: &mut TestAppContext) {
     let read = || mojipad_core::projects::ProjectList::load(&file).unwrap();
     assert_eq!(read().projects[0].name, "新名称");
     assert_eq!(read().projects[0].tags, ["work"]);
+    // A display name is not confirmation of the directory name.
+    cx.update_window(h, |_, window, cx| window.click(("project-actions", 0usize), cx)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(h, |_, window, cx| {
+        window.press("up", cx);
+        window.press("enter", cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(h, |_, window, cx| {
+        window.input("新名称", cx);
+        window.click("project-trash", cx);
+        window.click("project-trash-cancel", cx);
+    }).unwrap();
+    assert_eq!(read().projects.len(), 1);
+    assert!(repo.join("note.txt").is_file());
     for action in ["project-cancel", "project-remove"] {
         assert_eq!(read().projects.len(), 1);
         cx.update_window(h, |_, window, cx| window.right_click(("project-row", 0usize), cx)).unwrap();
         cx.run_until_parked();
         cx.update_window(h, |_, window, cx| {
+            window.press("up", cx);
             window.press("up", cx);
             window.press("enter", cx);
         }).unwrap();
@@ -3462,4 +3478,40 @@ async fn studio_review_restores_only_unchanged_snapshot(cx: &mut TestAppContext)
     undo(cx);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
     assert_eq!(count(cx), Some(0));
+}
+
+#[gpui_kit::test]
+#[ignore = "moves a disposable test folder to the OS Trash"]
+async fn sidebar_project_trash(cx: &mut TestAppContext) {
+    let dir = scratch("project-trash");
+    let data = dir.join("data");
+    let current = dir.join("current");
+    let name = format!("mojipad-trash-test-{}", std::process::id());
+    let repo = dir.join(&name);
+    std::fs::create_dir_all(&current).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("file.txt"), "disposable").unwrap();
+    let (h, view) = open(cx, &data, vec![current.clone()]).await;
+    cx.update_window(h, |_, w, cx| {
+        view.update(cx, |v, cx| v.save_project("Alias", &repo, w, cx));
+        w.click("side-projects", cx);
+        w.right_click(("project-row", 0usize), cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(h, |_, w, cx| {
+        w.press("up", cx);
+        w.press("enter", cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(h, |_, w, cx| {
+        w.input(&name, cx);
+        w.click("project-trash", cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("project-row", 0usize)).is_none());
+    }).unwrap();
+    assert!(!repo.exists());
+    assert!(current.is_dir());
+    let list = mojipad_core::projects::ProjectList::load(&data.join("saved-projects.json")).unwrap();
+    assert!(list.projects.is_empty());
+    assert_eq!(list.excluded_folders.len(), 1);
 }

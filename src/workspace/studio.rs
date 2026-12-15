@@ -148,6 +148,13 @@ impl Studio {
     }
 }
 impl Workspace {
+    pub(super) fn has_parked_terminal(&self, root: &Path, cx: &App) -> bool {
+        self.studio.parked.iter().any(|(path, (_, terms))| {
+            path.as_ref().is_some_and(|p| p.starts_with(root))
+                && terms.views.iter().any(|v| v.read(cx).session.shared.exit().is_none())
+        })
+    }
+
     pub(super) fn project_go_root(&self) -> Option<PathBuf> {
         self.studio
             .state

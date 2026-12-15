@@ -438,11 +438,16 @@ impl Workspace {
             let (folder, label) = (dir.clone(), name.clone());
             let menu = move |menu: PopupMenu, window: &mut Window, _: &mut Context<PopupMenu>| {
                 let (rename, remove, initial, title) = (folder.clone(), folder.clone(), label.clone(), label.clone());
+                let (trash, project) = (folder.clone(), label.clone());
                 menu.item(PopupMenuItem::new(tr("重命名…", "Rename…")).on_click(window.listener_for(&view, move |this, _, window, cx| {
                     this.name_project_dialog(rename.clone(), initial.clone(), true, window, cx);
                 })))
                 .item(PopupMenuItem::new(tr("从列表移除…", "Remove from List…")).on_click(window.listener_for(&view, move |this, _, window, cx| {
                     this.remove_project_dialog(remove.clone(), title.clone(), window, cx);
+                })))
+                .separator()
+                .item(PopupMenuItem::new(tr("删除项目文件夹…", "Delete Project Folder…")).on_click(window.listener_for(&view, move |this, _, window, cx| {
+                    this.trash_project_dialog(trash.clone(), project.clone(), window, cx);
                 })))
             };
             let here = dir.clone();
@@ -466,7 +471,7 @@ impl Workspace {
                         .on_click(cx.listener(move |this, _, window, cx| this.open_project_row(other.clone(), true, window, cx)))
                 ).child(div().flex_1()).child(
                     Button::new(("project-actions", i)).ghost().xsmall().icon(IconName::Ellipsis)
-                        .tooltip(tr("重命名或移除项目", "Rename or remove project")).dropdown_menu(menu.clone())
+                        .tooltip(tr("项目操作", "Project actions")).dropdown_menu(menu.clone())
                 ))
                 .context_menu(menu)
                 .into_any_element()

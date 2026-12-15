@@ -264,6 +264,9 @@ while keeping AI chat open on the right.
 name, path or `#tag`, then choose Open to switch in place or New Window to
 keep your current window. Click ⋯ or right-click a project to rename it
 or remove it from the list. Both actions leave the folder untouched.
+To remove local files too, choose **Delete Project Folder…**, check the full
+path and type the actual folder name. Confirm to move the entire folder,
+including uncommitted changes, to the system Trash.
 Removed folders stay out of Git and recent project suggestions until you
 add them back with Save as Project. For quick switching, press ⌥⌘P or click the
 project name above the file tree. As in VS Code's Project Manager, save the open
