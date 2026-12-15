@@ -621,10 +621,12 @@ pub(super) enum Agent {
 }
 
 impl Agent {
-    fn command(self) -> &'static str {
-        match self {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex",
+    fn command(self, resume: bool) -> &'static str {
+        match (self, resume) {
+            (Agent::Claude, true) => "claude --continue",
+            (Agent::Codex, true) => "codex resume --last",
+            (Agent::Claude, false) => "claude",
+            (Agent::Codex, false) => "codex",
         }
     }
     fn name(self) -> &'static str {
@@ -680,13 +682,20 @@ impl Workspace {
         }
     }
 
+    // Only a project gives us a stable directory. Never resume in a loose
+    // file's parent or the fallback home directory.
+    fn resume_agent(&self) -> bool {
+        self.sidebar.root.is_some() && self.settings.terminal_auto_resume
+    }
+
     /// Open a terminal in the folder (or the file's folder), maybe running an agent.
     pub(super) fn new_terminal(&mut self, agent: Option<Agent>, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_terminal_in(None, agent, window, cx);
+        let resume = self.resume_agent();
+        self.new_terminal_in(None, agent.map(|a| (a, resume)), window, cx);
     }
 
     /// A terminal in `dir` (the folder, or the file's folder, by default).
-    pub(super) fn new_terminal_in(&mut self, dir: Option<PathBuf>, agent: Option<Agent>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn new_terminal_in(&mut self, dir: Option<PathBuf>, agent: Option<(Agent, bool)>, window: &mut Window, cx: &mut Context<Self>) {
         let remote = if dir.is_none() { self.remote_shell() } else { None };
         let cwd = dir.or_else(|| self.default_root()).or_else(dirs::home_dir);
         // A folder on a server: the terminal is there too.
@@ -702,11 +711,11 @@ impl Workspace {
                 return;
             }
         };
-        if let Some(a) = agent {
-            session.write(format!("{}\r", a.command()).into_bytes());
+        if let Some((a, resume)) = agent {
+            session.write(format!("{}\r", a.command(resume)).into_bytes());
         }
         let name = match agent {
-            Some(a) => a.name().to_string(),
+            Some((a, _)) => a.name().to_string(),
             None => program
                 .as_ref()
                 .map(|(p, _)| p.as_str())
@@ -906,6 +915,7 @@ impl Workspace {
             );
         }
         let view = cx.entity();
+        let resume = self.resume_agent();
         bar = bar
             .child(
                 Button::new("term-new")
@@ -919,8 +929,27 @@ impl Workspace {
                 Button::new("term-agents").xsmall().ghost().icon(IconName::ChevronDown).tooltip(tr("运行 AI 助手", "Run an AI agent")).dropdown_menu_with_anchor(
                     Anchor::TopLeft,
                     move |menu: PopupMenu, window, _| {
-                        menu.item(PopupMenuItem::new("Claude Code").on_click(window.listener_for(&view, |this, _, window, cx| this.new_terminal(Some(Agent::Claude), window, cx))))
-                            .item(PopupMenuItem::new("Codex").on_click(window.listener_for(&view, |this, _, window, cx| this.new_terminal(Some(Agent::Codex), window, cx))))
+                        let mut menu = menu;
+                        for agent in [Agent::Claude, Agent::Codex] {
+                            let label = if resume {
+                                format!("{} · {}", agent.name(), tr("继续上次对话", "Resume last chat"))
+                            } else {
+                                agent.name().to_string()
+                            };
+                            menu = menu.item(PopupMenuItem::new(label).on_click(window.listener_for(&view, move |this, _, window, cx| {
+                                this.new_terminal(Some(agent), window, cx)
+                            })));
+                        }
+                        if resume {
+                            menu = menu.separator();
+                            for agent in [Agent::Claude, Agent::Codex] {
+                                let label = format!("{} · {}", agent.name(), tr("新对话", "New chat"));
+                                menu = menu.item(PopupMenuItem::new(label).on_click(window.listener_for(&view, move |this, _, window, cx| {
+                                    this.new_terminal_in(None, Some((agent, false)), window, cx)
+                                })));
+                            }
+                        }
+                        menu
                     },
                 ),
             )

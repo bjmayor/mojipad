@@ -1242,6 +1242,39 @@ fn wait_for(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -
 
 #[cfg(unix)]
 #[gpui_kit::test]
+async fn terminal_agents_resume_in_project_only(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    use mojipad::actions::{RunClaude, RunCodex};
+    let dir = scratch("agent-resume");
+    let shell = dir.join("record-command");
+    let file = dir.join("loose.txt");
+    std::fs::write(&file, "").unwrap();
+    // Record exactly what the terminal receives without starting a real agent.
+    std::fs::write(&shell, "#!/bin/sh\nread -r line\nprintf '%s' \"$line\" > launch.txt\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![file]).await;
+    cx.update(|cx| view.update(cx, |w, _| w.set_terminal_shell(Some(shell.to_string_lossy().into_owned()))));
+    let launched = |path: &Path, expected: &str| std::fs::read_to_string(path.join("launch.txt")).is_ok_and(|s| s == expected);
+    cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(RunClaude), cx)).unwrap();
+    assert!(wait_for(cx, |_| launched(&dir, "claude")));
+    for (name, expected) in [("first project", "claude --continue"), ("第二个项目", "codex resume --last")] {
+        let project = dir.join(name);
+        std::fs::create_dir_all(&project).unwrap();
+        cx.update_window(h, |_, window, cx| {
+            view.update(cx, |w, cx| w.open_folder(project.clone(), window, cx));
+            if name == "first project" {
+                window.dispatch_action(Box::new(RunClaude), cx);
+            } else {
+                window.dispatch_action(Box::new(RunCodex), cx);
+            }
+        }).unwrap();
+        assert!(wait_for(cx, |_| launched(&project, expected)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
 async fn terminal_runs_commands_and_reloads_changed_files(cx: &mut TestAppContext) {
     let dir = scratch("terminal");
     let data = dir.join("data");

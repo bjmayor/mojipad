@@ -101,6 +101,8 @@ struct Settings {
     terminal_shell: Option<String>,
     /// Selecting text in the terminal copies it.
     terminal_copy_on_select: bool,
+    /// Continue the most recent CLI conversation in the open project.
+    terminal_auto_resume: bool,
     /// Underline AI tells in prose (View → Mark AI Tells).
     tells: bool,
     /// Remove AI Tells sends passages of the book's own chapters as style
@@ -125,6 +127,7 @@ impl Default for Settings {
             ai: Default::default(),
             terminal_shell: None,
             terminal_copy_on_select: true,
+            terminal_auto_resume: true,
             tells: false,
             style_samples: None,
             sensitive: false,

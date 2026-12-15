@@ -218,7 +218,10 @@ shared and change everywhere at once.
 
 **Terminal** (⌃\`, View → Terminal): your shell in a panel under the editor,
 in the folder you opened — run Claude Code, Codex or any CLI there (the ⌄
-next to + starts one). Files they change reload in the editor while you
+next to + starts one). In an open project, launching Claude Code or Codex
+continues its latest conversation in that directory. Choose New chat in
+the ⌄ menu to start fresh or set `terminal_auto_resume` to `false` to
+disable automatic resume. Files they change reload in the editor while you
 watch (unless you have unsaved edits there), and the file tree and Source
 Control follow. Full colors, Chinese input, mouse selection that copies as
 you select (⌘V pastes, ⌘K clears; in programs that use the mouse, such as
