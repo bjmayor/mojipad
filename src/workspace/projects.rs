@@ -1,6 +1,8 @@
 //! Saved projects, Project Manager style: save the open folder under a
 //! name, edit the list as JSON, import VS Code's list.
 
+use std::path::{Path, PathBuf};
+
 use gpui_kit::component::{
     WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -29,6 +31,11 @@ impl Workspace {
         self.saved.borrow_mut().reload();
         let home = dirs::home_dir();
         let initial = self.saved.borrow().list.find(&root, home.as_deref()).map(|p| p.name.clone()).unwrap_or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        self.name_project_dialog(root, initial, false, window, cx);
+    }
+
+    pub(super) fn name_project_dialog(&mut self, root: PathBuf, initial: String, rename: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let home = dirs::home_dir();
         let input = cx.new(|cx| {
             let mut st = InputState::new(window, cx);
             st.set_value(initial, window, cx);
@@ -40,7 +47,7 @@ impl Workspace {
         window.open_dialog(cx, move |dialog, _, _| {
             let (v, i, root) = (view.clone(), input2.clone(), root.clone());
             dialog
-                .title(tr("存为项目", "Save as Project"))
+                .title(if rename { tr("重命名项目", "Rename Project") } else { tr("存为项目", "Save as Project") })
                 .child(v_flex().gap_2().child(div().text_sm().child(path.clone())).child(Input::new(&input2)))
                 .footer(
                     h_flex()
@@ -58,19 +65,58 @@ impl Workspace {
                         })),
                 )
         });
-        input.update(cx, |i, cx| i.focus(window, cx));
+        input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all(window, cx);
+        });
     }
 
-    pub fn save_project(&mut self, name: &str, root: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn save_project(&mut self, name: &str, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let home = dirs::home_dir();
-        let r = {
-            let mut s = self.saved.borrow_mut();
-            s.reload();
-            s.list.save_project(name, root, home.as_deref());
-            s.save()
+        self.change_project(|list| list.save_project(name, root, home.as_deref()),
+            format!("{}「{name}」", tr("已存为项目", "Saved as project ")), window, cx);
+    }
+
+    pub(super) fn remove_project_dialog(&self, root: PathBuf, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity();
+        let path = projects::tilde(&root, dirs::home_dir().as_deref());
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (view, root) = (view.clone(), root.clone());
+            dialog
+                .title(tr("从项目列表移除？", "Remove from project list?"))
+                .child(v_flex().gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+                    .child(div().text_sm().child(path.clone()))
+                    .child(tr("只移除列表中的项目，保留磁盘上的文件夹和文件。", "The folder and its files will stay on disk.")))
+                .footer(h_flex().w_full().gap_2().justify_end()
+                    .child(Button::new("project-cancel").label(tr("取消", "Cancel")).on_click(|_, window, cx| window.close_dialog(cx)))
+                    .child(Button::new("project-remove").danger().label(tr("从列表移除", "Remove from List")).on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        view.update(cx, |this, cx| {
+                            this.change_project(|list| list.remove_project(&root, dirs::home_dir().as_deref()),
+                                tr("已从项目列表移除", "Removed from project list").to_string(), window, cx);
+                        });
+                    })))
+        });
+    }
+
+    fn change_project(&mut self, edit: impl FnOnce(&mut projects::ProjectList), message: String, window: &mut Window, cx: &mut Context<Self>) {
+        let result = {
+            let mut saved = self.saved.borrow_mut();
+            saved.reload();
+            if let Some(error) = &saved.error {
+                Err(error.clone())
+            } else {
+                let previous = saved.list.clone();
+                edit(&mut saved.list);
+                saved.save().inspect_err(|_| saved.list = previous)
+            }
         };
-        match r {
-            Ok(()) => window.push_notification(Notification::success(format!("{}「{name}」", tr("已存为项目", "Saved as project "))), cx),
+        match result {
+            Ok(()) => {
+                self.refresh_project_views(cx);
+                window.push_notification(Notification::success(message), cx);
+            }
             Err(e) => self.notify_error(e, window, cx),
         }
     }

@@ -10,7 +10,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -183,7 +183,6 @@ impl ProjectPanel {
             append_details(&mut names, &query, self.rows.iter().map(|r| r.1.as_str()), self.rows.len());
             names.into_iter().map(|(i, _)| i).collect()
         };
-        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 }
 
@@ -214,6 +213,7 @@ impl Workspace {
             let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) && let Some(panel) = &mut this.sidebar.projects {
                     panel.filter(cx);
+                    panel.scroll.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
             });
@@ -283,11 +283,22 @@ impl Workspace {
                 let Some(panel) = &this.sidebar.projects else { return Vec::new() };
                 range.filter_map(|i| {
                     let (name, detail, QuickTarget::Project(dir)) = panel.rows.get(*panel.matches.get(i)?)? else { return None };
+                    let view = cx.entity();
+                    let (folder, label) = (dir.clone(), name.clone());
+                    let menu = move |menu: PopupMenu, window: &mut Window, _: &mut Context<PopupMenu>| {
+                        let (rename, remove, initial, title) = (folder.clone(), folder.clone(), label.clone(), label.clone());
+                        menu.item(PopupMenuItem::new(tr("重命名…", "Rename…")).on_click(window.listener_for(&view, move |this, _, window, cx| {
+                            this.name_project_dialog(rename.clone(), initial.clone(), true, window, cx);
+                        })))
+                        .item(PopupMenuItem::new(tr("从列表移除…", "Remove from List…")).on_click(window.listener_for(&view, move |this, _, window, cx| {
+                            this.remove_project_dialog(remove.clone(), title.clone(), window, cx);
+                        })))
+                    };
                     let here = dir.clone();
                     let other = dir.clone();
                     let path = detail.clone();
                     Some(v_flex()
-                        .id(("project-row", i))
+                        .id(("project-row", i)).test_support()
                         .w_full().h(px(82.)).px_2().py_1().gap_0p5()
                         .border_b_1().border_color(cx.theme().border)
                         .hover(|d| d.bg(cx.theme().list_hover))
@@ -300,7 +311,12 @@ impl Workspace {
                         ).child(
                             Button::new(("project-new", i)).xsmall().label(tr("新窗口打开", "New Window"))
                                 .on_click(cx.listener(move |this, _, window, cx| this.open_project_row(other.clone(), true, window, cx)))
-                        )).into_any_element())
+                        ).child(div().flex_1()).child(
+                            Button::new(("project-actions", i)).ghost().xsmall().icon(IconName::Ellipsis)
+                                .tooltip(tr("重命名或移除项目", "Rename or remove project")).dropdown_menu(menu.clone())
+                        ))
+                        .context_menu(menu)
+                        .into_any_element())
                 }).collect()
             }),
         ).track_scroll(&panel.scroll).flex_1();
@@ -875,6 +891,7 @@ impl Workspace {
                 rows.push((name, d, tags, ""));
             }
         }
+        seen.extend(saved.list.excluded_paths(home));
         for d in history.iter().filter(|d| d.is_dir()) {
             if !seen.contains(d) {
                 seen.push(d.clone());
@@ -906,6 +923,34 @@ impl Workspace {
             .collect()
     }
 
+    pub(super) fn refresh_project_views(&mut self, cx: &mut Context<Self>) {
+        if crate::windows::managed(cx) {
+            cx.defer(Self::refresh_all_project_lists);
+        } else {
+            self.refresh_project_lists(cx);
+        }
+    }
+
+    fn refresh_all_project_lists(cx: &mut App) {
+        for view in crate::windows::workspaces(cx) {
+            view.update(cx, |w, cx| w.refresh_project_lists(cx));
+        }
+    }
+
+    fn refresh_project_lists(&mut self, cx: &mut Context<Self>) {
+        self.refresh_project_panel(cx);
+        if self.quick.open && self.quick.projects {
+            let items = self.project_items(cx);
+            self.quick.labels = items.iter().map(|i| i.0.clone()).collect();
+            self.quick.details = items.iter().map(|i| i.1.clone()).collect();
+            self.quick.targets = items.into_iter().map(|i| i.2).collect();
+            let selected = self.quick.selected;
+            self.quick_filter(cx);
+            self.quick.selected = selected.min(self.quick.results.len().saturating_sub(1));
+            self.quick.project_scroll.scroll_to_item(self.quick.selected);
+        }
+    }
+
     /// Look for repositories under the base folders (in the background,
     /// at most every two minutes); the open switcher updates when done.
     fn scan_git_projects(&mut self, cx: &mut Context<Self>) {
@@ -934,25 +979,11 @@ impl Workspace {
                 s.git_at = Some(std::time::Instant::now());
                 s.scanning = false;
             }
-            // Other windows can join this shared scan while it is running.
             cx.update(|cx| {
-                for view in crate::windows::workspaces(cx) {
-                    view.update(cx, |w, cx| w.refresh_project_panel(cx));
-                }
-            });
-            let _ = this.update(cx, |w, cx| {
-                if !crate::windows::managed(cx) {
-                    w.refresh_project_panel(cx);
-                }
-                if w.quick.open && w.quick.projects {
-                    let items = w.project_items(cx);
-                    w.quick.labels = items.iter().map(|i| i.0.clone()).collect();
-                    w.quick.details = items.iter().map(|i| i.1.clone()).collect();
-                    w.quick.targets = items.into_iter().map(|i| i.2).collect();
-                    let selected = w.quick.selected;
-                    w.quick_filter(cx);
-                    w.quick.selected = selected.min(w.quick.results.len().saturating_sub(1));
-                    w.quick.project_scroll.scroll_to_item(w.quick.selected);
+                if crate::windows::managed(cx) {
+                    Self::refresh_all_project_lists(cx);
+                } else if let Some(view) = this.upgrade() {
+                    view.update(cx, |w, cx| w.refresh_project_lists(cx));
                 }
             });
         })

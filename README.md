@@ -251,7 +251,10 @@ while keeping AI chat open on the right.
 
 **Projects** Select Projects next to Problems in the sidebar. Search by
 name, path or `#tag`, then choose Open to switch in place or New Window to
-keep your current window. For quick switching, press ⌥⌘P or click the
+keep your current window. Click ⋯ or right-click a project to rename it
+or remove it from the list. Both actions leave the folder untouched.
+Removed folders stay out of Git and recent project suggestions until you
+add them back with Save as Project. For quick switching, press ⌥⌘P or click the
 project name above the file tree. As in VS Code's Project Manager, save the open
 folder under a name (File → Projects → Save as Project…), edit the list as
 JSON with tags, and give Git base folders whose repositories all count as

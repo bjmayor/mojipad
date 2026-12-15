@@ -33,6 +33,9 @@ fn default_depth() -> usize {
 pub struct ProjectList {
     #[serde(default)]
     pub projects: Vec<Project>,
+    /// Folders removed from the picker must not reappear via history or Git discovery.
+    #[serde(default, rename = "excludedFolders", skip_serializing_if = "Vec::is_empty")]
+    pub excluded_folders: Vec<String>,
     /// Every Git repository under these folders is a project too.
     #[serde(default, rename = "gitBaseFolders")]
     pub git_base_folders: Vec<String>,
@@ -46,7 +49,7 @@ pub struct ProjectList {
 
 impl Default for ProjectList {
     fn default() -> Self {
-        ProjectList { projects: Vec::new(), git_base_folders: Vec::new(), git_max_depth: default_depth(), vscode_imported: false }
+        ProjectList { projects: Vec::new(), excluded_folders: Vec::new(), git_base_folders: Vec::new(), git_max_depth: default_depth(), vscode_imported: false }
     }
 }
 
@@ -74,8 +77,25 @@ impl ProjectList {
         self.projects.iter().find(|p| same_dir(&expand(&p.root_path, home), dir))
     }
 
+    pub fn excluded_paths(&self, home: Option<&Path>) -> impl Iterator<Item = PathBuf> {
+        self.excluded_folders.iter().map(move |p| crate::file::canonical(&expand(p, home)))
+    }
+
+    /// Remove the exact folder, including aliases, without touching its contents.
+    pub fn remove_project(&mut self, dir: &Path, home: Option<&Path>) {
+        self.projects.retain(|p| !same_dir(&expand(&p.root_path, home), dir));
+        if !self.excluded_folders.iter().any(|p| same_dir(&expand(p, home), dir)) {
+            self.excluded_folders.push(tilde(dir, home));
+        }
+    }
+
+    fn include_folder(&mut self, dir: &Path, home: Option<&Path>) {
+        self.excluded_folders.retain(|p| !same_dir(&expand(p, home), dir));
+    }
+
     /// Save `dir` as `name` (renaming it if it's saved already).
     pub fn save_project(&mut self, name: &str, dir: &Path, home: Option<&Path>) {
+        self.include_folder(dir, home);
         let name = name.trim().to_string();
         if let Some(p) = self.projects.iter_mut().find(|p| same_dir(&expand(&p.root_path, home), dir)) {
             p.name = name;
@@ -93,6 +113,7 @@ impl ProjectList {
             if self.projects.iter().any(|q| same_dir(&expand(&q.root_path, home), &root)) {
                 continue;
             }
+            self.include_folder(&root, home);
             self.projects.push(p.clone());
             added += 1;
         }
@@ -145,11 +166,12 @@ pub struct Entry {
 pub fn overview(list: &ProjectList, history: &[PathBuf], git: &[PathBuf], vscode: &[VsCodeProjects], home: Option<&Path>) -> Vec<Entry> {
     let now = std::time::SystemTime::now();
     let history: Vec<PathBuf> = history.iter().map(|p| crate::file::canonical(p)).collect();
+    let excluded: Vec<_> = list.excluded_paths(home).collect();
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut out = Vec::new();
     let mut push = |name: String, dir: PathBuf, tags: Vec<String>, source: &'static str, disabled: bool| {
         let dir = crate::file::canonical(&dir);
-        if seen.contains(&dir) {
+        if seen.contains(&dir) || (source != "saved" && excluded.contains(&dir)) {
             return;
         }
         let missing = !dir.is_dir();
@@ -263,8 +285,10 @@ pub fn apply(list: &ProjectList, changes: &serde_json::Value, home: Option<&Path
         match hits.len() {
             0 => return Err(format!("no saved project is named or at \"{r}\"")),
             1 => {
-                let p = list.projects.remove(hits[0]);
+                let p = &list.projects[hits[0]];
+                let dir = expand(&p.root_path, home);
                 done.push(format!("- {} ({})", p.name, p.root_path));
+                list.remove_project(&dir, home);
             }
             n => return Err(format!("{n} saved projects are named \"{r}\"; remove by path instead")),
         }
@@ -277,6 +301,7 @@ pub fn apply(list: &ProjectList, changes: &serde_json::Value, home: Option<&Path
                 return Err(format!("{path} is not a folder"));
             }
             let dir = crate::file::canonical(&dir);
+            list.include_folder(&dir, home);
             let given = a["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
             let tags = strs(&a["tags"]);
             match list.projects.iter_mut().find(|p| same_dir(&expand(&p.root_path, home), &dir)) {
@@ -541,6 +566,31 @@ mod tests {
         let json = serde_json::to_string(&all[1]).unwrap();
         assert!(json.contains("\"tags\":[\"web\"]") && !json.contains("missing"), "{json}");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn removal_survives_discovery_and_readding_by_path() {
+        let home = scratch("excluded");
+        let roots = [home.join("one/shop"), home.join("two/shop")];
+        for root in &roots {
+            fs::create_dir_all(root.join(".git")).unwrap();
+        }
+        let mut list = ProjectList::default();
+        list.save_project("Shop", &roots[1], Some(&home));
+        // The first repo is only a candidate. Removing it must not affect the other.
+        list.remove_project(&roots[0], Some(&home));
+        let file = home.join("projects.json");
+        list.save(&file).unwrap();
+        let list = ProjectList::load(&file).unwrap();
+        let git = scan_git(std::slice::from_ref(&home), 3, &AtomicBool::new(false));
+        assert_eq!(git.len(), 2);
+        let rows = overview(&list, &roots, &git, &[], Some(&home));
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].path.ends_with("two/shop"));
+        let (restored, _) = apply(&list, &serde_json::json!({"add":[{"path":"~/one/shop"}]}), Some(&home)).unwrap();
+        assert!(restored.excluded_folders.is_empty());
+        assert_eq!(restored.projects.len(), 2);
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]

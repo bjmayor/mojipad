@@ -2366,6 +2366,61 @@ async fn projects_reopen_with_their_files(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn sidebar_project_rename_and_remove(cx: &mut TestAppContext) {
+    let dir = scratch("project-edit");
+    let (data, current, repo) = (dir.join("data"), dir.join("current"), dir.join("code/shop"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&current).unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join("note.txt"), "keep me").unwrap();
+    let file = data.join("saved-projects.json");
+    let saved = serde_json::json!({"projects":[{"name":"Shop","rootPath":repo,"tags":["work"]}],"gitBaseFolders":[dir.join("code")]});
+    std::fs::write(&file, saved.to_string()).unwrap();
+    let (h, view) = open(cx, &data, vec![current]).await;
+    cx.update_window(h, |_, window, cx| {
+        window.click("side-projects", cx);
+        window.click(("project-actions", 0usize), cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(h, |_, window, cx| {
+        window.press("down", cx);
+        window.press("enter", cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(h, |_, window, cx| {
+        window.press("secondary-a", cx);
+        window.input("新名称", cx);
+        window.click("project-ok", cx);
+    }).unwrap();
+    let read = || mojipad_core::projects::ProjectList::load(&file).unwrap();
+    assert_eq!(read().projects[0].name, "新名称");
+    assert_eq!(read().projects[0].tags, ["work"]);
+    for action in ["project-cancel", "project-remove"] {
+        assert_eq!(read().projects.len(), 1);
+        cx.update_window(h, |_, window, cx| window.right_click(("project-row", 0usize), cx)).unwrap();
+        cx.run_until_parked();
+        cx.update_window(h, |_, window, cx| {
+            window.press("up", cx);
+            window.press("enter", cx);
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update_window(h, |_, window, cx| window.click(action, cx)).unwrap();
+    }
+    assert!(read().projects.is_empty());
+    assert_eq!(std::fs::read_to_string(repo.join("note.txt")).unwrap(), "keep me");
+    cx.update_window(h, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("project-row", 0usize)).is_none());
+        view.update(cx, |w, cx| w.open_project_switcher(window, cx));
+    }).unwrap();
+    assert!(cx.update(|cx| view.read(cx).quick_rows()).is_empty());
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.save_project("Back", &repo, window, cx))).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).quick_rows())[0].0, "Back");
+    assert!(read().excluded_folders.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
 async fn sidebar_projects_and_outline(cx: &mut TestAppContext) {
     use mojipad::windows;
     let dir = scratch("side-projects");
