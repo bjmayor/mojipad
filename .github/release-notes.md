@@ -1,6 +1,11 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### 0.18.1
+
+- Launch Claude Code or Codex in a project to continue its last conversation in that directory. Choose **New chat** in the terminal menu to start fresh, or set `terminal_auto_resume` to `false`.
+  在项目里点击启动 Claude Code 或 Codex，自动继续该工具在当前目录的最近一次对话。可从终端下拉菜单选择「新对话」，或将 `terminal_auto_resume` 设为 `false` 关闭自动续聊。
+
 ### 0.18.0
 
 - **Switch Project** now sits beside the tabs and shows the current folder even with the sidebar hidden. Search by name, path or `#tag`, then scroll or use the arrow keys to browse long lists.
