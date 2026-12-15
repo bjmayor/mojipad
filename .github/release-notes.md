@@ -1,6 +1,11 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### 0.18.0
+
+- **Switch Project** now sits beside the tabs and shows the current folder even with the sidebar hidden. Search by name, path or `#tag`, then scroll or use the arrow keys to browse long lists.
+  **切换项目**按钮常驻标签页左侧，收起侧栏也能看到当前文件夹。可按名称、路径或 `#标签` 搜索，项目多时可以滚动浏览，列表也会跟随方向键选中的项目。
+
 ### 0.17.2
 
 - Terminal: selecting text copies it, no ⌘C needed (setting `terminal_copy_on_select`, on by default). Claude Code and other programs that use the mouse can now select by dragging; hold ⇧ or ⌥ to select in the terminal itself.
