@@ -1,6 +1,19 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### 0.20.0
+
+- Open **Tools** in the title bar and dock it on either side or below the editor. Save project preferences for layout, font, theme and the run shortcut. Projects now groups related repositories and worktrees. Press ⌘⌥⇧P to return to the previous project.
+  从标题栏打开「工具」，可停靠在左右侧或底部。布局、字体、主题和运行快捷键可按项目设置。「项目」支持关联仓库和工作树分组，按 ⌘⌥⇧P 切回上一个项目。
+- **F5** runs the project, **F6** filters tests at the cursor and **Shift+F5** repeats the last task. Split terminals, save commands and jump from diagnostics. Debug via LLDB, Delve or pdb.
+  **F5** 运行项目，**F6** 筛选当前测试，**Shift+F5** 重跑。支持终端分屏、命令收藏、报错跳转和 LLDB、Delve、pdb 调试。
+- **AI Tasks** shows chat activity and estimates CLI agent status from terminal output. **Review** compares two Git snapshots, including manual edits. Inspect, keep or restore each file.
+  「AI 任务」汇总内置聊天状态，并根据终端输出估计助手状态。「修改审查」对比两次 Git 快照，包含期间的手动编辑，可逐文件查看差异、接受或回滚。
+- Explore definitions, callers, bookmarks and navigation history. Search across projects, match API paths to Go handlers and HTTP files, manage Git worktrees and query PostgreSQL, MySQL or Redis using installed clients.
+  新增定义预览、调用树、书签和导航历史。支持跨项目搜索、关联 Go 路由与 HTTP 文件、管理 Git 工作树，以及通过本机客户端查询 PostgreSQL、MySQL 和 Redis。
+- Navigate GDScript, inspect and run Godot scenes, follow Markdown backlinks and check story timelines and conflicting facts using structured notes.
+  支持 GDScript 导航、Godot 场景查看与运行、Markdown 双链和基于结构化笔记的小说时间线与设定检查。
+
 ### 0.19.1
 
 - In **Projects**, click ⋯ or right-click a project to rename it or remove it from the list. Renaming keeps its tags. Removing leaves the folder on disk and keeps it out of recent and Git suggestions. Use Save as Project to add it back.
