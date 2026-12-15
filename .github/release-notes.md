@@ -1,6 +1,11 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### 0.20.1
+
+- In **Projects**, click ⋯ or right-click a project and choose **Delete Project Folder…**. Check the full path and type the actual folder name to move the entire folder, including uncommitted changes, to the system Trash. **Remove from List** still keeps all files on disk.
+  在「项目」中点击「⋯」或右键选择「删除项目文件夹…」。核对完整路径并输入实际文件夹名后，整个目录连同未提交的修改会移到系统废纸篓。「从列表移除」仍会保留磁盘文件。
+
 ### 0.20.0
 
 - Open **Tools** in the title bar and dock it on either side or below the editor. Save project preferences for layout, font, theme and the run shortcut. Projects now groups related repositories and worktrees. Press ⌘⌥⇧P to return to the previous project.
