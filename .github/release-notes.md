@@ -1,6 +1,11 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### 0.19.1
+
+- In **Projects**, click ⋯ or right-click a project to rename it or remove it from the list. Renaming keeps its tags. Removing leaves the folder on disk and keeps it out of recent and Git suggestions. Use Save as Project to add it back.
+  在侧栏「项目」里点击「⋯」或右键点击项目，可重命名或从列表移除。改名保留标签，移除保留磁盘文件，最近记录和 Git 扫描也不会再列出该项目。打开文件夹后选择「存为项目」即可重新添加。
+
 ### 0.19.0
 
 - **Projects** sits next to Problems in the sidebar. Search by name, path or `#tag` and open a project in this window or a new one.
