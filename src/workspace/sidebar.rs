@@ -18,6 +18,9 @@ use gpui_kit::*;
 use mojipad_core::tree::{self, DirEntry};
 use mojipad_core::{folder, fuzzy};
 
+mod groups;
+use groups::{Group, Item};
+
 use super::Workspace;
 use crate::i18n::tr;
 
@@ -169,20 +172,32 @@ struct ProjectPanel {
     input: Entity<InputState>,
     _sub: Subscription,
     rows: Vec<(String, String, QuickTarget)>,
-    matches: Vec<usize>,
-    scroll: UniformListScrollHandle,
+    items: Vec<Item>,
+    count: usize,
+    expanded: BTreeSet<Group>,
+    roots: HashMap<PathBuf, PathBuf>,
+    status: HashMap<PathBuf, String>,
+    agents: HashMap<PathBuf, String>,
+    scan: Option<Task<()>>,
+    probes: HashMap<PathBuf, Task<()>>,
+    scroll: ListState,
 }
 
 impl ProjectPanel {
     fn filter(&mut self, cx: &App) {
         let query = self.input.read(cx).value();
-        self.matches = if query.trim().is_empty() {
-            (0..self.rows.len()).collect()
+        let top = self.scroll.logical_scroll_top();
+        self.items = if query.trim().is_empty() {
+            self.count = self.rows.len();
+            groups::grouped(&self.rows, &self.roots, &self.expanded)
         } else {
             let mut names = fuzzy::rank(&query, self.rows.iter().map(|r| r.0.as_str()), self.rows.len());
             append_details(&mut names, &query, self.rows.iter().map(|r| r.1.as_str()), self.rows.len());
-            names.into_iter().map(|(i, _)| i).collect()
+            self.count = names.len();
+            names.into_iter().map(|(i, _)| Item::Project(i)).collect()
         };
+        self.scroll.reset(self.items.len());
+        self.scroll.scroll_to(top);
     }
 }
 
@@ -213,12 +228,14 @@ impl Workspace {
             let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) && let Some(panel) = &mut this.sidebar.projects {
                     panel.filter(cx);
-                    panel.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    panel.scroll.scroll_to_reveal_item(0);
                     cx.notify();
                 }
             });
             self.sidebar.projects = Some(ProjectPanel {
-                input, _sub: sub, rows: Vec::new(), matches: Vec::new(), scroll: UniformListScrollHandle::new(),
+                input, _sub: sub, rows: Vec::new(), items: Vec::new(), count: 0,
+                expanded: BTreeSet::new(), roots: HashMap::new(), status: HashMap::new(), agents: HashMap::new(),
+                scan: None, probes: HashMap::new(), scroll: ListState::new(0, ListAlignment::Top, px(100.)),
             });
         }
         self.refresh_project_panel(cx);
@@ -232,14 +249,127 @@ impl Workspace {
             return;
         }
         let rows = self.project_items(cx);
-        if let Some(panel) = &mut self.sidebar.projects {
-            panel.rows = rows;
-            panel.filter(cx);
-            cx.notify();
+        let paths: Vec<_> = rows.iter().filter_map(|(_, _, target)| match target {
+            QuickTarget::Project(p) => Some(p.clone()),
+            _ => None,
+        }).chain(self.sidebar.root.clone()).collect();
+        let mut agents = HashMap::new();
+        self.project_agent_labels(&mut agents, cx);
+        for other in crate::windows::workspaces(cx) {
+            if other.entity_id() != cx.entity_id() {
+                other.read(cx).project_agent_labels(&mut agents, cx);
+            }
+        }
+        let Some(panel) = &mut self.sidebar.projects else { return };
+        panel.agents = agents;
+        panel.rows = rows;
+        panel.filter(cx);
+        cx.notify();
+        let task = cx.background_executor().spawn(async move { groups::worktrees(paths) });
+        panel.scan = Some(cx.spawn(async move |this, cx| {
+            let roots = task.await;
+            let _ = this.update(cx, |w, cx| {
+                let Some(panel) = &mut w.sidebar.projects else { return };
+                panel.roots = roots;
+                panel.filter(cx);
+                let expanded = panel.expanded.clone();
+                for group in expanded {
+                    if let Group::Worktrees(root) = group {
+                        w.check_worktrees(root, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn project_agent_labels(&self, labels: &mut HashMap<PathBuf, String>, cx: &App) {
+        for terminal in &self.terms.views {
+            let terminal = terminal.read(cx);
+            if let Some(dir) = &terminal.session.cwd
+                && matches!(terminal.name.as_str(), "Claude Code" | "Codex")
+            {
+                labels.insert(dir.clone(), format!("{} {}", terminal.name, tr("终端", "terminal")));
+            }
+        }
+        if self.chat.busy && let Some(root) = &self.sidebar.root {
+            labels.insert(root.clone(), tr("AI 处理中", "AI busy").into());
         }
     }
 
-    fn open_project_row(&mut self, dir: PathBuf, new_window: bool, window: &mut Window, cx: &mut Context<Self>) {
+    // Only inspect changes for worktrees the user expands. Never run git
+    // status across the entire collection when opening the sidebar.
+    fn check_worktrees(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.sidebar.projects else { return };
+        let paths: Vec<_> = panel.rows.iter().filter_map(|(_, _, target)| match target {
+            QuickTarget::Project(dir) if panel.roots.get(dir) == Some(&root) => Some(dir.clone()),
+            _ => None,
+        }).collect();
+        for path in &paths {
+            panel.status.insert(path.clone(), tr("正在读取 Git 状态…", "Checking Git status…").to_string());
+        }
+        let key = root.clone();
+        panel.probes.insert(key, cx.spawn(async move |this, cx| {
+            for path in paths {
+                let dir = path.clone();
+                let summary = cx.background_executor().spawn(async move {
+                    let state = mojipad_core::scm::Repo::of(&dir)?.state().ok()?;
+                    Some((state.branch.clone()?, state.marks().len()))
+                }).await;
+                let _ = this.update(cx, |w, cx| {
+                    if let Some(panel) = &mut w.sidebar.projects && panel.roots.get(&path) == Some(&root) {
+                        let label = match summary {
+                            Some((branch, 0)) => format!("{branch} · {}", tr("无改动", "Clean")),
+                            Some((branch, n)) => format!("{branch} · {n} {}", tr("处改动", "changed")),
+                            None => tr("无法获取 Git 状态", "Git status unavailable").to_string(),
+                        };
+                        panel.status.insert(path, label);
+                        cx.notify();
+                    }
+                });
+            }
+        }));
+    }
+
+    fn toggle_project_group(&mut self, group: Group, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.sidebar.projects else { return };
+        let expanding = panel.expanded.insert(group.clone());
+        if !expanding {
+            panel.expanded.remove(&group);
+        }
+        panel.filter(cx);
+        if let Group::Worktrees(root) = group {
+            if expanding {
+                self.check_worktrees(root, cx);
+            } else {
+                panel.probes.remove(&root);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn previous_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saved.borrow_mut().reload();
+        let home = dirs::home_dir();
+        let excluded: BTreeSet<_> = self.saved.borrow().list.excluded_paths(home.as_deref()).collect();
+        let previous = self.projects.borrow().paths().iter()
+            .find(|p| Some(*p) != self.sidebar.root.as_ref() && !excluded.contains(*p) && p.is_dir()).cloned();
+        let Some(dir) = previous else {
+            self.open_project_switcher(window, cx);
+            return;
+        };
+        let elsewhere = crate::windows::workspaces(cx).into_iter()
+            .any(|v| v.entity_id() != cx.entity_id() && v.read(cx).folder().as_ref() == Some(&dir));
+        if elsewhere {
+            cx.defer(move |cx| crate::windows::route(vec![dir], cx));
+        } else if self.sidebar.root.is_none() {
+            self.open_folder(dir, window, cx);
+        } else {
+            self.open_project_row(dir, false, window, cx);
+        }
+    }
+
+    pub(super) fn open_project_row(&mut self, dir: PathBuf, new_window: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !dir.is_dir() {
             self.notify_error(tr("这个文件夹已经不在了。", "That folder is gone."), window, cx);
             self.refresh_project_panel(cx);
@@ -274,52 +404,73 @@ impl Workspace {
 
     fn render_project_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(panel) = &self.sidebar.projects else { return div().into_any_element() };
-        let count = panel.matches.len();
+        let count = panel.count;
         let muted = cx.theme().muted_foreground;
-        let list = uniform_list(
-            "sidebar-projects",
-            count,
-            cx.processor(|this: &mut Workspace, range: std::ops::Range<usize>, _, cx| {
-                let Some(panel) = &this.sidebar.projects else { return Vec::new() };
-                range.filter_map(|i| {
-                    let (name, detail, QuickTarget::Project(dir)) = panel.rows.get(*panel.matches.get(i)?)? else { return None };
-                    let view = cx.entity();
-                    let (folder, label) = (dir.clone(), name.clone());
-                    let menu = move |menu: PopupMenu, window: &mut Window, _: &mut Context<PopupMenu>| {
-                        let (rename, remove, initial, title) = (folder.clone(), folder.clone(), label.clone(), label.clone());
-                        menu.item(PopupMenuItem::new(tr("重命名…", "Rename…")).on_click(window.listener_for(&view, move |this, _, window, cx| {
-                            this.name_project_dialog(rename.clone(), initial.clone(), true, window, cx);
-                        })))
-                        .item(PopupMenuItem::new(tr("从列表移除…", "Remove from List…")).on_click(window.listener_for(&view, move |this, _, window, cx| {
-                            this.remove_project_dialog(remove.clone(), title.clone(), window, cx);
-                        })))
-                    };
-                    let here = dir.clone();
-                    let other = dir.clone();
-                    let path = detail.clone();
-                    Some(v_flex()
-                        .id(("project-row", i)).test_support()
-                        .w_full().h(px(82.)).px_2().py_1().gap_0p5()
-                        .border_b_1().border_color(cx.theme().border)
-                        .hover(|d| d.bg(cx.theme().list_hover))
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone()))
-                        .child(div().text_xs().text_color(cx.theme().muted_foreground).overflow_hidden().whitespace_nowrap().text_ellipsis().child(detail.clone()))
-                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(path.clone()).build(window, cx))
-                        .child(h_flex().gap_1().child(
-                            Button::new(("project-here", i)).xsmall().label(tr("直接打开", "Open"))
-                                .on_click(cx.listener(move |this, _, window, cx| this.open_project_row(here.clone(), false, window, cx)))
-                        ).child(
-                            Button::new(("project-new", i)).xsmall().label(tr("新窗口打开", "New Window"))
-                                .on_click(cx.listener(move |this, _, window, cx| this.open_project_row(other.clone(), true, window, cx)))
-                        ).child(div().flex_1()).child(
-                            Button::new(("project-actions", i)).ghost().xsmall().icon(IconName::Ellipsis)
-                                .tooltip(tr("重命名或移除项目", "Rename or remove project")).dropdown_menu(menu.clone())
-                        ))
-                        .context_menu(menu)
-                        .into_any_element())
-                }).collect()
-            }),
-        ).track_scroll(&panel.scroll).flex_1();
+        let list = list(panel.scroll.clone(), cx.processor(|this: &mut Workspace, i: usize, _, cx| {
+            let Some(panel) = &this.sidebar.projects else { return div().into_any_element() };
+            let index = match panel.items.get(i) {
+                Some(Item::Header(group, size)) => {
+                    let group = group.clone();
+                    let arrow = if panel.expanded.contains(&group) { IconName::ChevronDown } else { IconName::ChevronRight };
+                    return h_flex().id(("project-group", i)).test_support().h(px(30.)).w_full().px_2().gap_1()
+                        .bg(cx.theme().list_active).hover(|d| d.bg(cx.theme().list_hover)).cursor_pointer().text_xs()
+                        .child(gpui_kit::component::Icon::new(arrow).xsmall())
+                        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                            .font_weight(FontWeight::SEMIBOLD).child(group.label()))
+                        .child(size.to_string())
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_project_group(group.clone(), cx)))
+                        .into_any_element();
+                }
+                Some(Item::Project(index)) => *index,
+                None => return div().into_any_element(),
+            };
+            let (name, detail, QuickTarget::Project(dir)) = &panel.rows[index] else { return div().into_any_element() };
+            let mut info = panel.status.get(dir).cloned().unwrap_or_default();
+            if let Some(agent) = panel.agents.get(dir) {
+                if !info.is_empty() { info.push_str(" · "); }
+                info.push_str(agent);
+            }
+            if info.is_empty() && panel.roots.contains_key(dir) {
+                info = tr("Git 工作树", "Git worktree").to_string();
+            }
+            let show_info = !info.is_empty();
+            let view = cx.entity();
+            let (folder, label) = (dir.clone(), name.clone());
+            let menu = move |menu: PopupMenu, window: &mut Window, _: &mut Context<PopupMenu>| {
+                let (rename, remove, initial, title) = (folder.clone(), folder.clone(), label.clone(), label.clone());
+                menu.item(PopupMenuItem::new(tr("重命名…", "Rename…")).on_click(window.listener_for(&view, move |this, _, window, cx| {
+                    this.name_project_dialog(rename.clone(), initial.clone(), true, window, cx);
+                })))
+                .item(PopupMenuItem::new(tr("从列表移除…", "Remove from List…")).on_click(window.listener_for(&view, move |this, _, window, cx| {
+                    this.remove_project_dialog(remove.clone(), title.clone(), window, cx);
+                })))
+            };
+            let here = dir.clone();
+            let other = dir.clone();
+            let path = if show_info { format!("{detail} · {info}") } else { detail.clone() };
+            v_flex()
+                .id(("project-row", i)).test_support()
+                .w_full().h(px(if show_info { 102. } else { 82. })).px_2().py_1().gap_0p5()
+                .border_b_1().border_color(cx.theme().border)
+                .hover(|d| d.bg(cx.theme().list_hover))
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone()))
+                .child(div().text_xs().text_color(cx.theme().muted_foreground).overflow_hidden().whitespace_nowrap().text_ellipsis().child(detail.clone()))
+                .when(show_info, |d| d.child(div().text_xs().text_color(cx.theme().primary)
+                    .overflow_hidden().whitespace_nowrap().text_ellipsis().child(info)))
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(path.clone()).build(window, cx))
+                .child(h_flex().gap_1().child(
+                    Button::new(("project-here", i)).xsmall().label(tr("直接打开", "Open"))
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_project_row(here.clone(), false, window, cx)))
+                ).child(
+                    Button::new(("project-new", i)).xsmall().label(tr("新窗口打开", "New Window"))
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_project_row(other.clone(), true, window, cx)))
+                ).child(div().flex_1()).child(
+                    Button::new(("project-actions", i)).ghost().xsmall().icon(IconName::Ellipsis)
+                        .tooltip(tr("重命名或移除项目", "Rename or remove project")).dropdown_menu(menu.clone())
+                ))
+                .context_menu(menu)
+                .into_any_element()
+        })).flex_1().min_h_0();
         v_flex().flex_1().min_h_0()
             .child(h_flex().p_2().gap_1()
                 .child(div().flex_1().min_w_0().child(Input::new(&panel.input).small()))
@@ -350,6 +501,7 @@ impl Workspace {
         if self.sidebar.root.as_ref() != Some(&dir) {
             self.sidebar = Sidebar { root: Some(dir.clone()), ..Default::default() };
         }
+        self.sync_studio(window,cx);
         self.sidebar.hidden = false;
         if fresh {
             self.restore_project_layout(&dir, window, cx);

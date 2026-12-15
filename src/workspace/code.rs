@@ -190,6 +190,12 @@ impl HoverProvider for HoverNav {
                     .ok()
                     .filter(|v| !v.is_null())
                     .and_then(|v| serde_json::from_value::<lsp_types::Hover>(v).ok());
+                let mut hover=hover;
+                if let (Some(h),Some(f))=(&mut hover,&fallback)
+                    && let (lsp_types::HoverContents::Markup(a),lsp_types::HoverContents::Markup(b))=(&mut h.contents,&f.contents) {
+                    a.value.push_str("\n\n");
+                    a.value.push_str(&b.value);
+                }
                 Ok(hover.or(fallback))
             });
         }
@@ -201,7 +207,23 @@ impl HoverNav {
     fn index_hover(&self, s: &str, offset: usize) -> Option<lsp_types::Hover> {
         lookup(&self.index, Some(&self.path), s, offset).and_then(|l| {
             let d = l.defs.into_iter().next()?;
-            let mut md = format!("```\n{}\n```", d.tag.text);
+            let body = if d.path == self.path {
+                Some(s.to_owned())
+            } else {
+                std::fs::metadata(&d.path).ok().filter(|m| m.len() < 1_000_000).and_then(|_| std::fs::read_to_string(&d.path).ok())
+            };
+            let snippet = body
+                .as_deref()
+                .map(|b| {
+                    b.lines()
+                        .skip(d.tag.line)
+                        .take((d.tag.end_line + 1 - d.tag.line).min(8))
+                        .map(|l| l.chars().take(160).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or(d.tag.text);
+            let mut md = format!("~~~\n{snippet}\n~~~");
             if let Some(doc) = &d.tag.docs {
                 md.push_str(&format!("\n\n{doc}"));
             }
@@ -219,7 +241,7 @@ impl Workspace {
     /// Hook the editor of a code file up to navigation.
     pub(super) fn install_code_nav(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(doc) = self.docs.get(ix) else { return };
-        let Some(path) = doc.path.clone().filter(|p| code::Lang::for_path(p).is_some()) else { return };
+        let Some(path) = doc.path.clone().filter(|p| code::supported(p)) else { return };
         let index = self.code.index.clone();
         let ws = cx.weak_entity();
         let doc_lsp = doc.lsp.clone();
@@ -353,6 +375,19 @@ impl Workspace {
             e.set_selected_range(o..o, cx);
             e.focus(window, cx);
         });
+    }
+
+    pub(super) fn recent_jumps(&self) -> Vec<String> {
+        self.code
+            .back
+            .iter()
+            .rev()
+            .take(12)
+            .map(|point| {
+                let name = point.path.as_deref().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
+                format!("{name} · @{}", point.offset)
+            })
+            .collect()
     }
 
     pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {

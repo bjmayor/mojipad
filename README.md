@@ -104,6 +104,17 @@ word wrap · zoom · light/dark mode following the system · drag & drop ·
 "Open With" integration · English and Chinese UI · encoding declared in the
 file (`<meta charset>`, `# coding:`) respected.
 
+## Project tools
+
+Choose **Tools** in the title bar and dock the panel left, right or below the editor. Quick tabs switch between Run, AI, Calls, Outline and Issues. Project Preferences can swap the sidebar and chat, add a run shortcut and keep a local font and theme. The active window determines the app theme. Preferences and command favorites live in local app data.
+
+- **Run & Terminal** uses nearby Cargo, Go, frontend, Flutter, Swift, Python, PHP and Godot manifests. Save first. F5 runs, F6 filters tests by the preceding test declaration and Shift+F5 repeats. Filters depend on the test framework. Godot runs tests/run.gd if present and falls back to a headless editor check. Click a diagnostic to jump, save commands, rename terminals or split with ◫. Switching projects keeps terminal sessions separate.
+- **Debug** starts pdb for Python, Delve for Go or LLDB for a built executable. For Go projects the debugger menu can select an installed GVM version for running, testing and debugging. At the debugger prompt use the panel for breakpoints, stepping, locals and stack traces.
+- **AI Tasks and Review** lists built-in chat activity and estimates Claude Code and Codex status from terminal output. In a Git project choose Start before a task and Collect afterwards. Review includes all intervening working tree edits and non-ignored new files. Compare, mark as kept or confirm a restore. Restoring a new file deletes it. Later edits block restoration. Reviews last for the window session.
+- **Navigation and APIs** adds definition previews, current function signatures, name-based caller trees, bookmarks and jump history. Pick related repositories to search up to 500 results. Match a URL on the current line to Go routes, handlers and HTTP files. Open a request and send it manually to inspect its response.
+- **Worktrees and Database** accepts a branch and destination to create a checkout or two branches to compare. Refresh to switch or remove without force. Database uses installed psql, mysql and redis-cli clients and their local connection defaults. Enter a database or Redis host for column or key discovery. Confirm queries twice. History stays in memory. Keep passwords out of queries and command favorites.
+- **Godot and writing** adds basic GDScript navigation, scene nodes, image previews and scene launch. Leave Notes blank for Markdown and [[wiki]] links or enter a search term. Story scans Markdown and text lines such as “关系 林 → 陈”, “事件 2026-03-01 初遇” and “设定 林.故乡=上海”, sorting dates lexically and flagging conflicting values.
+
 ## Install
 
 Download from the [latest release](https://github.com/bjmayor/mojipad/releases/latest):
@@ -262,6 +273,12 @@ projects. Opening the switcher for the first time imports Project Manager's list
 and the like. The switcher shows open projects, saved ones (most recently
 used first), folders opened before and the repositories found; pick one and
 its window comes up (or it opens).
+
+Projects that share a name prefix up to the last `/` form a collapsible group.
+Search includes collapsed projects. Git worktrees are grouped by repository.
+Expand a group to check branches and changed file counts. An AI terminal
+label means a terminal launched for that assistant is still open. Press
+⌥⇧⌘P to return to the previous project, activating its window if open.
 
 A project's window remembers its files: close it, and the next time the
 project opens its tabs, cursors and expanded folders come back.

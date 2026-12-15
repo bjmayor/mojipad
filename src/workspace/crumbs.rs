@@ -109,7 +109,11 @@ impl Workspace {
             Some(t) => PathBuf::from(t.place()).join(t.path.trim_start_matches('/')),
             None => self.sidebar.root.as_ref().and_then(|r| path.strip_prefix(r).ok()).map(|p| p.to_path_buf()).unwrap_or_else(|| path.clone()),
         };
-        let symbols = self.symbols_at(line, cx);
+        let mut symbols = self.symbols_at(line, cx);
+        if let (Some(last), Some((tag,_))) = (symbols.last_mut(),self.crumbs.defs.iter().rev().find(|(t,_)| t.line<=line && line<=t.end_line))
+            && matches!(tag.kind.as_str(),"function"|"method") {
+            last.0=tag.text.chars().take(80).collect();
+        }
         let theme = cx.theme().clone();
         let sep = || div().px_1().text_color(theme.muted_foreground.opacity(0.6)).child("›");
         let mut bar = div().flex().flex_row().items_center().h(px(22.)).px_3().text_xs().text_color(theme.muted_foreground).overflow_hidden().whitespace_nowrap();

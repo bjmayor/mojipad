@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::*;
 
+mod studio;
 mod ai;
 mod appearance;
 mod bigedit;
@@ -388,6 +389,7 @@ pub struct Workspace {
     /// Archify is rendering.
     archify_busy: bool,
     terms: terminal::Terminals,
+    studio: studio::Studio,
     chat: chat::Chat,
     /// In-window project switches keep conversations and drafts separate.
     project_chats: std::collections::HashMap<PathBuf, chat::Chat>,
@@ -517,6 +519,9 @@ impl Workspace {
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     crate::windows::touched(window.window_handle(), cx);
+                    if let Some(root) = &this.sidebar.root {
+                        this.projects.borrow_mut().add(root);
+                    }
                     this.check_disk(window, cx);
                     this.timeline_snapshot(cx);
                     this.scm_refresh(cx);
@@ -541,7 +546,7 @@ impl Workspace {
         let intercept = cx.intercept_keystrokes(move |ev, window, cx| {
             crate::trace::key_pressed();
             let _ = weak.update(cx, |this, cx| {
-                if !this.term_intercept(ev, window, cx) && !this.next_edit_intercept(ev, window, cx) && !this.http_intercept(ev, window, cx) && !this.chat_intercept(ev, window, cx) && !this.quick_intercept(ev, cx) && !this.markdown_intercept(ev, window, cx) {
+                if !this.studio_key(ev,window,cx) && !this.term_intercept(ev, window, cx) && !this.next_edit_intercept(ev, window, cx) && !this.http_intercept(ev, window, cx) && !this.chat_intercept(ev, window, cx) && !this.quick_intercept(ev, cx) && !this.markdown_intercept(ev, window, cx) {
                     this.vim_intercept(ev, window, cx)
                 }
             });
@@ -583,6 +588,7 @@ impl Workspace {
             ai,
             archify_busy: false,
             terms: Default::default(),
+            studio: Default::default(),
             chat,
             project_chats: Default::default(),
             timeline: Default::default(),
@@ -1645,7 +1651,7 @@ impl Workspace {
             let _ = self.store.save_buffer(*id, text);
         }
         let _ = self.store.save_index(&session);
-        if let Ok(json) = serde_json::to_vec_pretty(&self.settings) {
+        if let Ok(json) = serde_json::to_vec_pretty(&self.global_settings()) {
             let _ = std::fs::create_dir_all(&self.data_dir);
             let _ = file::write(&self.data_dir.join("settings.json"), &json);
         }
@@ -1656,12 +1662,12 @@ impl Workspace {
 
     /// Settings changed here: save them and pass them to the other windows.
     fn sync_settings(&mut self, cx: &mut Context<Self>) {
-        let Ok(json) = serde_json::to_string(&self.settings) else { return };
+        let Ok(json) = serde_json::to_string(&self.global_settings()) else { return };
         if json == self.settings_json {
             return;
         }
         self.settings_json = json.clone();
-        if let Ok(pretty) = serde_json::to_vec_pretty(&self.settings) {
+        if let Ok(pretty) = serde_json::to_vec_pretty(&self.global_settings()) {
             let _ = std::fs::create_dir_all(&self.data_dir);
             let _ = file::write(&self.data_dir.join("settings.json"), &pretty);
         }
@@ -1673,6 +1679,7 @@ impl Workspace {
     pub(crate) fn adopt_settings(&mut self, json: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(s) = serde_json::from_str::<Settings>(json) else { return };
         self.settings = s;
+        self.use_local_settings();
         if !self.tab_visible(self.sidebar.view) {
             self.sidebar.view = sidebar::SideView::Files;
         }
@@ -2577,6 +2584,7 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.show_lsp_notes(window, cx);
+        self.sync_studio(window,cx);
         self.sync_settings(cx);
         self.sync_ide_selection(cx);
         if !self.rendered_once {
@@ -2694,25 +2702,8 @@ impl Render for Workspace {
             .children(conflict_bar)
             .child(div().flex_1().min_h_0().child(lower));
         let quick = self.render_quick_open(cx);
-        let column = match self.render_chat(cx) {
-            Some(chat) => gpui_kit::component::resizable::h_resizable("chat-split")
-                .child(gpui_kit::component::resizable::resizable_panel().child(column))
-                .child(gpui_kit::component::resizable::resizable_panel().size(px(380.)).size_range(px(260.)..px(900.)).child(chat))
-                .into_any_element(),
-            None => column.into_any_element(),
-        };
-        let main_area = match self.render_sidebar(cx) {
-            Some(side) => gpui_kit::component::resizable::h_resizable("main")
-                .child(
-                    gpui_kit::component::resizable::resizable_panel()
-                        .size(px(240.))
-                        .size_range(px(140.)..px(640.))
-                        .child(side),
-                )
-                .child(gpui_kit::component::resizable::resizable_panel().child(column))
-                .into_any_element(),
-            None => column.into_any_element(),
-        };
+        let main_area=self.studio_area(column.into_any_element(),window,cx);
+        let tools=self.tool_menu("studio-menu",cx);
 
         v_flex()
             .id("workspace")
@@ -2747,6 +2738,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CloseFolder, w, cx| this.close_folder(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &QuickOpen, w, cx| this.open_quick_open(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleStudio, _, cx| this.toggle_tools(cx)))
+            .on_action(cx.listener(|this, _: &RunProject, w, cx| this.run_task(Some(mojipad_core::runner::Mode::Run),w,cx)))
+            .on_action(cx.listener(|this, _: &TestCurrent, w, cx| this.run_task(Some(mojipad_core::runner::Mode::Current),w,cx)))
+            .on_action(cx.listener(|this, _: &RepeatTask, w, cx| this.run_task(None,w,cx)))
+            .on_action(cx.listener(|this, _: &PreviousProject, w, cx| this.previous_project(w, cx)))
             .on_action(cx.listener(|this, _: &SwitchProject, w, cx| this.open_project_switcher(w, cx)))
             .on_action(cx.listener(|this, _: &OpenAsLog, w, cx| this.open_as_log(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleNextEdit, w, cx| this.toggle_next_edit(w, cx)))
@@ -2851,7 +2847,10 @@ impl Render for Workspace {
                 None => d
                     .child(gpui_kit::component::TitleBar::new()
                         .when(self.sidebar.root.is_none() || self.sidebar.hidden, |bar| bar.child(h_flex().px_1().flex_none().child(self.project_button(cx))))
-                        .child(div().flex_1().min_w_0().h_full().child(tabs)))
+                        .child(div().flex_1().min_w_0().h_full().child(tabs))
+                        .child(Button::new("studio-run").ghost().small().label("▶").tooltip(tr("运行项目","Run Project")).on_click(cx.listener(|this,_,w,cx|this.run_task(Some(mojipad_core::runner::Mode::Run),w,cx))))
+                        .child(Button::new("studio-debug").ghost().small().label(tr("调试","Debug")).on_click(cx.listener(|this,_,_,cx|this.show_debug(cx))))
+                        .child(tools))
                     .child(div().flex_1().min_h_0().child(main_area))
                     .child(status),
             })

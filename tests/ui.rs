@@ -2421,6 +2421,35 @@ async fn sidebar_project_rename_and_remove(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn sidebar_groups_and_previous_project(cx: &mut TestAppContext) {
+    let dir = scratch("project-group");
+    let data = dir.join("data");
+    let (current, api, web) = (dir.join("current"), dir.join("api"), dir.join("web"));
+    for path in [&data, &current, &api, &web] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let saved = serde_json::json!({"projects":[{"name":"rust/camp/api","rootPath":api},{"name":"rust/camp/web","rootPath":web}]});
+    std::fs::write(data.join("saved-projects.json"), saved.to_string()).unwrap();
+    let (h, view) = open(cx, &data, vec![current.clone()]).await;
+    cx.update_window(h, |_, window, cx| {
+        window.click("side-projects", cx);
+        window.click(("project-group", 0usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("project-row", 2usize)).is_some());
+        window.click(("project-group", 0usize), cx);
+        window.click("side-projects", cx);
+        window.input("camp/web", cx);
+    }).unwrap();
+    cx.update_window(h, |_, window, cx| window.click(("project-here", 0usize), cx)).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).folder()), Some(mojipad_core::file::canonical(&web)));
+    for target in [current, web] {
+        cx.update_window(h, |_, window, cx| window.press("secondary-alt-shift-p", cx)).unwrap();
+        assert_eq!(cx.update(|cx| view.read(cx).folder()), Some(mojipad_core::file::canonical(&target)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
 async fn sidebar_projects_and_outline(cx: &mut TestAppContext) {
     use mojipad::windows;
     let dir = scratch("side-projects");
@@ -3329,4 +3358,108 @@ async fn sensitive_words_per_site_and_before_export(cx: &mut TestAppContext) {
     .unwrap();
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(ch.clone(), window, cx))).unwrap();
     assert!(wait_for(cx, |cx| marks(cx) == ["赌场", "吵"]));
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn studio_run_repeat_and_isolate_projects(cx: &mut TestAppContext) {
+    use mojipad::actions::{RepeatTask, ToggleStudio};
+    let dir = scratch("studio-run");
+    let data = dir.join("data");
+    let root = dir.join("python");
+    let other = dir.join("other");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let file = root.join("hello.py");
+    std::fs::write(&file, "print('studio output')\n").unwrap();
+    let (h, view) = open(cx, &data, vec![root.clone()]).await;
+    cx.update_window(h, |_, window, cx| {
+        view.update(cx, |w, cx| w.open_path(file, window, cx));
+        window.dispatch_action(Box::new(ToggleStudio), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(h, |_, window, cx| window.click("studio-run", cx)).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).terminal_text(cx).is_some_and(|s| s.contains("studio output")))));
+    cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(RepeatTask), cx)).unwrap();
+    assert!(wait_for(cx, |cx| cx
+        .update(|cx| view.read(cx).terminal_count() == 2 && view.read(cx).terminal_text(cx).is_some_and(|s| s.contains("studio output")))));
+    cx.update_window(h, |_, window, cx| {
+        window.click("term-split", cx);
+        view.update(cx, |w, cx| w.open_folder(other, window, cx));
+        assert_eq!(view.read(cx).terminal_count(), 0);
+        view.update(cx, |w, cx| w.open_folder(root, window, cx));
+        assert_eq!(view.read(cx).terminal_count(), 2);
+        window.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn studio_project_docks_and_local_font(cx: &mut TestAppContext) {
+    let dir = scratch("studio-profile");
+    let data = dir.join("data");
+    let first = dir.join("first");
+    let second = dir.join("second");
+    for (path, tool) in [(&first, "Layout"), (&second, "Debug")] {
+        std::fs::create_dir_all(path).unwrap();
+        let profile = mojipad_core::session::project_layout_file(&data, &mojipad_core::file::canonical(path)).with_extension("tools.json");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::write(profile, serde_json::json!({"tool":tool,"dock":2}).to_string()).unwrap();
+    }
+    let (h, view) = open(cx, &data, vec![first.clone()]).await;
+    cx.update_window(h, |_, window, cx| {
+        window.click("local-style", cx);
+        window.click("flip-panels", cx);
+        window.click(("local-key", 1usize), cx);
+        window.render_frame(cx);
+        view.update(cx, |w, cx| w.open_folder(second, window, cx));
+        window.render_frame(cx);
+        view.update(cx, |w, cx| w.open_folder(first.clone(), window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let path = mojipad_core::session::project_layout_file(&data, &mojipad_core::file::canonical(&first)).with_extension("tools.json");
+    let profile: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(profile["hotkey"], "f7");
+    assert_eq!(profile["reverse"], true);
+    assert!(profile["local"].is_array());
+}
+
+#[gpui_kit::test]
+async fn studio_review_restores_only_unchanged_snapshot(cx: &mut TestAppContext) {
+    let dir = scratch("studio-review");
+    let root = dir.join("repo");
+    let data = dir.join("data");
+    if !std::process::Command::new("git").arg("init").arg("-q").arg(&root).status().is_ok_and(|s| s.success()) {
+        return;
+    }
+    let file = root.join("file.txt");
+    std::fs::write(&file, "original").unwrap();
+    let profile = mojipad_core::session::project_layout_file(&data, &mojipad_core::file::canonical(&root)).with_extension("tools.json");
+    std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    std::fs::write(profile, r#"{"tool":"Review"}"#).unwrap();
+    let (h, view) = open(cx, &data, vec![root.clone()]).await;
+    let count = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).review_file_count());
+    cx.update_window(h, |_, w, cx| w.click("baseline", cx)).unwrap();
+    assert!(wait_for(cx, |cx| count(cx) == Some(0)));
+    std::fs::write(&file, "AI change").unwrap();
+    cx.update_window(h, |_, w, cx| w.click("collect", cx)).unwrap();
+    assert!(wait_for(cx, |cx| count(cx) == Some(1)));
+    let undo = |cx: &mut TestAppContext| {
+        cx.update_window(h, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("undo-file", 0usize), cx);
+            w.render_frame(cx);
+            w.click(("undo-file", 0usize), cx);
+        })
+        .unwrap()
+    };
+    std::fs::write(&file, "later edit").unwrap();
+    undo(cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "later edit");
+    std::fs::write(&file, "AI change").unwrap();
+    undo(cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    assert_eq!(count(cx), Some(0));
 }

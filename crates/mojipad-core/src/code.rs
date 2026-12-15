@@ -145,9 +145,85 @@ pub struct FileTags {
     pub refs: Vec<Tag>,
 }
 
+pub fn supported(path: &Path) -> bool {
+    Lang::for_path(path).is_some() || path.extension().is_some_and(|s| s == "gd")
+}
+
+fn gdscript(text: &str) -> FileTags {
+    use std::sync::LazyLock;
+    static DEF: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^(\s*)(?:static\s+)?(func|class_name|class|signal|enum)\s+(\w+)").unwrap());
+    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\b(\w+)\s*\(").unwrap());
+    let mut tags = FileTags::default();
+    let mut stack: Vec<(usize, usize)> = vec![];
+    let mut offset = 0;
+    let mut last = 0;
+    for (line, raw) in text.split_inclusive('\n').enumerate() {
+        let s = raw.split('#').next().unwrap_or("").trim_end();
+        let indent = s.len() - s.trim_start().len();
+        while !s.is_empty() && stack.last().is_some_and(|(i, _)| *i >= indent) {
+            let (_, ix) = stack.pop().unwrap();
+            tags.defs[ix].range.end = offset;
+            tags.defs[ix].end_line = line.saturating_sub(1);
+        }
+        let tag = |m: regex::Match, kind: &str, is_definition: bool, container| Tag {
+            name: m.as_str().into(),
+            kind: kind.into(),
+            is_definition,
+            name_range: offset + m.start()..offset + m.end(),
+            range: offset..offset + s.len(),
+            line,
+            end_line: line,
+            col: s[..m.start()].chars().count(),
+            len: m.as_str().chars().count(),
+            text: s.trim().chars().take(180).collect(),
+            docs: None,
+            container,
+        };
+        let mut skip = None;
+        if let Some(c) = DEF.captures(s) {
+            let m = c.get(3).unwrap();
+            skip = Some(m.start());
+            stack.push((indent, tags.defs.len()));
+            tags.defs.push(tag(
+                m,
+                match &c[2] {
+                    "func" => "function",
+                    "class_name" => "class",
+                    k => k,
+                },
+                true,
+                None,
+            ));
+        }
+        for m in CALL.captures_iter(s).filter_map(|c| c.get(1)) {
+            if Some(m.start()) != skip {
+                tags.refs.push(tag(m, "call", false, stack.last().map(|(_, i)| tags.defs[*i].name.clone())));
+            }
+        }
+        offset += raw.len();
+        last = line;
+    }
+    for (_, i) in stack {
+        tags.defs[i].range.end = text.len();
+        tags.defs[i].end_line = last
+    }
+    tags
+}
+
+#[test]
+fn gd_calls() {
+    let tags = file_tags(Path::new("a.gd"), "func ready():\n    play()\nfunc play():\n    pass").unwrap();
+    assert_eq!(tags.defs[0].end_line, 1);
+    assert_eq!(tags.refs[0].container.as_deref(), Some("ready"));
+}
+
 /// Tags of `text` (a file of `path`'s language). `None` for unsupported
 /// languages.
 pub fn file_tags(path: &Path, text: &str) -> Option<FileTags> {
+    if path.extension().is_some_and(|s|s=="gd"){
+        return Some(if text.len()>MAX_BYTES{FileTags::default()}else{gdscript(text)})
+    }
     let config = Lang::for_path(path)?.config()?;
     if text.len() > MAX_BYTES {
         return Some(FileTags::default());
@@ -299,7 +375,7 @@ impl Index {
     /// Returns how many files were re-read.
     pub fn refresh(&mut self, cancel: &AtomicBool) -> usize {
         let paths: Vec<PathBuf> =
-            folder::walk(&self.root, "", cancel).unwrap_or_default().into_iter().filter(|p| Lang::for_path(p).is_some()).collect();
+            folder::walk(&self.root, "", cancel).unwrap_or_default().into_iter().filter(|p| supported(p)).collect();
         let present: std::collections::HashSet<&PathBuf> = paths.iter().collect();
         self.files.retain(|p, _| present.contains(p));
         self.mtimes.retain(|p, _| present.contains(p));

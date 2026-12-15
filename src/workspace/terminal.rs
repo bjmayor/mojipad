@@ -56,6 +56,10 @@ pub(super) struct TerminalView {
     pub style: TermStyle,
     /// The tab's name until the program sets a title.
     pub name: String,
+    pub alias: Option<String>,
+    pub job: bool,
+    pub done: bool,
+    pub locations: Vec<Link>,
     /// Text being composed in the input method.
     marked: Option<String>,
     layout: Rc<Cell<Option<Layout>>>,
@@ -115,6 +119,7 @@ impl TerminalView {
             focus: cx.focus_handle(),
             style,
             name,
+            alias: None, job: false, done: false, locations: Vec::new(),
             marked: None,
             layout: Rc::default(),
             cursor: Rc::default(),
@@ -127,6 +132,7 @@ impl TerminalView {
     }
 
     pub fn title(&self) -> String {
+        if let Some(alias)=&self.alias{return alias.clone()}
         self.session.shared.title().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| self.name.clone())
     }
 
@@ -600,7 +606,8 @@ pub(super) struct Terminals {
     pub views: Vec<Entity<TerminalView>>,
     pub active: usize,
     pub open: bool,
-    poll: Option<Task<()>>,
+    pub poll: Option<Task<()>>,
+    pub split: bool,
     /// Titles shown in the tabs, to redraw them when a program renames itself.
     titles: Vec<String>,
     /// Output seen so far (sum of the sessions' counters).
@@ -723,7 +730,51 @@ impl Workspace {
                 .and_then(|p| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()))
                 .unwrap_or_else(|| tr("终端", "Terminal").to_string()),
         };
-        let view = cx.new(|cx| TerminalView::new(session, name, style, cx));
+        self.attach_terminal(session,name,false,window,cx);
+    }
+
+    pub(super) fn start_job(
+        &mut self,
+        job: &mojipad_core::runner::Job,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<TerminalView>, String> {
+        if self.remote_shell().is_some() {
+            return Err("Local projects only".into());
+        }
+        // GVM may set GOROOT to a different compiler than the first go on PATH.
+        // Delve builds with the same toolchain as the project's run and test jobs.
+        let go = matches!(job.program.as_str(), "go" | "dlv").then(|| self.project_go_root()).flatten();
+        let exe = match &go {
+            Some(root) if job.program == "go" => root.join("bin").join(if cfg!(windows) { "go.exe" } else { "go" }),
+            _ => job.resolve()?,
+        };
+        let first: Vec<_> = go.iter().map(|root| root.join("bin")).collect();
+        let path = mojipad_core::servers::spawn_path_with(&first, &exe);
+        let mut env = vec![("PATH".into(), path.to_string_lossy().into_owned())];
+        if let Some(root) = go {
+            env.push(("GOROOT".into(), root.to_string_lossy().into_owned()));
+        }
+        let session = Session::spawn(Spawn {
+            cwd: Some(job.dir.clone()),
+            program: Some((exe.to_string_lossy().into_owned(), job.args.clone())),
+            palette: Some(self.term_style(cx).palette),
+            env,
+            ..Spawn::default()
+        })
+        .map_err(|e| e.to_string())?;
+        self.attach_terminal(session, title, true, window, cx);
+        Ok(self.terms.views.last().unwrap().clone())
+    }
+
+    fn attach_terminal(&mut self, session: Session, name: String, job: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let style = self.term_style(cx);
+        let view = cx.new(|cx| {
+            let mut v = TerminalView::new(session, name, style, cx);
+            v.job = job;
+            v
+        });
         let sub = cx.subscribe_in(&view, window, |this, _, ev: &TermEvent, window, cx| match ev {
             TermEvent::Open(link, cwd) => this.open_term_link(link.clone(), cwd.clone(), window, cx),
         });
@@ -759,7 +810,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn select_terminal(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_terminal(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.terms.views.len() {
             self.terms.active = ix;
             self.focus_terminal(window, cx);
@@ -767,7 +818,7 @@ impl Workspace {
         }
     }
 
-    fn open_term_link(&mut self, link: Link, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_term_link(&mut self, link: Link, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         match link {
             Link::Url(u) => cx.open_url(&u),
             Link::Path { path, line, col } => {
@@ -794,7 +845,7 @@ impl Workspace {
     /// Keys for the focused terminal: control keys, arrows, Esc … go to the
     /// program before any shortcut; ⌘ shortcuts and text input don't.
     pub(super) fn term_intercept(&mut self, ev: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(view) = self.terms.views.get(self.terms.active) else { return false };
+        let Some(view) = self.terms.views.iter().find(|v|v.focus_handle(cx).is_focused(window)) else { return false };
         if !self.terms.open || !view.focus_handle(cx).is_focused(window) {
             return false;
         }
@@ -813,7 +864,7 @@ impl Workspace {
         true
     }
 
-    fn start_term_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_term_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.terms.poll.is_some() {
             return;
         }
@@ -850,8 +901,20 @@ impl Workspace {
             if let Some(t) = shared.take_clipboard() {
                 cx.write_to_clipboard(ClipboardItem::new_string(t));
             }
-            if shared.exit().is_some() {
-                exited.push(i);
+            if let Some(status)=shared.exit() {
+                if !view.job {exited.push(i)}
+                else if !view.done {
+                    use gpui_kit::component::{WindowExt,notification::Notification};
+                    let label=format!("{} · {}",view.title(),status.map_or_else(||"stopped".into(),|s|format!("exit {s}")));
+                    let locations = mojipad_core::runner::locations(&view.session.text());
+                    window.push_notification(Notification::info(label.clone()),cx);
+                    v.update(cx, |v, _| {
+                        v.alias = Some(label);
+                        v.done = true;
+                        v.locations = locations;
+                    });
+                    cx.notify();
+                }
             }
             if shared.take_dirty() {
                 changed = true;
@@ -903,9 +966,10 @@ impl Workspace {
         }
         let theme = cx.theme().clone();
         let mut bar = h_flex().h(px(30.)).px_2().gap_1().items_center().border_t_1().border_b_1().border_color(theme.border).bg(theme.tab_bar);
+        let mut tabs = h_flex().id("term-tabs").min_w_0().flex_1().overflow_x_scroll();
         for (i, v) in self.terms.views.iter().enumerate() {
             let title: String = v.read(cx).title().chars().take(40).collect();
-            bar = bar.child(
+            tabs = tabs.child(
                 Button::new(("term-tab", i))
                     .xsmall()
                     .ghost()
@@ -916,7 +980,7 @@ impl Workspace {
         }
         let view = cx.entity();
         let resume = self.resume_agent();
-        bar = bar
+        bar = bar.child(tabs)
             .child(
                 Button::new("term-new")
                     .xsmall()
@@ -953,8 +1017,14 @@ impl Workspace {
                     },
                 ),
             )
-            .child(div().flex_1())
             .child(
+                Button::new("term-split").xsmall().ghost().selected(self.terms.split).label("◫")
+                    .tooltip(tr("终端分屏","Split Terminal")).on_click(cx.listener(|this,_,w,cx|{
+                        this.terms.split = !this.terms.split;
+                        if this.terms.split&&this.terms.views.len()==1{this.new_terminal(None,w,cx)}
+                        cx.notify()
+                    })),
+            ).child(
                 Button::new("term-close")
                     .xsmall()
                     .ghost()
@@ -978,6 +1048,11 @@ impl Workspace {
                     })),
             );
         let active = self.terms.views[self.terms.active].clone();
+        let active=if self.terms.split && self.terms.views.len()>1{
+            use gpui_kit::component::resizable::*;
+            let other=(self.terms.active+self.terms.views.len()-1)%self.terms.views.len();
+            h_resizable("term-panes").child(resizable_panel().child(self.terms.views[other].clone())).child(resizable_panel().child(active)).into_any_element()
+        }else{active.into_any_element()};
         Some(v_flex().size_full().child(bar).child(div().flex_1().min_h_0().child(active)).into_any_element())
     }
 

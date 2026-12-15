@@ -292,6 +292,10 @@ impl Repo {
             let p = PathBuf::from(p.trim());
             Ok(if p.is_absolute() { p } else { self.root.join(p) })
         };
+        // The timeline and an explicit task review can overlap. Never copy
+        // the real index over another in-progress snapshot.
+        static SNAPSHOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
         let index = git_path("mojipad-snapshot-index")?;
         // Start from the real index so unchanged files aren't hashed again.
         if let Ok(real) = git_path("index")
@@ -388,6 +392,36 @@ impl Repo {
                 Ok(st)
             }
         }
+    }
+
+    pub fn worktrees(&self) -> Result<Vec<PathBuf>, String> {
+        if self.kind != Kind::Git {
+            return Err("Git project required".into());
+        }
+        // Git 2.33 lacks the NUL-delimited variant. Split only on newlines
+        // on that version so spaces in checkout paths remain intact.
+        let (bytes, delimiter) = match self.cmd(&["worktree", "list", "--porcelain", "-z"]) {
+            Ok(bytes) => (bytes, 0),
+            Err(_) => (self.cmd(&["worktree", "list", "--porcelain"])?, b'\n'),
+        };
+        Ok(bytes.split(|b| *b == delimiter)
+            .filter_map(|s| std::str::from_utf8(s).ok()?.strip_prefix("worktree ").map(PathBuf::from))
+            .collect())
+    }
+
+    /// Resolve a linked checkout through Git's commondir file. A submodule
+    /// also has a .git file but does not share a worktree's common directory.
+    pub fn main_worktree(&self) -> Option<PathBuf> {
+        if self.kind != Kind::Git || !self.root.join(".git").is_file() {
+            return None;
+        }
+        let git = self.git_dir()?;
+        let common = std::fs::read_to_string(git.join("commondir")).ok()?;
+        let common = git.join(common.trim()).canonicalize().ok()?;
+        if common.file_name()? != ".git" {
+            return None;
+        }
+        Some(crate::file::canonical(common.parent()?))
     }
 
     fn git_dir(&self) -> Option<PathBuf> {
@@ -1513,6 +1547,27 @@ mod tests {
         assert!(!dir.join("new.txt").exists());
         assert_eq!(std::fs::read_to_string(dir.join("staged.txt")).unwrap(), "staged\n");
         assert_eq!(repo.snapshot().unwrap(), t0);
+    }
+
+    #[test]
+    fn linked_checkout_resolves_main_worktree() {
+        let Some(repo) = new_repo("worktree") else { return };
+        let root = &repo.root;
+        assert!(repo.main_worktree().is_none());
+        git(root, &["commit", "--allow-empty", "-qm", "base"]);
+        git(root, &["worktree", "add", "-q", "-b", "review", "--", "second checkout"]);
+        let linked = Repo::of(&root.join("second checkout")).unwrap();
+        assert_eq!(linked.main_worktree().as_ref(), Some(root));
+        assert_eq!(repo.worktrees().unwrap(), vec![root.clone(), linked.root.clone()]);
+        std::fs::write(linked.root.join("new.txt"), "draft").unwrap();
+        let state = linked.state().unwrap();
+        assert_eq!(state.branch.as_deref(), Some("review"));
+        assert_eq!(state.marks().len(), 1);
+        assert!(repo.cmd(&["worktree","remove","--","second checkout"]).is_err());
+        std::fs::remove_file(linked.root.join("new.txt")).unwrap();
+        git(root, &["worktree","remove","--","second checkout"]);
+        assert_eq!(repo.worktrees().unwrap(), vec![root.clone()]);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
