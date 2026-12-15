@@ -2834,7 +2834,9 @@ impl Render for Workspace {
                 // Focus mode: the text alone.
                 Some(f) => d.child(div().flex_1().min_h_0().child(f)),
                 None => d
-                    .child(gpui_kit::component::TitleBar::new().child(div().flex_1().min_w_0().h_full().child(tabs)))
+                    .child(gpui_kit::component::TitleBar::new()
+                        .child(h_flex().px_1().flex_none().child(self.project_button(cx)))
+                        .child(div().flex_1().min_w_0().h_full().child(tabs)))
                     .child(div().flex_1().min_h_0().child(main_area))
                     .child(status),
             })

@@ -83,6 +83,7 @@ pub(super) struct QuickOpen {
     details: Vec<String>,
     results: Vec<(usize, Vec<usize>)>,
     selected: usize,
+    project_scroll: ScrollHandle,
     loading: bool,
     /// The command palette's actions (`QuickTarget::Command` indexes them).
     commands: Vec<Box<dyn Action>>,
@@ -128,6 +129,7 @@ impl QuickOpen {
             details: Vec::new(),
             results: Vec::new(),
             selected: 0,
+            project_scroll: ScrollHandle::new(),
             loading: false,
             commands: Vec::new(),
             _task: None,
@@ -289,6 +291,24 @@ impl Workspace {
         } else {
             self.open_path(path, window, cx);
         }
+    }
+
+    pub(super) fn project_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = tr("切换项目", "Switch Project");
+        let folder = self.sidebar.root.as_deref().map(|root| match self.remote_folder() {
+            Some(t) => format!("{}:{}", t.place(), t.path),
+            None => folder_name(root),
+        });
+        Button::new("switch-project")
+            .small()
+            .icon(IconName::Folder)
+            .label(label)
+            .when_some(folder, |button, name| {
+                button.child(div().max_w(px(112.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(cx.theme().muted_foreground).child(name))
+            })
+            .child(gpui_kit::component::Icon::new(IconName::ChevronDown).xsmall())
+            .tooltip_with_action(label, &crate::actions::SwitchProject, None)
+            .on_click(cx.listener(|this, _, window, cx| this.open_project_switcher(window, cx)))
     }
 
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -610,9 +630,26 @@ impl Workspace {
         self.quick.results = if q.trim().is_empty() {
             (0..self.quick.targets.len().min(QUICK_LIMIT)).map(|i| (i, Vec::new())).collect()
         } else {
-            fuzzy::rank(&q, self.quick.labels.iter().map(String::as_str), QUICK_LIMIT)
+            let mut matches = fuzzy::rank(&q, self.quick.labels.iter().map(String::as_str), QUICK_LIMIT);
+            if self.quick.projects && matches.len() < QUICK_LIMIT {
+                // Prefer names. Path and tag offsets don't belong in the name highlights.
+                let named: BTreeSet<_> = matches.iter().map(|(i, _)| *i).collect();
+                let needle = q.trim().to_lowercase();
+                for (i, detail) in self.quick.details.iter().enumerate() {
+                    if !named.contains(&i) && detail.to_lowercase().contains(&needle) {
+                        matches.push((i, Vec::new()));
+                        if matches.len() == QUICK_LIMIT {
+                            break;
+                        }
+                    }
+                }
+            }
+            matches
         };
         self.quick.selected = 0;
+        if self.quick.projects {
+            self.quick.project_scroll.scroll_to_item(0);
+        }
         cx.notify();
     }
 
@@ -651,8 +688,9 @@ impl Workspace {
         self.scan_git_projects(cx);
         let items = self.project_items(cx);
         let error = self.saved.borrow().error.clone();
-        self.open_quick_list(tr("切换到项目…", "Switch to project…"), items, window, cx);
+        self.open_quick_list(tr("搜索项目名称、路径或 #标签…", "Search projects by name, path or #tag…"), items, window, cx);
         self.quick.projects = true;
+        self.quick.project_scroll.scroll_to_item(0);
         if let Some(e) = error {
             self.notify_error(format!("{}{e}", tr("项目列表文件有错，先用上次的：", "The project list file has an error; using the last good one: ")), window, cx);
         }
@@ -760,6 +798,7 @@ impl Workspace {
                     let selected = w.quick.selected;
                     w.quick_filter(cx);
                     w.quick.selected = selected.min(w.quick.results.len().saturating_sub(1));
+                    w.quick.project_scroll.scroll_to_item(w.quick.selected);
                 }
             });
         })
@@ -820,6 +859,9 @@ impl Workspace {
             return false;
         }
         self.quick.selected = if down { (self.quick.selected + 1) % n } else { (self.quick.selected + n - 1) % n };
+        if self.quick.projects {
+            self.quick.project_scroll.scroll_to_item(self.quick.selected);
+        }
         cx.stop_propagation();
         cx.notify();
         true
@@ -839,7 +881,7 @@ impl Workspace {
             list = list.child(div().px_3().py_1().text_sm().text_color(muted).child(none));
         }
         let list_mode = q.mode == QuickMode::List;
-        for (row, (i, idx)) in q.results.iter().enumerate().take(14) {
+        for (row, (i, idx)) in q.results.iter().enumerate().take(if q.projects { QUICK_LIMIT } else { 14 }) {
             let label = &q.labels[*i];
             if list_mode {
                 let offsets: Vec<usize> = label.char_indices().map(|(b, _)| b).collect();
@@ -851,11 +893,13 @@ impl Workspace {
                 list = list.child(
                     h_flex()
                         .id(("quick-row", row))
+                        .test_support()
                         .px_3()
                         .py_1()
                         .gap_2()
                         .text_sm()
                         .when(row == q.selected, |d| d.bg(sel))
+                        .when(q.projects, |d| d.flex_none().cursor_pointer().hover(|s| s.bg(cx.theme().list_hover)))
                         .child(StyledText::new(label.clone()).with_highlights(runs))
                         .child(div().text_xs().text_color(muted).overflow_hidden().whitespace_nowrap().child(q.details.get(*i).cloned().unwrap_or_default()))
                         .on_hover(cx.listener(|this, h: &bool, _, _| this.quick_hovered = *h))
@@ -915,7 +959,11 @@ impl Workspace {
                         .shadow_lg()
                         .overflow_hidden()
                         .child(div().p_2().child(Input::new(&q.input)))
-                        .child(list),
+                        .child(if q.projects {
+                            list.id("project-results").max_h(px(360.)).overflow_y_scroll().track_scroll(&q.project_scroll).into_any_element()
+                        } else {
+                            list.into_any_element()
+                        }),
                 )
                 .into_any_element(),
         )

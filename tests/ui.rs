@@ -2333,6 +2333,27 @@ async fn projects_reopen_with_their_files(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn switch_project_long_list(cx: &mut TestAppContext) {
+    let dir = scratch("many-projects");
+    let projects: Vec<_> = (0..25).map(|i| {
+        let name = format!("project-{i:02}");
+        let root = dir.join(&name);
+        std::fs::create_dir_all(&root).unwrap();
+        serde_json::json!({"name": name, "rootPath": root})
+    }).collect();
+    std::fs::write(dir.join("saved-projects.json"), serde_json::json!({"projects": projects}).to_string()).unwrap();
+    let (h, view) = open(cx, &dir, vec![]).await;
+    cx.update_window(h, |_, window, cx| {
+        window.click("switch-project", cx);
+        window.press("up", cx);
+        window.render_frame(cx);
+        window.click(("quick-row", 24usize), cx);
+    }).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).folder()), Some(mojipad_core::file::canonical(&dir.join("project-24"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
 async fn switch_project(cx: &mut TestAppContext) {
     let dir = scratch("projects");
     let code = dir.join("code");
@@ -2359,7 +2380,7 @@ async fn switch_project(cx: &mut TestAppContext) {
     let found = mojipad_core::projects::read_vscode("VS Code", &user).unwrap();
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.import_projects(&[found], true, window, cx))).unwrap();
 
-    cx.update_window(h, |_, window, cx| window.press("secondary-alt-p", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.click("switch-project", cx)).unwrap();
     let names = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).quick_rows()).into_iter().map(|r| r.0).collect::<Vec<_>>();
     // Saved projects, then folders opened before, then repositories found (in the background).
     assert!(wait_for(cx, |cx| names(cx).len() == 4), "{:?}", names(cx));
@@ -2367,6 +2388,19 @@ async fn switch_project(cx: &mut TestAppContext) {
     let rows = cx.update(|cx| view.read(cx).quick_rows());
     assert!(rows[0].1.contains("#work"), "{rows:?}");
     assert!(rows[2].1.ends_with("· Git"), "{rows:?}");
+
+    cx.update_window(h, |_, window, cx| window.input("#work", cx)).unwrap();
+    assert_eq!(names(cx), ["go/api"]);
+    cx.update_window(h, |_, window, cx| {
+        window.press("escape", cx);
+        window.press("secondary-alt-p", cx);
+        window.input("vscode-api", cx);
+    }).unwrap();
+    assert_eq!(names(cx), ["go/api"]);
+    cx.update_window(h, |_, window, cx| {
+        window.press("escape", cx);
+        window.press("secondary-alt-p", cx);
+    }).unwrap();
 
     cx.update_window(h, |_, window, cx| {
         window.input("gam", cx);

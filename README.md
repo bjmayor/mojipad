@@ -241,11 +241,12 @@ provider than chat — DeepSeek's fill-in-the-middle API, or a local Ollama
 model (free, nothing leaves your computer). Off by default, since each
 suggestion is a request.
 
-**Projects** (⌥⌘P, File → Switch Project, or click the project name above
-the file tree), the way VS Code's Project Manager does them: save the open
+**Projects** Click Switch Project in the title bar or press ⌥⌘P to search
+by name, path or `#tag`. You can also use File → Switch Project or click the
+project name above the file tree. As in VS Code's Project Manager, save the open
 folder under a name (File → Projects → Save as Project…), edit the list as
 JSON with tags, and give Git base folders whose repositories all count as
-projects. The first ⌥⌘P imports Project Manager's list from VS Code, Cursor
+projects. Opening the switcher for the first time imports Project Manager's list from VS Code, Cursor
 and the like. The switcher shows open projects, saved ones (most recently
 used first), folders opened before and the repositories found; pick one and
 its window comes up (or it opens).
