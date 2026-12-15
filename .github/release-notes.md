@@ -1,6 +1,15 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### 0.19.0
+
+- **Projects** sits next to Problems in the sidebar. Search by name, path or `#tag` and open a project in this window or a new one.
+  侧栏「问题」右边新增「项目」。按名称、路径或 `#标签` 搜索，选择「直接打开」在当前窗口切换，或选择「新窗口打开」。
+- **Outline** shows classes, methods and functions in the current file. Click a name to jump to its definition. Navigation now accounts for indentation.
+  「结构」按层级列出当前文件中的类、方法和函数，点击名称跳转到定义。修复缩进导致的跳转位置偏差。
+- Right-click the sidebar tabs to choose which ones to show. Files stays visible. Preferences sync across windows.
+  右键点击侧栏标签行即可选择显示哪些标签。「文件」固定显示，设置在各窗口间同步。
+
 ### 0.18.1
 
 - Launch Claude Code or Codex in a project to continue its last conversation in that directory. Choose **New chat** in the terminal menu to start fresh, or set `terminal_auto_resume` to `false`.
