@@ -89,6 +89,7 @@ struct Profile {
     local: Option<(appearance::Appearance, f32)>,
     hotkey: String,
     go_root: Option<PathBuf>,
+    full_access_root: Option<PathBuf>,
 }
 #[derive(Default)]
 struct State {
@@ -124,16 +125,17 @@ impl Studio {
         )
     }
     fn save(&self, data: &Path) {
-        if let Some(p) = self.profile_path(data)
-            && let Ok(b) = serde_json::to_vec_pretty(&self.state.profile)
-        {
-            if let Some(parent) = p.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Err(e) = file::write(&p, &b) {
-                eprintln!("{} {e}", p.display())
-            }
+        if let Err(e) = self.write_profile(data) {
+            eprintln!("{e}");
         }
+    }
+    fn write_profile(&self, data: &Path) -> Result<(), String> {
+        let Some(path) = self.profile_path(data) else { return Ok(()) };
+        let bytes = serde_json::to_vec_pretty(&self.state.profile).map_err(|e| e.to_string())?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        file::write(&path, &bytes).map(|_| ()).map_err(|e| e.to_string())
     }
     fn clear(&mut self) {
         self.inputs = None;
@@ -148,6 +150,59 @@ impl Studio {
     }
 }
 impl Workspace {
+    pub(super) fn agent_access_root(&self) -> Option<&Path> {
+        let root = self.sidebar.root.as_deref()?;
+        (self.studio.root.as_deref() == Some(root) && self.remote_folder().is_none()).then_some(root)
+    }
+
+    pub(super) fn agent_full_access(&self) -> bool {
+        self.agent_access_root().is_some_and(|root| self.studio.state.profile.full_access_root.as_deref() == Some(root))
+    }
+
+    fn set_agent_access(&mut self, root: &Path, enabled: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.agent_access_root() != Some(root) {
+            return;
+        }
+        let old = std::mem::replace(&mut self.studio.state.profile.full_access_root, enabled.then(|| root.to_owned()));
+        if let Err(error) = self.studio.write_profile(&self.data_dir) {
+            self.studio.state.profile.full_access_root = old;
+            self.notify_error(error, w, cx);
+        } else {
+            let msg = if enabled {
+                tr("本项目下次启动 AI 终端将使用 Full Access", "New agent terminals in this project will use Full Access")
+            } else {
+                tr("新终端将使用 CLI 默认权限。已运行的助手需重新启动。", "New terminals will use CLI defaults. Restart running agents to apply.")
+            };
+            w.push_notification(Notification::info(msg), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_agent_access(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.agent_access_root().map(Path::to_owned) else { return };
+        if self.agent_full_access() {
+            self.set_agent_access(&root, false, w, cx);
+            return;
+        }
+        let view = cx.entity();
+        w.open_dialog(cx, move |dialog, _, _| {
+            let (view, root) = (view.clone(), root.clone());
+            dialog.title(tr("为此项目开启 Full Access？", "Enable Full Access for this project?"))
+                .child(v_flex().gap_2()
+                    .child(div().text_sm().child(root.display().to_string()))
+                    .child(tr("Claude Code 将跳过权限检查，Codex 将跳过审批并关闭沙箱。它们可以在无需确认的情况下执行命令，读写或删除项目以外的文件。",
+                        "Claude Code will skip permission checks. Codex will bypass approvals and its sandbox. Both can run commands and read, modify or delete files outside this project without asking."))
+                    .child(tr("仅在可信且隔离的环境中使用。此选择会保存在本机，适用于以后启动的新对话和续聊。",
+                        "Use only in a trusted, isolated environment. This choice is saved locally for future new and resumed sessions.")))
+                .footer(h_flex().w_full().gap_2().justify_end()
+                    .child(Button::new("access-cancel").label(tr("取消", "Cancel")).on_click(|_, w, cx| w.close_dialog(cx)))
+                    .child(Button::new("access-enable").danger().label(tr("开启并记住", "Enable and Remember")).on_click(move |_, w, cx| {
+                        w.close_dialog(cx);
+                        view.update(cx, |s, cx| s.set_agent_access(&root, true, w, cx));
+                    })))
+        });
+    }
+
     pub(super) fn has_parked_terminal(&self, root: &Path, cx: &App) -> bool {
         self.studio.parked.iter().any(|(path, (_, terms))| {
             path.as_ref().is_some_and(|p| p.starts_with(root))

@@ -3515,3 +3515,57 @@ async fn sidebar_project_trash(cx: &mut TestAppContext) {
     assert!(list.projects.is_empty());
     assert_eq!(list.excluded_folders.len(), 1);
 }
+
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn terminal_agents_full_access_is_opt_in_per_project(cx: &mut TestAppContext) {
+    use mojipad::actions::{RunClaude, RunCodex, ToggleStudio};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("agent-access");
+    let data = dir.join("data");
+    let project = dir.join("trusted");
+    let other = dir.join("other");
+    for root in [&project, &other] {
+        std::fs::create_dir_all(root).unwrap();
+    }
+    let shell = dir.join("record-command");
+    std::fs::write(&shell, "#!/bin/sh\nread -r line\nprintf '%s' \"$line\" > launch.txt\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (h, view) = open(cx, &data, vec![project.clone()]).await;
+    cx.update(|cx| view.update(cx, |w, _| w.set_terminal_shell(Some(shell.to_string_lossy().into_owned()))));
+    let launched = |root: &Path, expected: &str| std::fs::read_to_string(root.join("launch.txt")).is_ok_and(|s| s == expected);
+    cx.update_window(h, |_, w, cx| w.dispatch_action(Box::new(ToggleStudio), cx)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(h, |_, w, cx| w.click(("tool-tab", 1usize), cx)).unwrap();
+    cx.run_until_parked();
+    for button in ["access-cancel", "access-enable"] {
+        cx.update_window(h, |_, w, cx| w.click("agent-access", cx)).unwrap();
+        cx.run_until_parked();
+        cx.update_window(h, |_, w, cx| {
+            w.click(button, cx);
+            w.dispatch_action(Box::new(RunClaude), cx);
+        }).unwrap();
+        let expected = if button == "access-enable" { "claude --continue --dangerously-skip-permissions" } else { "claude --continue" };
+        assert!(wait_for(cx, |_| launched(&project, expected)));
+    }
+    let profile = mojipad_core::session::project_layout_file(&data, &mojipad_core::file::canonical(&project)).with_extension("tools.json");
+    let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&profile).unwrap()).unwrap();
+    assert_eq!(read()["full_access_root"], serde_json::json!(mojipad_core::file::canonical(&project)));
+    for (root, expected) in [
+        (&other, "codex resume --last"),
+        (&project, "codex resume --last --dangerously-bypass-approvals-and-sandbox"),
+    ] {
+        cx.update_window(h, |_, w, cx| {
+            view.update(cx, |s, cx| s.open_folder(root.clone(), w, cx));
+            w.dispatch_action(Box::new(RunCodex), cx);
+        }).unwrap();
+        assert!(wait_for(cx, |_| launched(root, expected)));
+    }
+    cx.update_window(h, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("agent-access", cx);
+        w.dispatch_action(Box::new(RunCodex), cx);
+    }).unwrap();
+    assert!(wait_for(cx, |_| launched(&project, "codex resume --last")));
+    assert!(read()["full_access_root"].is_null());
+}

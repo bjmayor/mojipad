@@ -419,6 +419,15 @@ impl Workspace {
                         Ok(())
                     },
                 )));
+                if self.agent_access_root().is_some() {
+                    let enabled = self.agent_full_access();
+                    let label = if enabled { tr("⚠ 本项目 Full Access 已开启 · 关闭", "⚠ Full Access on · Turn off") }
+                        else { tr("开启本项目 Full Access…", "Enable Project Full Access…") };
+                    body = body.child(action("agent-access", label, cx, |s,w,cx| {
+                        s.toggle_agent_access(w,cx);
+                        Ok(())
+                    }).selected(enabled));
+                }
                 let mut agents = row();
                 for (i, agent) in [terminal::Agent::Claude, terminal::Agent::Codex]
                     .into_iter()
@@ -983,7 +992,7 @@ impl Workspace {
                     };
                     rows.push((
                         root.to_owned(),
-                        format!("{} · {status}", v.name),
+                        format!("{}{} · {status}", v.name, if v.full_access { " · ⚠ Full Access" } else { "" }),
                         Some(t.entity_id()),
                     ));
                 }

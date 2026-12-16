@@ -227,6 +227,8 @@ that has it). Files go to the window whose folder holds them. Quitting keeps
 every window, with its tabs and unsaved text, for next time; settings are
 shared and change everywhere at once.
 
+**Agent permissions**. Choose **Enable Project Full Access…** from the terminal ⌄ menu or Tools → AI Tasks. Confirmation saves the choice locally for this project. New and resumed Claude Code sessions skip permission checks, and Codex bypasses approvals and sandboxing. Both can modify or delete files outside the project without asking. Use only in a trusted, isolated environment. A warning stays on the terminal tab. Restart running agents after turning this off. By default Mojipad uses CLI permissions. Built-in chat, remote folders and loose files are unaffected.
+
 **Terminal** (⌃\`, View → Terminal): your shell in a panel under the editor,
 in the folder you opened — run Claude Code, Codex or any CLI there (the ⌄
 next to + starts one). In an open project, launching Claude Code or Codex

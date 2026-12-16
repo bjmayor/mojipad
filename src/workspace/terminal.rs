@@ -57,6 +57,7 @@ pub(super) struct TerminalView {
     /// The tab's name until the program sets a title.
     pub name: String,
     pub alias: Option<String>,
+    pub full_access: bool,
     pub job: bool,
     pub done: bool,
     pub locations: Vec<Link>,
@@ -119,7 +120,7 @@ impl TerminalView {
             focus: cx.focus_handle(),
             style,
             name,
-            alias: None, job: false, done: false, locations: Vec::new(),
+            full_access: false, alias: None, job: false, done: false, locations: Vec::new(),
             marked: None,
             layout: Rc::default(),
             cursor: Rc::default(),
@@ -132,8 +133,8 @@ impl TerminalView {
     }
 
     pub fn title(&self) -> String {
-        if let Some(alias)=&self.alias{return alias.clone()}
-        self.session.shared.title().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| self.name.clone())
+        let title = self.alias.clone().or_else(|| self.session.shared.title().filter(|t| !t.trim().is_empty())).unwrap_or_else(|| self.name.clone());
+        if self.full_access { format!("⚠ Full Access · {title}") } else { title }
     }
 
     /// The cell under a window position: grid point, side, viewport column and row.
@@ -628,13 +629,19 @@ pub(super) enum Agent {
 }
 
 impl Agent {
-    fn command(self, resume: bool) -> &'static str {
-        match (self, resume) {
+    fn command(self, resume: bool, full_access: bool) -> String {
+        let base = match (self, resume) {
             (Agent::Claude, true) => "claude --continue",
             (Agent::Codex, true) => "codex resume --last",
             (Agent::Claude, false) => "claude",
             (Agent::Codex, false) => "codex",
-        }
+        };
+        if !full_access { return base.into() }
+        let flag = match self {
+            Agent::Claude => "--dangerously-skip-permissions",
+            Agent::Codex => "--dangerously-bypass-approvals-and-sandbox",
+        };
+        format!("{base} {flag}")
     }
     fn name(self) -> &'static str {
         match self {
@@ -705,6 +712,8 @@ impl Workspace {
     pub(super) fn new_terminal_in(&mut self, dir: Option<PathBuf>, agent: Option<(Agent, bool)>, window: &mut Window, cx: &mut Context<Self>) {
         let remote = if dir.is_none() { self.remote_shell() } else { None };
         let cwd = dir.or_else(|| self.default_root()).or_else(dirs::home_dir);
+        let full_access = agent.is_some() && remote.is_none() && self.agent_full_access()
+            && cwd.as_deref() == self.agent_access_root();
         // A folder on a server: the terminal is there too.
         let program = remote.or_else(|| self.settings.terminal_shell.clone().filter(|s| !s.trim().is_empty()).map(|s| (s, Vec::new())));
         let style = self.term_style(cx);
@@ -719,7 +728,7 @@ impl Workspace {
             }
         };
         if let Some((a, resume)) = agent {
-            session.write(format!("{}\r", a.command(resume)).into_bytes());
+            session.write(format!("{}\r", a.command(resume, full_access)).into_bytes());
         }
         let name = match agent {
             Some((a, _)) => a.name().to_string(),
@@ -730,7 +739,10 @@ impl Workspace {
                 .and_then(|p| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()))
                 .unwrap_or_else(|| tr("终端", "Terminal").to_string()),
         };
-        self.attach_terminal(session,name,false,window,cx);
+        self.attach_terminal(session, name, false, window, cx);
+        if full_access {
+            self.terms.views.last().unwrap().update(cx, |v, _| v.full_access = true);
+        }
     }
 
     pub(super) fn start_job(
@@ -979,6 +991,9 @@ impl Workspace {
             );
         }
         let view = cx.entity();
+        let local = self.agent_access_root().is_some();
+        let full_access = self.agent_full_access();
+        let badge = if full_access { " · ⚠ Full Access" } else { "" };
         let resume = self.resume_agent();
         bar = bar.child(tabs)
             .child(
@@ -1000,7 +1015,7 @@ impl Workspace {
                             } else {
                                 agent.name().to_string()
                             };
-                            menu = menu.item(PopupMenuItem::new(label).on_click(window.listener_for(&view, move |this, _, window, cx| {
+                            menu = menu.item(PopupMenuItem::new(format!("{label}{badge}")).on_click(window.listener_for(&view, move |this, _, window, cx| {
                                 this.new_terminal(Some(agent), window, cx)
                             })));
                         }
@@ -1008,10 +1023,17 @@ impl Workspace {
                             menu = menu.separator();
                             for agent in [Agent::Claude, Agent::Codex] {
                                 let label = format!("{} · {}", agent.name(), tr("新对话", "New chat"));
-                                menu = menu.item(PopupMenuItem::new(label).on_click(window.listener_for(&view, move |this, _, window, cx| {
+                                menu = menu.item(PopupMenuItem::new(format!("{label}{badge}")).on_click(window.listener_for(&view, move |this, _, window, cx| {
                                     this.new_terminal_in(None, Some((agent, false)), window, cx)
                                 })));
                             }
+                        }
+                        if local {
+                            let label = if full_access { tr("关闭本项目 Full Access", "Turn Off Project Full Access") }
+                                else { tr("开启本项目 Full Access…", "Enable Project Full Access…") };
+                            menu = menu.separator().item(PopupMenuItem::new(label).on_click(window.listener_for(&view, |s, _, w, cx| {
+                                s.toggle_agent_access(w, cx);
+                            })));
                         }
                         menu
                     },
@@ -1078,5 +1100,18 @@ impl Workspace {
 
     pub fn set_terminal_shell(&mut self, shell: Option<String>) {
         self.settings.terminal_shell = shell;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Agent;
+
+    #[test]
+    fn fresh_agent_permissions() {
+        assert_eq!(Agent::Claude.command(false, false), "claude");
+        assert_eq!(Agent::Codex.command(false, false), "codex");
+        assert_eq!(Agent::Claude.command(false, true), "claude --dangerously-skip-permissions");
+        assert_eq!(Agent::Codex.command(false, true), "codex --dangerously-bypass-approvals-and-sandbox");
     }
 }
