@@ -1,6 +1,11 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### 0.20.2
+
+- **Full Access** is opt-in per local project. Enable it from the terminal ⌄ menu or Tools → AI Tasks. New and resumed Claude Code sessions skip permission checks and Codex bypasses approvals and sandboxing. Both can change files outside the project without asking. Use only in a trusted, isolated environment. Restart running agents after turning it off.
+  **Full Access** 默认关闭。可从终端 ⌄ 菜单或「工具 → AI 任务」为当前本地项目开启，确认后本机记住选择。新对话和续聊时，Claude Code 跳过权限检查，Codex 跳过审批并关闭沙箱。两者都能未经确认修改项目外的文件，请仅在可信且隔离的环境中使用。关闭后需重新启动已运行的助手。
+
 ### 0.20.1
 
 - In **Projects**, click ⋯ or right-click a project and choose **Delete Project Folder…**. Check the full path and type the actual folder name to move the entire folder, including uncommitted changes, to the system Trash. **Remove from List** still keeps all files on disk.
