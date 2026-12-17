@@ -1,6 +1,11 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### 0.20.3
+
+- **Terminal copy** now works alongside selection tools such as PopClip. The terminal reports its selected text to macOS Accessibility, so those tools no longer replace what you just copied with the previous clipboard. **Edit → Copy** and **Paste** also work in the terminal.
+  **终端复制**现在可以和 PopClip 等选词工具一起使用。终端会把选中的文字告知 macOS 辅助功能，这些工具不再用旧剪贴板覆盖刚复制的内容。「编辑 → 拷贝」和「粘贴」在终端里也能使用。
+
 ### 0.20.2
 
 - **Full Access** is opt-in per local project. Enable it from the terminal ⌄ menu or Tools → AI Tasks. New and resumed Claude Code sessions skip permission checks and Codex bypasses approvals and sandboxing. Both can change files outside the project without asking. Use only in a trusted, isolated environment. Restart running agents after turning it off.
