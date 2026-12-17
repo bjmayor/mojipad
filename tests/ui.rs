@@ -1347,6 +1347,132 @@ async fn terminal_runs_commands_and_reloads_changed_files(cx: &mut TestAppContex
     assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).terminal_count()) == 0));
 }
 
+/// A workspace with a focused `/bin/sh` terminal.
+#[cfg(unix)]
+async fn open_shell(cx: &mut TestAppContext, name: &str) -> (AnyWindowHandle, Entity<Workspace>) {
+    let dir = scratch(name);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"language_servers": false, "terminal_shell": "/bin/sh"}"#).unwrap();
+    let file = dir.join("t.txt");
+    std::fs::write(&file, "x\n").unwrap();
+    let (h, view) = open(cx, &data, vec![file]).await;
+    cx.update_window(h, |_, window, cx| window.press("ctrl-`", cx)).unwrap();
+    (h, view)
+}
+
+#[cfg(unix)]
+fn term_run(cx: &mut TestAppContext, h: AnyWindowHandle, line: &str) {
+    cx.update_window(h, |_, window, cx| window.input(line, cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+}
+
+/// Drag the mouse over cells `from..to` of a terminal row.
+#[cfg(unix)]
+fn term_drag(cx: &mut TestAppContext, h: AnyWindowHandle, view: &Entity<Workspace>, row: usize, (from, to): (usize, usize), modifiers: gpui_kit::Modifiers) {
+    use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let cell = |col| cx.update(|cx| view.read(cx).terminal_cell(row, col, cx)).unwrap();
+    let (from, to) = (cell(from), cell(to));
+    let left = MouseButton::Left;
+    for e in [
+        PlatformInput::MouseDown(MouseDownEvent { position: from, modifiers, button: left, click_count: 1, first_mouse: false }),
+        PlatformInput::MouseMove(MouseMoveEvent { position: to, modifiers, pressed_button: Some(left) }),
+        PlatformInput::MouseUp(MouseUpEvent { position: to, modifiers, button: left, click_count: 1 }),
+    ] {
+        cx.update_window(h, |_, window, cx| window.dispatch_event(e, cx)).unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[cfg(unix)]
+fn clipboard(cx: &mut TestAppContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|c| c.text())
+}
+
+/// ⌘C (Ctrl+Shift+C elsewhere) copies the selection, whenever it is pressed.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn terminal_copy_shortcut_copies_the_selection(cx: &mut TestAppContext) {
+    let (h, view) = open_shell(cx, "term-copy-key").await;
+    term_run(cx, h, "echo copy-$((1+1))-me");
+    let term = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).terminal_text(cx).unwrap_or_default());
+    assert!(wait_for(cx, |cx| term(cx).lines().any(|l| l == "copy-2-me")), "{}", term(cx));
+    let row = term(cx).lines().position(|l| l == "copy-2-me").unwrap();
+
+    term_drag(cx, h, &view, row, (0, 8), Default::default());
+    // Something else has been copied since.
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("stale".into()));
+    let copy = if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-shift-c" };
+    cx.update_window(h, |_, window, cx| window.press(copy, cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx).as_deref(), Some("copy-2-me"), "{copy} copies the selection");
+}
+
+/// Edit → Copy (the standard `Copy` action) copies the terminal's selection too.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn terminal_edit_menu_copy_copies_the_selection(cx: &mut TestAppContext) {
+    let (h, view) = open_shell(cx, "term-copy-menu").await;
+    term_run(cx, h, "echo copy-$((1+1))-me");
+    let term = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).terminal_text(cx).unwrap_or_default());
+    assert!(wait_for(cx, |cx| term(cx).lines().any(|l| l == "copy-2-me")), "{}", term(cx));
+    let row = term(cx).lines().position(|l| l == "copy-2-me").unwrap();
+
+    term_drag(cx, h, &view, row, (0, 8), Default::default());
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("stale".into()));
+    cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(gpui_kit::component::input::Copy), cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx).as_deref(), Some("copy-2-me"), "Edit → Copy copies the selection");
+}
+
+/// Edit → Paste (the standard `Paste` action) pastes into the terminal too.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn terminal_edit_menu_paste_pastes(cx: &mut TestAppContext) {
+    let (h, view) = open_shell(cx, "term-paste-menu").await;
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("echo pasted-$((2+3))".into()));
+    cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(gpui_kit::component::input::Paste), cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    let term = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).terminal_text(cx).unwrap_or_default());
+    assert!(wait_for(cx, |cx| term(cx).lines().any(|l| l == "pasted-5")), "{}", term(cx));
+}
+
+/// Programs that track the mouse (Claude Code, vim, htop) get plain drags;
+/// ⇧-drag still selects for the terminal, and ⌘C copies that selection.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn terminal_selects_with_shift_while_a_program_tracks_the_mouse(cx: &mut TestAppContext) {
+    let (h, view) = open_shell(cx, "term-copy-mouse-mode").await;
+    // Mouse tracking on (1000), SGR encoding (1006), as Claude Code asks.
+    term_run(cx, h, r"printf '\033[?1000h\033[?1006h'; echo copy-$((1+1))-me");
+    let term = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).terminal_text(cx).unwrap_or_default());
+    assert!(wait_for(cx, |cx| term(cx).lines().any(|l| l == "copy-2-me")), "{}", term(cx));
+    let row = term(cx).lines().position(|l| l == "copy-2-me").unwrap();
+
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("stale".into()));
+    let shift = gpui_kit::Modifiers { shift: true, ..Default::default() };
+    term_drag(cx, h, &view, row, (0, 8), shift);
+    assert_eq!(clipboard(cx).as_deref(), Some("copy-2-me"), "⇧-drag selects and copies even while the program tracks the mouse");
+
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("stale".into()));
+    let copy = if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-shift-c" };
+    cx.update_window(h, |_, window, cx| window.press(copy, cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx).as_deref(), Some("copy-2-me"), "{copy} copies the ⇧-selection");
+}
+
+/// A program asking to copy through OSC 52 (what Claude Code, tmux and vim
+/// do) fills the clipboard.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn terminal_program_copies_through_osc52(cx: &mut TestAppContext) {
+    let (h, _view) = open_shell(cx, "term-copy-osc52").await;
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("stale".into()));
+    // "hello" in base64.
+    term_run(cx, h, r"printf '\033]52;c;aGVsbG8=\007'");
+    assert!(wait_for(cx, |cx| clipboard(cx).as_deref() == Some("hello")), "{:?}", clipboard(cx));
+}
+
 #[gpui_kit::test]
 async fn several_windows_one_project_each(cx: &mut TestAppContext) {
     use mojipad::windows;

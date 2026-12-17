@@ -316,8 +316,13 @@ impl Render for TerminalView {
         let layout = self.layout.clone();
         let cursor = self.cursor.clone();
         let focus = self.focus.clone();
+        let a11y_session = self.session.clone();
         div()
-            .id("terminal")
+            // One id per terminal: split terminals share a window.
+            .id(("terminal", cx.entity_id()))
+            .role(Role::Terminal)
+            .aria_label(tr("终端", "Terminal"))
+            .a11y_synthetic_children(move |builder| expose_selection(&a11y_session, builder))
             .key_context("Terminal")
             .track_focus(&self.focus)
             .size_full()
@@ -338,6 +343,9 @@ impl Render for TerminalView {
             .on_scroll(cx.listener(Self::scroll))
             .on_action(cx.listener(|this, _: &TermCopy, _, cx| this.copy(cx)))
             .on_action(cx.listener(|this, _: &TermPaste, _, cx| this.paste(cx)))
+            // Edit → Copy / Paste send the standard actions, not ours.
+            .on_action(cx.listener(|this, _: &gpui_kit::component::input::Copy, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &gpui_kit::component::input::Paste, _, cx| this.paste(cx)))
             .on_action(cx.listener(|this, _: &TermClear, _, cx| {
                 this.session.clear();
                 cx.notify();
@@ -354,6 +362,64 @@ impl Render for TerminalView {
                 .size_full(),
             )
     }
+}
+
+// -------------------------------------------------------------------------
+// Accessibility
+
+/// AccessKit keeps its per-run lists in `u8`s, so a text run holds at most this many characters.
+const A11Y_RUN_CHARS: usize = u8::MAX as usize;
+
+/// A longer selection is not exposed: rebuilding it for every frame would cost more
+/// than a tool falling back to ⌘C is worth.
+const A11Y_SELECTION_LIMIT: usize = 256 * 1024;
+
+/// One AccessKit text run: a line of text, or a piece of a long one.
+struct A11yRun {
+    text: String,
+    /// The bytes of each character (AccessKit's `character_lengths`).
+    lengths: Vec<u8>,
+}
+
+/// Split `text` into runs: one per line with its line break, a long line in pieces.
+fn a11y_runs(text: &str) -> Vec<A11yRun> {
+    let mut runs = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let mut run = A11yRun { text: String::new(), lengths: Vec::new() };
+        for c in line.chars() {
+            if run.lengths.len() == A11Y_RUN_CHARS {
+                runs.push(std::mem::replace(&mut run, A11yRun { text: String::new(), lengths: Vec::new() }));
+            }
+            run.text.push(c);
+            run.lengths.push(c.len_utf8() as u8);
+        }
+        runs.push(run);
+    }
+    runs
+}
+
+/// Tell Accessibility clients what is selected, so tools like PopClip read it
+/// from there instead of pressing ⌘C and putting the old clipboard back over
+/// ours. It is exactly the text copy-on-select copies. Only the selection is
+/// exposed, not the screen: mapping cells to characters wrongly would hand
+/// those tools the wrong text.
+fn expose_selection(session: &Session, builder: &mut A11ySubtreeBuilder) {
+    let Some(text) = session.term.lock().selection_to_string().filter(|t| !t.is_empty() && t.len() <= A11Y_SELECTION_LIMIT) else { return };
+    let runs = a11y_runs(&text);
+    let mut ids = Vec::with_capacity(runs.len());
+    for (i, run) in runs.iter().enumerate() {
+        let mut node = accesskit::Node::new(Role::TextRun);
+        node.set_value(run.text.as_str());
+        node.set_character_lengths(run.lengths.as_slice());
+        let id = builder.synthetic_node_id(i);
+        builder.push_child(id, node);
+        ids.push(id);
+    }
+    let (Some(&first), Some(&last), Some(end)) = (ids.first(), ids.last(), runs.last()) else { return };
+    builder.parent_node().set_text_selection(accesskit::TextSelection {
+        anchor: accesskit::TextPosition { node: first, character_index: 0 },
+        focus: accesskit::TextPosition { node: last, character_index: end.lengths.len() },
+    });
 }
 
 /// Paint the grid; returns the cursor's bounds (for the input method's window).
@@ -1105,7 +1171,49 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::Agent;
+    use super::{A11Y_RUN_CHARS, Agent, a11y_runs};
+
+    /// The runs must spell the text out again, and each run's character
+    /// lengths must add up to its bytes (AccessKit rejects a run otherwise).
+    fn assert_runs_describe(text: &str) -> Vec<String> {
+        let runs = a11y_runs(text);
+        assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<String>(), text);
+        for r in &runs {
+            assert_eq!(r.lengths.iter().map(|&l| l as usize).sum::<usize>(), r.text.len(), "{:?}", r.text);
+            assert_eq!(r.lengths.len(), r.text.chars().count(), "{:?}", r.text);
+            assert!(r.lengths.len() <= A11Y_RUN_CHARS, "a run holds at most {A11Y_RUN_CHARS} characters");
+        }
+        runs.into_iter().map(|r| r.text).collect()
+    }
+
+    #[test]
+    fn a11y_runs_are_one_line_each_keeping_the_line_break() {
+        assert_eq!(assert_runs_describe("ab\ncd"), ["ab\n", "cd"]);
+        assert_eq!(assert_runs_describe("a\n\nb"), ["a\n", "\n", "b"]);
+    }
+
+    #[test]
+    fn a11y_runs_have_no_empty_run() {
+        assert_eq!(assert_runs_describe("ab\n"), ["ab\n"]);
+        assert!(a11y_runs("").is_empty());
+    }
+
+    #[test]
+    fn a11y_runs_count_bytes_per_character() {
+        let runs = a11y_runs("中a😀");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].lengths, [3, 1, 4]);
+    }
+
+    #[test]
+    fn a11y_runs_split_a_long_line() {
+        let line = "x".repeat(A11Y_RUN_CHARS * 2 + 90);
+        let texts = assert_runs_describe(&line);
+        assert_eq!(texts.iter().map(|t| t.chars().count()).collect::<Vec<_>>(), [A11Y_RUN_CHARS, A11Y_RUN_CHARS, 90]);
+        // The line break stays with the last piece of its line.
+        let texts = assert_runs_describe(&format!("{line}\nz"));
+        assert!(texts[2].ends_with('\n') && !texts[1].contains('\n'));
+    }
 
     #[test]
     fn fresh_agent_permissions() {
