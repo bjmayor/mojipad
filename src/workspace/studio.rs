@@ -348,7 +348,11 @@ impl Workspace {
         let side = self.render_sidebar(cx);
         let chat = self.render_chat(cx);
         if let Some(chat) = chat {
-            main = beside("chat-split", main, chat, reverse, 380.)
+            main = if self.ai_mode().agent().is_some() {
+                beside("agent-split", main, chat, reverse, 480.)
+            } else {
+                beside("chat-split", main, chat, reverse, 380.)
+            }
         }
         if let Some(tool) = tool {
             let panel = self.render_tools(tool, w, cx);

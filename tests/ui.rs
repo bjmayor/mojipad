@@ -21,7 +21,7 @@ async fn open(cx: &mut TestAppContext, data: &Path, files: Vec<PathBuf>) -> (Any
     let settings = data.join("settings.json");
     if !settings.exists() {
         std::fs::create_dir_all(data).unwrap();
-        std::fs::write(&settings, r#"{"language_servers": false}"#).unwrap();
+        std::fs::write(&settings, r#"{"ai_panel_default_open": false, "language_servers": false}"#).unwrap();
     }
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -348,7 +348,7 @@ async fn open_vim(cx: &mut TestAppContext, name: &str, content: &str) -> (AnyWin
     let dir = scratch(name);
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("settings.json"), r#"{"vim_mode": true, "language_servers": false}"#).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"ai_panel_default_open": false, "vim_mode": true, "language_servers": false}"#).unwrap();
     let file = dir.join("v.txt");
     std::fs::write(&file, content).unwrap();
     let (h, v) = open(cx, &data, vec![file.clone()]).await;
@@ -679,7 +679,7 @@ async fn language_server_definition(cx: &mut TestAppContext) {
     std::fs::write(proj.join("src/main.rs"), src).unwrap();
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("settings.json"), r#"{"language_servers": true}"#).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"ai_panel_default_open": false, "language_servers": true}"#).unwrap();
     let (h, view) = open(cx, &data, vec![proj.clone(), proj.join("src/main.rs")]).await;
     let at = src.find("b.run").unwrap() + 3;
     // Wait for the server to load the crate (it answers once it has).
@@ -758,7 +758,7 @@ async fn language_server_switching(cx: &mut TestAppContext) {
     std::fs::write(&php, "<?php\nfunction hello() {}\nhello();\n").unwrap();
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let settings = serde_json::json!({ "language_servers": true, "language_server_paths": { "php": a } });
+    let settings = serde_json::json!({ "ai_panel_default_open": false, "language_servers": true, "language_server_paths": { "php": a } });
     std::fs::write(data.join("settings.json"), settings.to_string()).unwrap();
     let (_h, view) = open(cx, &data, vec![php]).await;
 
@@ -812,7 +812,7 @@ async fn language_server_pinned_version(cx: &mut TestAppContext) {
     std::fs::write(proj.join(".mojipad/settings.json"), r#"{"language_servers": {"intelephense": "9.9.1"}}"#).unwrap();
     let php = proj.join("index.php");
     std::fs::write(&php, "<?php\nfunction hello() {}\n").unwrap();
-    let settings = serde_json::json!({ "language_servers": true, "language_server_paths": { "php": b }, "no_install_prompt": ["php@9.9.3"] });
+    let settings = serde_json::json!({ "ai_panel_default_open": false, "language_servers": true, "language_server_paths": { "php": b }, "no_install_prompt": ["php@9.9.3"] });
     std::fs::write(data.join("settings.json"), settings.to_string()).unwrap();
     let (_h, view) = open(cx, &data, vec![php]).await;
 
@@ -852,7 +852,7 @@ async fn appearance_settings(cx: &mut TestAppContext) {
     let dir = scratch("look");
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let settings = r##"{"language_servers": false, "appearance": {"mode": "dark", "color": "#00897b", "style": "vibrant"}}"##;
+    let settings = r##"{"ai_panel_default_open": false, "language_servers": false, "appearance": {"mode": "dark", "color": "#00897b", "style": "vibrant"}}"##;
     std::fs::write(data.join("settings.json"), settings).unwrap();
     let file = dir.join("a.rs");
     std::fs::write(&file, "fn main() {}\n").unwrap();
@@ -1279,7 +1279,7 @@ async fn terminal_runs_commands_and_reloads_changed_files(cx: &mut TestAppContex
     let dir = scratch("terminal");
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("settings.json"), r#"{"language_servers": false, "terminal_shell": "/bin/sh"}"#).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"ai_panel_default_open": false, "language_servers": false, "terminal_shell": "/bin/sh"}"#).unwrap();
     let file = dir.join("t.txt");
     std::fs::write(&file, "old\n").unwrap();
     let (h, view) = open(cx, &data, vec![file.clone()]).await;
@@ -1353,7 +1353,7 @@ async fn open_shell(cx: &mut TestAppContext, name: &str) -> (AnyWindowHandle, En
     let dir = scratch(name);
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("settings.json"), r#"{"language_servers": false, "terminal_shell": "/bin/sh"}"#).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"ai_panel_default_open": false, "language_servers": false, "terminal_shell": "/bin/sh"}"#).unwrap();
     let file = dir.join("t.txt");
     std::fs::write(&file, "x\n").unwrap();
     let (h, view) = open(cx, &data, vec![file]).await;
@@ -1473,13 +1473,153 @@ async fn terminal_program_copies_through_osc52(cx: &mut TestAppContext) {
     assert!(wait_for(cx, |cx| clipboard(cx).as_deref() == Some("hello")), "{:?}", clipboard(cx));
 }
 
+/// A "shell" that logs each line the terminal sends it to `panel.log` in the
+/// folder it runs in, and stays alive like an agent would.
+#[cfg(unix)]
+fn recording_shell(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let shell = dir.join("record-lines");
+    std::fs::write(&shell, "#!/bin/sh\nwhile read -r line; do printf '%s\\n' \"$line\" >> panel.log; done\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    shell
+}
+
+/// A project window whose terminals run `recording_shell`, with the AI panel
+/// left alone until the test asks for it.
+#[cfg(unix)]
+async fn open_ai_project(cx: &mut TestAppContext, name: &str) -> (AnyWindowHandle, Entity<Workspace>, PathBuf) {
+    let dir = scratch(name);
+    let project = dir.join("shop");
+    std::fs::create_dir_all(&project).unwrap();
+    let shell = recording_shell(&dir);
+    let (h, view) = open(cx, &dir.join("data"), vec![project.clone()]).await;
+    cx.update(|cx| view.update(cx, |w, _| w.set_terminal_shell(Some(shell.to_string_lossy().into_owned()))));
+    (h, view, project)
+}
+
+#[cfg(unix)]
+fn panel_log(project: &Path) -> String {
+    std::fs::read_to_string(project.join("panel.log")).unwrap_or_default()
+}
+
+/// With "ai_panel_default_open" on, opening a project shows the AI panel by
+/// itself, on what was chosen last.
+#[gpui_kit::test]
+async fn ai_panel_opens_by_itself_in_a_project(cx: &mut TestAppContext) {
+    let dir = scratch("ai-panel-default");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"language_servers": false, "ai_panel_default_open": true, "ai_mode": "chat"}"#).unwrap();
+    let project = dir.join("shop");
+    std::fs::create_dir_all(&project).unwrap();
+    let (_h, view) = open(cx, &data, vec![project]).await;
+    cx.update(|cx| {
+        assert!(view.read(cx).ai_panel_open(), "a project opens with the AI panel");
+        assert_eq!(view.read(cx).ai_panel_mode(), "chat");
+        assert_eq!(view.read(cx).ai_panel_agent_count(), 0, "the built-in chat starts no program");
+    });
+}
+
+/// Double-clicking a text file must not bring up an AI panel (or an agent):
+/// Mojipad stays a light editor.
+#[gpui_kit::test]
+async fn ai_panel_stays_closed_for_a_lone_file(cx: &mut TestAppContext) {
+    let dir = scratch("ai-panel-lone");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"language_servers": false, "ai_panel_default_open": true, "ai_mode": "claude"}"#).unwrap();
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let (_h, view) = open(cx, &data, vec![file]).await;
+    cx.update(|cx| {
+        assert!(!view.read(cx).ai_panel_open());
+        assert_eq!(view.read(cx).ai_panel_agent_count(), 0);
+    });
+}
+
+/// Claude Code and Codex run in the panel; switching keeps both sessions.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn ai_panel_switches_between_claude_code_and_codex(cx: &mut TestAppContext) {
+    let (h, view, project) = open_ai_project(cx, "ai-panel-switch").await;
+    cx.update(|cx| assert!(!view.read(cx).ai_panel_open(), "nothing opens it here"));
+
+    // Claude Code: the project's last conversation continues.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("claude", window, cx))).unwrap();
+    assert!(wait_for(cx, |_| panel_log(&project) == "claude --continue\n"), "{:?}", panel_log(&project));
+    cx.update(|cx| {
+        assert!(view.read(cx).ai_panel_open());
+        assert_eq!(view.read(cx).ai_panel_mode(), "claude");
+        assert_eq!(view.read(cx).ai_panel_agent_count(), 1);
+    });
+
+    // Codex next to it; Claude Code keeps running.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("codex", window, cx))).unwrap();
+    assert!(wait_for(cx, |_| panel_log(&project) == "claude --continue\ncodex resume --last\n"), "{:?}", panel_log(&project));
+    cx.update(|cx| assert_eq!(view.read(cx).ai_panel_agent_count(), 2));
+
+    // Back to Claude Code, and to the built-in chat: nothing new starts.
+    for id in ["claude", "chat", "claude"] {
+        cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode(id, window, cx))).unwrap();
+    }
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(view.read(cx).ai_panel_mode(), "claude");
+        assert_eq!(view.read(cx).ai_panel_agent_count(), 2, "switching back reuses the sessions");
+    });
+    assert_eq!(panel_log(&project), "claude --continue\ncodex resume --last\n");
+}
+
+/// What is typed while the panel has the focus reaches the agent.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn ai_panel_sends_typing_to_the_agent(cx: &mut TestAppContext) {
+    let (h, view, project) = open_ai_project(cx, "ai-panel-typing").await;
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("claude", window, cx))).unwrap();
+    assert!(wait_for(cx, |_| panel_log(&project).starts_with("claude --continue\n")));
+    cx.update_window(h, |_, window, cx| window.input("fix the failing test", cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |_| panel_log(&project) == "claude --continue\nfix the failing test\n"), "{:?}", panel_log(&project));
+}
+
+/// Restart ends the session and starts one that does not resume.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn ai_panel_restart_starts_a_fresh_conversation(cx: &mut TestAppContext) {
+    let (h, view, project) = open_ai_project(cx, "ai-panel-restart").await;
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("claude", window, cx))).unwrap();
+    assert!(wait_for(cx, |_| panel_log(&project) == "claude --continue\n"));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.restart_ai_panel_agent("claude", window, cx))).unwrap();
+    assert!(wait_for(cx, |_| panel_log(&project) == "claude --continue\nclaude\n"), "{:?}", panel_log(&project));
+    cx.update(|cx| assert_eq!(view.read(cx).ai_panel_agent_count(), 1, "the old session is replaced"));
+}
+
+/// An agent that exits (`/exit`) leaves the panel ready to start it again.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn ai_panel_forgets_an_agent_that_exited(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("ai-panel-exit");
+    let project = dir.join("shop");
+    std::fs::create_dir_all(&project).unwrap();
+    let shell = dir.join("one-line");
+    std::fs::write(&shell, "#!/bin/sh\nread -r line\nprintf '%s\\n' \"$line\" >> panel.log\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![project.clone()]).await;
+    cx.update(|cx| view.update(cx, |w, _| w.set_terminal_shell(Some(shell.to_string_lossy().into_owned()))));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("codex", window, cx))).unwrap();
+    assert!(wait_for(cx, |_| panel_log(&project) == "codex resume --last\n"));
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).ai_panel_agent_count()) == 0), "the ended session is dropped");
+    cx.update(|cx| assert!(view.read(cx).ai_panel_open(), "the panel stays, offering to start again"));
+}
+
 #[gpui_kit::test]
 async fn several_windows_one_project_each(cx: &mut TestAppContext) {
     use mojipad::windows;
     let dir = scratch("windows");
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("settings.json"), r#"{"language_servers": false}"#).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"ai_panel_default_open": false, "language_servers": false}"#).unwrap();
     let (a, b) = (dir.join("proj-a"), dir.join("proj-b"));
     std::fs::create_dir_all(&a).unwrap();
     std::fs::create_dir_all(&b).unwrap();
@@ -1715,7 +1855,7 @@ async fn language_server_intelligence(cx: &mut TestAppContext) {
     let dir = scratch("intel");
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let settings = serde_json::json!({ "language_servers": true, "language_server_paths": { "rust": server } });
+    let settings = serde_json::json!({ "ai_panel_default_open": false, "language_servers": true, "language_server_paths": { "rust": server } });
     std::fs::write(data.join("settings.json"), settings.to_string()).unwrap();
     let file = dir.join("a.rs");
     std::fs::write(&file, "let x = 1;   \nTODO_ERR here\nfoo(foo)\n").unwrap();
@@ -2335,7 +2475,7 @@ async fn remote_files_over_ssh(cx: &mut TestAppContext) {
     std::fs::write(server.join("site/index.php"), "<?php require 'src/user.php';\n").unwrap();
     let url = format!("ssh://web1{}/", server.join("site").display());
     std::fs::create_dir_all(dir.join("data2")).unwrap();
-    std::fs::write(dir.join("data2/settings.json"), r#"{"language_servers": true}"#).unwrap();
+    std::fs::write(dir.join("data2/settings.json"), r#"{"ai_panel_default_open": false, "language_servers": true}"#).unwrap();
     let (h2, view2) = open(cx, &dir.join("data2"), vec![]).await;
     cx.update_window(h2, |_, window, cx| view2.update(cx, |w, cx| w.open_path(PathBuf::from(&url), window, cx))).unwrap();
     assert!(wait_for(cx, |cx| cx.update(|cx| view2.read(cx).tree_rows()) == ["src/", "index.php"]), "{:?}", cx.update(|cx| view2.read(cx).tree_rows()));
@@ -2602,7 +2742,7 @@ async fn sidebar_projects_and_outline(cx: &mut TestAppContext) {
     std::fs::write(a.join("main.py"), "class Shop:\n    def cart(self):\n        return 1\n").unwrap();
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("settings.json"), r#"{"language_servers":false}"#).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"ai_panel_default_open": false, "language_servers":false}"#).unwrap();
     let saved = serde_json::json!({"importedFromVSCode":true,"projects":[
         {"name":"Beta","rootPath":b,"tags":["work"]},
         {"name":"Gamma","rootPath":c}

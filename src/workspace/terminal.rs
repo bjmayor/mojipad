@@ -695,7 +695,7 @@ pub(super) enum Agent {
 }
 
 impl Agent {
-    fn command(self, resume: bool, full_access: bool) -> String {
+    pub(super) fn command(self, resume: bool, full_access: bool) -> String {
         let base = match (self, resume) {
             (Agent::Claude, true) => "claude --continue",
             (Agent::Codex, true) => "codex resume --last",
@@ -709,7 +709,7 @@ impl Agent {
         };
         format!("{base} {flag}")
     }
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Agent::Claude => "Claude Code",
             Agent::Codex => "Codex",
@@ -764,7 +764,7 @@ impl Workspace {
 
     // Only a project gives us a stable directory. Never resume in a loose
     // file's parent or the fallback home directory.
-    fn resume_agent(&self) -> bool {
+    pub(super) fn resume_agent(&self) -> bool {
         self.sidebar.root.is_some() && self.settings.terminal_auto_resume
     }
 
@@ -776,6 +776,17 @@ impl Workspace {
 
     /// A terminal in `dir` (the folder, or the file's folder, by default).
     pub(super) fn new_terminal_in(&mut self, dir: Option<PathBuf>, agent: Option<(Agent, bool)>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((session, name, full_access)) = self.spawn_session(dir, agent, window, cx) else { return };
+        self.attach_terminal(session, name, false, window, cx);
+        if full_access {
+            self.terms.views.last().unwrap().update(cx, |v, _| v.full_access = true);
+        }
+    }
+
+    /// A started session in `dir` running `agent` (a shell when none), with its
+    /// tab name and whether it runs with Full Access. `None`, after telling
+    /// the user, when it can't start.
+    pub(super) fn spawn_session(&mut self, dir: Option<PathBuf>, agent: Option<(Agent, bool)>, window: &mut Window, cx: &mut Context<Self>) -> Option<(Session, String, bool)> {
         let remote = if dir.is_none() { self.remote_shell() } else { None };
         let cwd = dir.or_else(|| self.default_root()).or_else(dirs::home_dir);
         let full_access = agent.is_some() && remote.is_none() && self.agent_full_access()
@@ -790,7 +801,7 @@ impl Workspace {
             Ok(s) => s,
             Err(e) => {
                 self.notify_error(format!("{}{e}", tr("无法打开终端：", "Can't open a terminal: ")), window, cx);
-                return;
+                return None;
             }
         };
         if let Some((a, resume)) = agent {
@@ -805,10 +816,24 @@ impl Workspace {
                 .and_then(|p| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()))
                 .unwrap_or_else(|| tr("终端", "Terminal").to_string()),
         };
-        self.attach_terminal(session, name, false, window, cx);
-        if full_access {
-            self.terms.views.last().unwrap().update(cx, |v, _| v.full_access = true);
-        }
+        Some((session, name, full_access))
+    }
+
+    /// A terminal view for the AI panel. Like `attach_terminal`, but the panel keeps it, not the bottom list.
+    pub(super) fn hosted_terminal(&mut self, session: Session, name: String, full_access: bool, window: &mut Window, cx: &mut Context<Self>) -> (Entity<TerminalView>, Subscription) {
+        let style = self.term_style(cx);
+        let view = cx.new(|cx| {
+            let mut v = TerminalView::new(session, name, style, cx);
+            v.full_access = full_access;
+            v
+        });
+        let sub = cx.subscribe_in(&view, window, |this, _, ev: &TermEvent, window, cx| match ev {
+            TermEvent::Open(link, cwd) => this.open_term_link(link.clone(), cwd.clone(), window, cx),
+        });
+        self.start_term_poll(window, cx);
+        // The state before the program changes anything.
+        self.timeline_snapshot(cx);
+        (view, sub)
     }
 
     pub(super) fn start_job(
@@ -923,10 +948,9 @@ impl Workspace {
     /// Keys for the focused terminal: control keys, arrows, Esc … go to the
     /// program before any shortcut; ⌘ shortcuts and text input don't.
     pub(super) fn term_intercept(&mut self, ev: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(view) = self.terms.views.iter().find(|v|v.focus_handle(cx).is_focused(window)) else { return false };
-        if !self.terms.open || !view.focus_handle(cx).is_focused(window) {
-            return false;
-        }
+        let bottom = self.terms.views.iter().find(|v| v.focus_handle(cx).is_focused(window)).filter(|_| self.terms.open);
+        let in_panel = self.ai_agents.iter().map(|a| &a.view).find(|v| v.focus_handle(cx).is_focused(window));
+        let Some(view) = bottom.or(in_panel) else { return false };
         let k = &ev.keystroke;
         let m = &k.modifiers;
         // Left to the app: ⌃` (the panel), ⌃Tab (tabs), ⌃⇧ shortcuts.
@@ -962,7 +986,7 @@ impl Workspace {
     /// Redraw terminals that changed, close those whose shell exited, and
     /// pick up files the programs changed. Returns when to look again.
     fn term_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Duration> {
-        if self.terms.views.is_empty() {
+        if self.terms.views.is_empty() && self.ai_agents.is_empty() {
             self.terms.poll = None;
             return None;
         }
@@ -998,6 +1022,27 @@ impl Workspace {
                 changed = true;
                 v.update(cx, |_, cx| cx.notify());
             }
+        }
+        // The AI panel's agents: redraw them, take what they copy, count their
+        // output (it drives the file refresh below), and drop a session that ended.
+        let mut ended = Vec::new();
+        for (i, a) in self.ai_agents.iter().enumerate() {
+            let shared = a.view.read(cx).session.shared.clone();
+            output += shared.output_count();
+            if let Some(t) = shared.take_clipboard() {
+                cx.write_to_clipboard(ClipboardItem::new_string(t));
+            }
+            if shared.exit().is_some() {
+                ended.push(i);
+            }
+            if shared.take_dirty() {
+                changed = true;
+                a.view.update(cx, |_, cx| cx.notify());
+            }
+        }
+        for i in ended.into_iter().rev() {
+            self.ai_agents.remove(i);
+            cx.notify();
         }
         for i in exited.into_iter().rev() {
             self.close_terminal(i, window, cx);

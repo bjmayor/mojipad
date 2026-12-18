@@ -71,6 +71,10 @@ pub enum Item {
 
 pub(super) struct Chat {
     pub open: bool,
+    /// What the AI panel shows in this project; none until the user picks (then the last choice applies).
+    pub(super) mode: Option<super::ai_panel::AiMode>,
+    /// The panel already opened by itself for this project (it is not forced open again after the user closes it).
+    pub(super) auto_shown: bool,
     pub input: Entity<TextareaState>,
     pub items: Vec<Item>,
     msgs: Vec<Msg>,
@@ -95,7 +99,7 @@ pub(super) struct Chat {
 impl Chat {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 10).placeholder(tr("问问这个项目…（回车发送，⇧回车换行，可粘贴截图）", "Ask about this project… (Enter sends, ⇧Enter for a new line; paste screenshots too)")));
-        Chat { open: false, input, items: Vec::new(), msgs: Vec::new(), busy: false, status: None, cancel: Arc::default(), task: None, scroll: ScrollHandle::new(), pictures: Vec::new(), allow_commands: false, auto_accept: false, cmd_answer: None, expanded: Default::default() }
+        Chat { open: false, mode: None, auto_shown: false, input, items: Vec::new(), msgs: Vec::new(), busy: false, status: None, cancel: Arc::default(), task: None, scroll: ScrollHandle::new(), pictures: Vec::new(), allow_commands: false, auto_accept: false, cmd_answer: None, expanded: Default::default() }
     }
 }
 
@@ -150,7 +154,7 @@ impl Workspace {
     }
 
     pub(super) fn toggle_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.chat.input.focus_handle(cx).is_focused(window);
+        let focused = self.ai_focused(window, cx);
         if self.chat.open && focused {
             self.chat.open = false;
             if let Some(d) = self.docs.get(self.active) {
@@ -159,8 +163,10 @@ impl Workspace {
             }
         } else {
             self.chat.open = true;
-            let f = self.chat.input.focus_handle(cx);
-            window.focus(&f, cx);
+            if let Some(agent) = self.ai_mode().agent() {
+                self.ensure_ai_agent(agent, false, window, cx);
+            }
+            self.focus_ai(window, cx);
         }
         cx.notify();
     }
@@ -578,16 +584,30 @@ impl Workspace {
         if !self.chat.open {
             return None;
         }
+        if let Some(agent) = self.ai_mode().agent() {
+            return Some(self.render_ai_agent(agent, cx));
+        }
         let theme = cx.theme().clone();
-        let header = h_flex()
+        // Two rows: the switch and close on top (they don't fit beside the chat's
+        // own buttons in a narrow panel), the chat's buttons below.
+        let top = h_flex()
             .h(px(34.))
+            .px_2()
+            .gap_1()
+            .items_center()
+            .child(div().flex_1().child(self.render_ai_switch(cx)))
+            .child(Button::new("chat-close").ghost().xsmall().icon(gpui_kit::component::IconName::Close).on_click(cx.listener(|this, _, _, cx| {
+                this.chat.open = false;
+                cx.notify();
+            })));
+        let tools = h_flex()
+            .h(px(28.))
             .px_2()
             .gap_1()
             .items_center()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(tr("AI 对话", "AI Chat")))
-            .child(div().text_xs().text_color(theme.muted_foreground).child(self.ai_provider_name()))
+            .child(div().flex_1().text_xs().text_color(theme.muted_foreground).child(self.ai_provider_name()))
             .child({
                 let b = Button::new("chat-auto")
                     .xsmall()
@@ -599,11 +619,8 @@ impl Workspace {
                     }));
                 if self.chat.auto_accept { b.primary() } else { b.ghost() }
             })
-            .child(Button::new("chat-new").ghost().xsmall().label(tr("新对话", "New")).on_click(cx.listener(|this, _, _, cx| this.new_chat(cx))))
-            .child(Button::new("chat-close").ghost().xsmall().icon(gpui_kit::component::IconName::Close).on_click(cx.listener(|this, _, _, cx| {
-                this.chat.open = false;
-                cx.notify();
-            })));
+            .child(Button::new("chat-new").ghost().xsmall().label(tr("新对话", "New")).on_click(cx.listener(|this, _, _, cx| this.new_chat(cx))));
+        let header = v_flex().child(top).child(tools);
         let mut list = v_flex().p_2().gap_2();
         if self.chat.items.is_empty() {
             let hint = if self.chat_root().is_some() {

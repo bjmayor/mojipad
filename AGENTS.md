@@ -27,6 +27,7 @@ CI runs both on macOS, Windows and Ubuntu 24.04. Run them locally first:
 - Tests that start a shell are `#[cfg(unix)]`, and key bindings differ by platform (⌘ on macOS, Ctrl+Shift for terminal copy elsewhere). Write a test that runs everywhere or gate it.
 - UI tests: `cargo test --test ui <name filter>`. The helpers `open` and `wait_for` are in `tests/ui.rs`. Cover every way a user reaches a feature (shortcut, menu bar action, mouse), not one path.
 - The headless harness cannot see the real macOS layer: key equivalents, input methods, Accessibility, the pasteboard, and other apps reacting to them. Check those in the real app.
+- To see a UI change in the real renderer: `cargo build --features shots`, then run the binary with `MOJIPAD_OFFSCREEN=1 MOJIPAD_BACKGROUND=1 MOJIPAD_SHOT=<file.png>:<seconds>`, a throwaway `MOJIPAD_DATA_DIR` and a throwaway `HOME` (so a started agent does not register in your real `~/.claude`). Use a stand-in script as `terminal_shell` instead of a real agent. Layout bugs such as a header that overflows show up here and in no test.
 - Performance: `MOJIPAD_TRACE_STARTUP=1` prints how long each startup step took. Help → Performance shows time to first frame and keystroke-to-frame latency (`src/trace.rs`).
 
 ## Commits and releases

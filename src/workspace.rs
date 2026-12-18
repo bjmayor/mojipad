@@ -45,6 +45,7 @@ mod novel;
 mod pr;
 mod projects;
 mod remote;
+mod ai_panel;
 mod chat;
 mod code;
 pub use chat::{CmdAnswer as ChatCmdAnswer, CmdState as ChatCmdState, Item as ChatItem, ToolState as ChatToolState};
@@ -105,6 +106,10 @@ struct Settings {
     terminal_copy_on_select: bool,
     /// Continue the most recent CLI conversation in the open project.
     terminal_auto_resume: bool,
+    /// Show the AI panel when a project opens.
+    ai_panel_default_open: bool,
+    /// What the AI panel showed last: "claude", "codex" or "chat" (empty: not chosen yet).
+    ai_mode: String,
     /// Underline AI tells in prose (View → Mark AI Tells).
     tells: bool,
     /// Remove AI Tells sends passages of the book's own chapters as style
@@ -131,6 +136,8 @@ impl Default for Settings {
             terminal_shell: None,
             terminal_copy_on_select: true,
             terminal_auto_resume: true,
+            ai_panel_default_open: true,
+            ai_mode: String::new(),
             tells: false,
             style_samples: None,
             sensitive: false,
@@ -389,6 +396,8 @@ pub struct Workspace {
     /// Archify is rendering.
     archify_busy: bool,
     terms: terminal::Terminals,
+    /// Claude Code and Codex sessions shown in the AI panel, not in the bottom terminal list.
+    ai_agents: Vec<ai_panel::HostedAgent>,
     studio: studio::Studio,
     chat: chat::Chat,
     /// In-window project switches keep conversations and drafts separate.
@@ -588,6 +597,7 @@ impl Workspace {
             ai,
             archify_busy: false,
             terms: Default::default(),
+            ai_agents: Vec::new(),
             studio: Default::default(),
             chat,
             project_chats: Default::default(),

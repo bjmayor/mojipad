@@ -243,7 +243,16 @@ Claude Code, hold ⇧ or ⌥ to select in the terminal itself), scrollback,
 the output to open it. Esc, ⌃C and the other control keys go to the
 program; ⌘ shortcuts stay with Mojipad.
 
-**AI chat** (⌃⌘I, AI → AI Chat): ask about the project — the model lists,
+**AI panel** (⌃⌘I): opens by itself when you open a project (not for a lone
+file). Its header switches between **Claude Code**, **Codex** and **Mojipad AI**
+(the chat below). Claude Code and Codex run in a terminal inside the panel, in
+the project's folder, and continue its last conversation; each project keeps
+its own sessions, and switching never ends one. Restart starts a fresh
+conversation. The panel remembers your last choice; the first time it picks the
+first agent it finds installed. To stop it opening by itself, set
+`"ai_panel_default_open": false` in `settings.json`.
+
+**AI chat** (⌃⌘I, AI → AI Chat; Mojipad AI in the panel): ask about the project — the model lists,
 searches and reads files itself, and every change it wants to make opens
 side by side for you to Accept or Reject (nothing is written before you
 do). Paste screenshots or pictures into the box to ask about them (models

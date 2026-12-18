@@ -520,6 +520,7 @@ impl Workspace {
         self.timeline_snapshot(cx);
         self.after_tab_change(window, cx);
         self.schedule_persist(cx);
+        self.ai_panel_on_project(window, cx);
         cx.defer(crate::ide::folders_changed);
     }
 
