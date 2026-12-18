@@ -1,6 +1,15 @@
 **Mojipad** — open any text file: instantly, never garbled, never lost.
 双击任何文本文件：秒开、不乱码、不丢内容。
 
+### 0.21.0
+
+- **AI panel**. Opening a project, including one that comes back when the app starts, shows a panel with **Claude Code**, **Codex**, **DeepSeek** and Mojipad AI. Claude Code, Codex and DeepSeek Harness are drawn as a chat instead of a terminal, so typing stays smooth. Each shows its replies, the commands it runs with their output, and file changes as diffs; asks before it acts (Allow / Deny); and answers its own questions and plans in the chat. The toolbar switches the model, the reasoning effort and the permission mode (including Full Access, after a confirmation) and shows how much of your limit is used. History lists a project's earlier conversations, and the last one continues with what was said in it on screen. Type `/` for the commands with what they do, `@` for a file of the project, or paste a picture to send it with the message. Installed Claude Code, Codex and DeepSeek Harness are used as they are, with your skills, plugins and settings. Under an error there is **Retry**, and Claude Code has a **Chrome** switch for Claude in Chrome. Conversations started here show up in Claude Code's own `/resume`. A **Terminal** button keeps the terminal version for Claude Code and Codex, and **Chat view** goes back.
+  **AI 面板**。打开项目时（包括启动时恢复上次的项目）会出现面板，可在 **Claude Code**、**Codex**、**DeepSeek** 和 Mojipad AI 之间切换。Claude Code、Codex 和 DeepSeek Harness 都以聊天界面呈现，而不是终端，输入始终流畅。每个都会显示回复、运行的命令及输出、以差异形式显示的文件修改；动手之前询问（允许 / 拒绝）；它提出的问题和计划也在聊天里回答。工具栏可切换模型、思考强度和权限模式（含「完全访问」，需确认），并显示额度用了多少。「历史」列出项目以前的对话，打开面板会接上最近一次并显示之前的内容。输入 `/` 查看命令及说明，输入 `@` 引用项目文件，粘贴图片会随消息发出。直接使用你已安装的 Claude Code、Codex 和 DeepSeek Harness，你的 skills、插件和设置照常生效。出错时下面有「重试」，Claude Code 工具栏有连接 Claude in Chrome 的 **Chrome** 开关。在这里开的对话，也会出现在 Claude Code 自己的 `/resume` 里。「终端」按钮保留了 Claude Code 和 Codex 的终端版，「聊天界面」可以切回来。
+- **Restoring windows**. Starting the app a second time while it is still bringing back its windows no longer adds a window or loses the session of one of them.
+  **恢复窗口**。应用还在恢复上次的窗口时再次启动，不会再多出一个窗口，也不会丢掉其中一个窗口的会话。
+- **Raycast extension** (in the repository, not published): search Mojipad's projects and open their files from Raycast.
+  **Raycast 扩展**（在仓库里，未发布）：在 Raycast 中搜索 Mojipad 的项目并打开其中的文件。
+
 ### 0.20.3
 
 - **Terminal copy** now works alongside selection tools such as PopClip. The terminal reports its selected text to macOS Accessibility, so those tools no longer replace what you just copied with the previous clipboard. **Edit → Copy** and **Paste** also work in the terminal.
