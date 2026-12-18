@@ -1980,7 +1980,7 @@ async fn native_codex_chat_converses_asks_and_obeys(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_set_effort_for_test("high", window, cx))).unwrap();
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft("say hello", window, cx))).unwrap();
     cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
-    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("received.log")).is_ok_and(|l| l.lines().filter(|l| l.contains("turn/start")).last().is_some_and(|l| l.contains("readOnly") && l.contains(r#""effort":"high""#)))));
+    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("received.log")).is_ok_and(|l| l.lines().rfind(|l| l.contains("turn/start")).is_some_and(|l| l.contains("readOnly") && l.contains(r#""effort":"high""#)))));
 
     // Full Access asks first, as for Claude Code.
     use gpui_kit::component::WindowExt as _;
