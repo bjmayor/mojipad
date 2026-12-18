@@ -2122,9 +2122,13 @@ async fn native_claude_chat_box_menus_commands_and_pictures(cx: &mut TestAppCont
     assert!(menu(cx).is_empty(), "Esc closes it");
 
     // Files after @: found by fuzzy match, taken with Tab, and they go with the message.
-    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_files()) == 2));
+    // (The fake program writes files of its own into the project, so the list may hold more than two.)
+    assert!(wait_for(cx, |cx| {
+        let files = cx.update(|cx| view.read(cx).native_files());
+        files.iter().any(|f| f == "src/main.rs") && files.iter().any(|f| f == "README.md")
+    }));
     draft(cx, "explain @mai");
-    assert_eq!(menu(cx), ["src/main.rs"]);
+    assert_eq!(menu(cx)[0], "src/main.rs", "the best match comes first");
     assert!(key(cx, "tab"));
     assert_eq!(value(cx), "explain @src/main.rs ");
     // A file open in the editor is told to the agent before a message, but never before a command.

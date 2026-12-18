@@ -1985,8 +1985,9 @@ impl Workspace {
         self.native_chat().map(|c| c.slash.iter().map(|s| s.name.clone()).collect()).unwrap_or_default()
     }
 
-    pub fn native_files(&self) -> usize {
-        self.native_chat().map_or(0, |c| c.files.len())
+    /// The project's files offered after `@`, as relative paths.
+    pub fn native_files(&self) -> Vec<String> {
+        self.native_chat().map(|c| c.files.clone()).unwrap_or_default()
     }
 
     pub fn native_pictures(&self) -> usize {
