@@ -218,6 +218,18 @@ impl AgentChat {
     }
 }
 
+/// What a session is started with.
+struct Launch {
+    /// The program, when the settings name one (else it is looked up).
+    program: Option<String>,
+    cwd: PathBuf,
+    /// Claude Code's config folder, when the settings name one.
+    config: Option<PathBuf>,
+    mode: String,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
 /// Claude Code's name for a mode id of ours.
 fn claude_mode(mode: &str) -> &str {
     if mode == FULL_ACCESS { "bypassPermissions" } else { mode }
@@ -226,16 +238,8 @@ fn claude_mode(mode: &str) -> &str {
 /// Start Claude Code: which earlier conversation it continues is settled here,
 /// from its transcripts, and what was said in it goes to the chat first.
 /// Returns the session and the id of the conversation it continues.
-fn start_claude(
-    program: Option<String>,
-    cwd: PathBuf,
-    config: Option<PathBuf>,
-    start: Start,
-    mode: &str,
-    model: Option<String>,
-    effort: Option<String>,
-    events: futures::channel::mpsc::UnboundedSender<Event>,
-) -> Result<(Box<dyn AgentSession>, Option<String>), String> {
+fn start_claude(launch: Launch, start: Start, events: futures::channel::mpsc::UnboundedSender<Event>) -> Result<(Box<dyn AgentSession>, Option<String>), String> {
+    let Launch { program, cwd, config, mode, model, effort } = launch;
     let program = program
         .map(PathBuf::from)
         .or_else(|| mojipad_core::servers::which("claude"))
@@ -261,7 +265,7 @@ fn start_claude(
         program,
         cwd,
         resume: id.clone().map_or(Resume::Fresh, Resume::Session),
-        permission_mode: Some(claude_mode(mode).to_string()),
+        permission_mode: Some(claude_mode(&mode).to_string()),
         model,
         env,
         // The first lets the mode menu switch to Full Access without restarting; it is not on by itself.
@@ -442,7 +446,7 @@ impl Workspace {
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Event>();
         let begin = cx.background_executor().spawn(async move {
             match kind {
-                Kind::Claude => start_claude(program, cwd, config, start, &mode, model, effort, tx),
+                Kind::Claude => start_claude(Launch { program, cwd, config, mode, model, effort }, start, tx),
                 other => Err(format!("{} {}", other.name(), tr("还不能在这里使用。", "is not available here yet."))),
             }
         });
