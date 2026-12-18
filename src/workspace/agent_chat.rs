@@ -6,13 +6,13 @@
 //! permission. Like the VS Code extension, and unlike a terminal, typing never
 //! waits for a screen to be redrawn.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
 use futures::StreamExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Textarea, TextareaState},
@@ -147,6 +147,9 @@ pub(super) struct AgentChat {
     scroll: ScrollHandle,
     thinking_since: Option<Instant>,
     expanded: HashSet<usize>,
+    /// What was picked for each question the agent asked, by the question's id:
+    /// per question, the indices of the chosen options.
+    picks: HashMap<String, Vec<Vec<usize>>>,
     _pump: Option<Task<()>>,
 }
 
@@ -182,6 +185,7 @@ impl AgentChat {
             scroll: ScrollHandle::new(),
             thinking_since: None,
             expanded: HashSet::new(),
+            picks: HashMap::new(),
             _pump: None,
         }
     }
@@ -673,14 +677,77 @@ impl Workspace {
 
     pub(super) fn native_answer(&mut self, id: &str, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
         let chat = self.native_chat_mut(window, cx);
-        if let Some(Entry::Ask { answer, .. }) = chat.entries.iter_mut().rev().find(|e| matches!(e, Entry::Ask { id: i, .. } if i == id)) {
+        let mut tool = String::new();
+        if let Some(Entry::Ask { answer, tool: t, .. }) = chat.entries.iter_mut().rev().find(|e| matches!(e, Entry::Ask { id: i, .. } if i == id)) {
             *answer = Some(allow);
+            tool.clone_from(t);
         }
-        let decision = if allow { Decision::Allow(None) } else { Decision::Deny(tr("用户拒绝了。", "The user said no.").into()) };
+        // What the agent is told when it is refused: for a plan or a question, the refusal is not "no".
+        let refusal = match tool.as_str() {
+            "ExitPlanMode" => tr("用户想继续完善这个计划，先不要执行。", "The user wants to keep refining the plan; don't carry it out yet."),
+            "AskUserQuestion" => tr("用户跳过了这个问题。", "The user skipped this question."),
+            _ => tr("用户拒绝了。", "The user said no."),
+        };
+        let decision = if allow { Decision::Allow(None) } else { Decision::Deny(refusal.into()) };
         if let Some(s) = &chat.session {
             let _ = s.answer(id, &decision);
         }
         cx.notify();
+    }
+
+    /// Choose an option of a question the agent asked. A lone single-choice
+    /// question is answered at once; others wait for "Submit".
+    pub(super) fn native_pick(&mut self, id: &str, question: usize, option: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = self.native_chat_mut(window, cx);
+        let Some(Entry::Ask { input, answer: None, .. }) = chat.entries.iter().rev().find(|e| matches!(e, Entry::Ask { id: i, .. } if i == id)) else { return };
+        let questions = input["questions"].as_array().cloned().unwrap_or_default();
+        let multi = questions.get(question).is_some_and(|q| q["multiSelect"].as_bool().unwrap_or(false));
+        let picks = chat.picks.entry(id.to_string()).or_insert_with(|| vec![Vec::new(); questions.len()]);
+        let Some(mine) = picks.get_mut(question) else { return };
+        if multi {
+            match mine.iter().position(|o| *o == option) {
+                Some(at) => {
+                    mine.remove(at);
+                }
+                None => mine.push(option),
+            }
+        } else {
+            *mine = vec![option];
+        }
+        if questions.len() == 1 && !multi {
+            self.native_submit_answers(id, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Send what was picked back to the agent as the question's answers.
+    pub(super) fn native_submit_answers(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = self.native_chat_mut(window, cx);
+        let picks = chat.picks.get(id).cloned().unwrap_or_default();
+        let Some(Entry::Ask { input, answer, .. }) = chat.entries.iter_mut().rev().find(|e| matches!(e, Entry::Ask { id: i, .. } if i == id)) else { return };
+        if answer.is_some() {
+            return;
+        }
+        let questions = input["questions"].as_array().cloned().unwrap_or_default();
+        let mut answers = serde_json::Map::new();
+        for (q, chosen) in questions.iter().zip(&picks) {
+            let labels: Vec<&str> = chosen.iter().filter_map(|o| q["options"][*o]["label"].as_str()).collect();
+            answers.insert(q["question"].as_str().unwrap_or("").to_string(), Value::String(labels.join(", ")));
+        }
+        let mut updated = input.clone();
+        updated["answers"] = Value::Object(answers);
+        *answer = Some(true);
+        if let Some(s) = &chat.session {
+            let _ = s.answer(id, &Decision::Allow(Some(updated)));
+        }
+        cx.notify();
+    }
+
+    /// Approve the plan the agent made, and carry on in `mode` (how it asks about changes from here).
+    pub(super) fn native_approve_plan(&mut self, id: &str, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.native_answer(id, true, window, cx);
+        self.native_set_mode(mode, window, cx);
     }
 
     pub(super) fn native_set_model(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1034,6 +1101,8 @@ impl Workspace {
                     )
                     .into_any_element()
             }
+            Entry::Ask { id, tool, input, answer, .. } if tool == "AskUserQuestion" => row().child(dot(theme.warning)).child(self.render_question(i, id, input, *answer, chat, cx)).into_any_element(),
+            Entry::Ask { id, tool, input, answer, .. } if tool == "ExitPlanMode" => row().child(dot(theme.warning)).child(self.render_plan(i, id, input, *answer, cx)).into_any_element(),
             Entry::Ask { id, tool, input, reason, answer } => {
                 let subject = match tool.as_str() {
                     "Bash" => input["command"].as_str().unwrap_or("").to_string(),
@@ -1070,6 +1139,85 @@ impl Workspace {
             Entry::Note(t) => row().child(div().text_xs().text_color(theme.muted_foreground).child(t.clone())).into_any_element(),
             Entry::Error(t) => row().child(dot(theme.danger)).child(div().text_sm().text_color(theme.danger).child(t.clone())).into_any_element(),
         }
+    }
+
+    /// A question the agent asks with options to choose from.
+    fn render_question(&self, i: usize, id: &str, input: &Value, answer: Option<bool>, chat: &AgentChat, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let questions = input["questions"].as_array().cloned().unwrap_or_default();
+        let picks = chat.picks.get(id).cloned().unwrap_or_default();
+        let open = answer.is_none();
+        let mut card = v_flex().gap_2().p_2().rounded(px(6.)).border_1().border_color(theme.warning);
+        for (qi, q) in questions.iter().enumerate() {
+            let chosen: Vec<usize> = picks.get(qi).cloned().unwrap_or_default();
+            let options = q["options"].as_array().cloned().unwrap_or_default();
+            let multi = q["multiSelect"].as_bool().unwrap_or(false);
+            let header = q["header"].as_str().unwrap_or("").to_string();
+            card = card.child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_start()
+                            .children((!header.is_empty()).then(|| div().px_1().rounded(px(4.)).bg(theme.accent).text_xs().child(header)))
+                            .child(div().text_sm().child(q["question"].as_str().unwrap_or("").to_string())),
+                    )
+                    .child(h_flex().flex_wrap().gap_1().children(options.iter().enumerate().map(|(oi, o)| {
+                        let id = id.to_string();
+                        let mut label = o["label"].as_str().unwrap_or("").to_string();
+                        if multi && chosen.contains(&oi) {
+                            label = format!("✓ {label}");
+                        }
+                        let button = Button::new(("claude-option", i * 10_000 + qi * 100 + oi)).xsmall().label(label).tooltip(o["description"].as_str().unwrap_or("").to_string());
+                        let button = if chosen.contains(&oi) { button.primary() } else { button.ghost() };
+                        button.disabled(!open).on_click(cx.listener(move |this, _, window, cx| this.native_pick(&id, qi, oi, window, cx)))
+                    }))),
+            );
+        }
+        let alone = questions.len() == 1 && !questions[0]["multiSelect"].as_bool().unwrap_or(false);
+        if open {
+            let complete = !questions.is_empty() && questions.iter().enumerate().all(|(qi, _)| picks.get(qi).is_some_and(|p| !p.is_empty()));
+            let (sid, did) = (id.to_string(), id.to_string());
+            let mut buttons = h_flex().gap_1();
+            if !alone {
+                buttons = buttons.child(Button::new(("claude-submit", i)).xsmall().primary().label(tr("提交", "Submit")).disabled(!complete).on_click(cx.listener(move |this, _, window, cx| this.native_submit_answers(&sid, window, cx))));
+            }
+            buttons = buttons.child(Button::new(("claude-skip", i)).xsmall().ghost().label(tr("跳过", "Skip")).on_click(cx.listener(move |this, _, window, cx| this.native_answer(&did, false, window, cx))));
+            card = card.child(buttons);
+        } else if answer == Some(false) {
+            card = card.child(div().text_xs().text_color(theme.muted_foreground).child(tr("已跳过", "Skipped")));
+        }
+        card.into_any_element()
+    }
+
+    /// The plan the agent made, to approve or to keep working on.
+    fn render_plan(&self, i: usize, id: &str, input: &Value, answer: Option<bool>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let mut card = v_flex()
+            .gap_2()
+            .p_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.warning)
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(tr("计划", "Plan")))
+            .child(div().text_sm().child(TextView::markdown(("claude-plan", i), input["plan"].as_str().unwrap_or("").to_string()).selectable(true)));
+        card = match answer {
+            None => {
+                let (a, b, c) = (id.to_string(), id.to_string(), id.to_string());
+                card.child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(Button::new(("claude-plan-ask", i)).xsmall().primary().label(tr("批准，之后逐项询问", "Approve, ask before changes")).on_click(cx.listener(move |this, _, window, cx| this.native_approve_plan(&a, "default", window, cx))))
+                        .child(Button::new(("claude-plan-edits", i)).xsmall().label(tr("批准并自动接受修改", "Approve and accept edits")).on_click(cx.listener(move |this, _, window, cx| this.native_approve_plan(&b, "acceptEdits", window, cx))))
+                        .child(Button::new(("claude-plan-more", i)).xsmall().ghost().label(tr("继续完善", "Keep planning")).on_click(cx.listener(move |this, _, window, cx| this.native_answer(&c, false, window, cx)))),
+                )
+            }
+            Some(true) => card.child(div().text_xs().text_color(theme.success).child(tr("已批准", "Approved"))),
+            Some(false) => card.child(div().text_xs().text_color(theme.muted_foreground).child(tr("继续完善中", "Keep planning"))),
+        };
+        card.into_any_element()
     }
 
     /// The card under a tool's title: what it was given and what it returned.
@@ -1216,6 +1364,38 @@ impl Workspace {
 
     pub fn native_set_effort_for_test(&mut self, level: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.native_set_effort(level, window, cx);
+    }
+
+    /// Click option `option` of question `question` of the question being asked.
+    pub fn native_pick_for_test(&mut self, question: usize, option: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.native_chat().and_then(|c| c.entries.iter().rev().find_map(|e| if let Entry::Ask { id, tool, answer: None, .. } = e && tool == "AskUserQuestion" { Some(id.clone()) } else { None }));
+        if let Some(id) = id {
+            self.native_pick(&id, question, option, window, cx);
+        }
+    }
+
+    /// Press Submit as it is when every question has a choice (nothing happens before).
+    pub fn native_submit_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ready = self.native_chat().and_then(|c| {
+            c.entries.iter().rev().find_map(|e| match e {
+                Entry::Ask { id, tool, input, answer: None, .. } if tool == "AskUserQuestion" => {
+                    let picks = c.picks.get(id);
+                    let n = input["questions"].as_array().map_or(0, Vec::len);
+                    (n > 0 && (0..n).all(|q| picks.is_some_and(|p| p.get(q).is_some_and(|p| !p.is_empty())))).then(|| id.clone())
+                }
+                _ => None,
+            })
+        });
+        if let Some(id) = ready {
+            self.native_submit_answers(&id, window, cx);
+        }
+    }
+
+    pub fn native_approve_plan_for_test(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.native_chat().and_then(|c| c.entries.iter().rev().find_map(|e| if let Entry::Ask { id, tool, answer: None, .. } = e && tool == "ExitPlanMode" { Some(id.clone()) } else { None }));
+        if let Some(id) = id {
+            self.native_approve_plan(&id, mode, window, cx);
+        }
     }
 
     pub fn ensure_native_for_test(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {

@@ -1667,6 +1667,7 @@ while IFS= read -r line; do
     *'"interrupt"'*)
       echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"","session_id":"s1"}' ;;
     *'"control_response"'*)
+      printf '%s\n' "$line" >> responses.log
       echo '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"a.txt"}]}}'
       echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"It lists a.txt."}}}'
       echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1"}' ;;
@@ -1674,6 +1675,12 @@ while IFS= read -r line; do
       echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hm"}}}'
       echo '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls","description":"List files"}}]}}'
       echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls","description":"List files"}}}' ;;
+    *'ask me'*)
+      echo '{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which color?","header":"Color","multiSelect":false,"options":[{"label":"Red","description":"warm"},{"label":"Blue","description":"cool"}]}]}}}' ;;
+    *'ask two'*)
+      echo '{"type":"control_request","request_id":"q2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which size?","header":"Size","multiSelect":false,"options":[{"label":"S","description":""},{"label":"L","description":""}]},{"question":"Which extras?","header":"Extras","multiSelect":true,"options":[{"label":"Tax","description":""},{"label":"Gift","description":""},{"label":"Rush","description":""}]}]}}}' ;;
+    *'make a plan'*)
+      echo '{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"1. Do the thing"}}}' ;;
     *'wait forever'*) ;;
     *'"type":"user"'*)
       echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello back"}}}'
@@ -1989,6 +1996,57 @@ async fn native_codex_chat_converses_asks_and_obeys(cx: &mut TestAppContext) {
     assert!(cx.update_window(h, |_, window, cx| window.has_active_dialog(cx)).unwrap());
     cx.update_window(h, |_, window, cx| window.close_dialog(cx)).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The agent's questions are answered in the chat: a lone single-choice question
+/// at one click, several with Submit; a plan is approved or sent back.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn native_claude_chat_answers_questions_and_plans(cx: &mut TestAppContext) {
+    let (h, view, project) = open_native_project(cx, "native-claude-questions").await;
+    let entries = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).native_entries());
+    let responses = || std::fs::read_to_string(project.join("responses.log")).unwrap_or_default();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("claude", window, cx))).unwrap();
+    let say = |cx: &mut TestAppContext, text: &str| {
+        cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft(text, window, cx))).unwrap();
+        cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    };
+
+    // One question, one choice: clicking an option answers it.
+    say(cx, "ask me");
+    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "ask: AskUserQuestion None")), "{:?}", entries(cx));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_pick_for_test(0, 1, window, cx))).unwrap();
+    assert!(wait_for(cx, |_| responses().contains(r#""answers":{"Which color?":"Blue"}"#) && responses().contains(r#""behavior":"allow""#)), "{}", responses());
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).native_busy())));
+    assert_eq!(entries(cx).iter().filter(|e| *e == "ask: AskUserQuestion Some(true)").count(), 1);
+
+    // Two questions, one of them multiple choice: answers wait for Submit, which waits for every question.
+    say(cx, "ask two");
+    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "ask: AskUserQuestion None")), "{:?}", entries(cx));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_pick_for_test(0, 0, window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_submit_for_test(window, cx))).unwrap();
+    assert!(!responses().contains("Which size?"), "not answered while a question has no choice");
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_pick_for_test(1, 0, window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_pick_for_test(1, 2, window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_submit_for_test(window, cx))).unwrap();
+    assert!(wait_for(cx, |_| responses().contains(r#""Which extras?":"Tax, Rush""#) && responses().contains(r#""Which size?":"S""#)), "{}", responses());
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).native_busy())));
+
+    // A plan: approved, and the chat goes on in the mode chosen with it.
+    say(cx, "make a plan");
+    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "ask: ExitPlanMode None")), "{:?}", entries(cx));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_approve_plan_for_test("acceptEdits", window, cx))).unwrap();
+    assert!(wait_for(cx, |_| responses().contains(r#""request_id":"p1""#) && responses().contains(r#""behavior":"allow""#)), "{}", responses());
+    assert_eq!(cx.update(|cx| view.read(cx).native_mode()), "acceptEdits");
+    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("settings.log")).is_ok_and(|l| l.contains(r#""mode":"acceptEdits""#))));
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).native_busy())));
+
+    // A plan sent back: the agent is told to keep working on it.
+    say(cx, "make a plan");
+    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "ask: ExitPlanMode None")), "{:?}", entries(cx));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_answer_for_test(false, window, cx))).unwrap();
+    assert!(wait_for(cx, |_| responses().contains("keep refining the plan") || responses().contains("继续完善")), "{}", responses());
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
 /// No `claude` to run: say so in the conversation instead of hanging.

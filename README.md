@@ -259,7 +259,9 @@ asks you to confirm and then never asks again for that conversation; New
 returns to asking), shows how much of the
 5-hour and weekly limits you have used, and a banner appears when you are close
 to a limit. Type while it works and the message is sent when the turn ends; ⎋
-or Stop interrupts. Type `/` for Claude Code's own commands. **Terminal** in the
+or Stop interrupts. Type `/` for Claude Code's own commands (`/effort high` works like in the
+terminal). When it asks you a question with options (`AskUserQuestion`) the options are
+buttons, and a plan (plan mode) can be approved or sent back, in the chat. **Terminal** in the
 header shows the real Claude Code terminal instead (set `"ai_native": false` to
 make that the default; `"claude_command"` names a `claude` that is not on your
 PATH). **Codex is the same chat**: it runs `codex app-server`, so you get its replies, commands
