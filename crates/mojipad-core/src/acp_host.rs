@@ -15,7 +15,11 @@
 //!   `reject-once`. How much it asks is set when it starts, not by a session
 //!   mode: see [`dsh_full_access`].
 //! - It reports the context window's fill (`usage_update`), not money or limits.
-//! - It does not replay a conversation it resumes.
+//! - It does not replay a conversation it resumes, and its list holds every
+//!   session it ever opened (empty ones too), with no title and no date.
+//! - Picking a model of one provider leaves only that provider's models on offer,
+//!   and the effort starts over at the model's default.
+//! - It reads pictures only when its profile's model does: the handshake says.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
@@ -27,7 +31,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
 
-use crate::agent_host::{AgentSession, Conversation, Decision, Event, Limit, ModelInfo, PERMISSION_FULL_ACCESS, Past, Permission, Resume, Usage, parse_utc};
+use crate::agent_host::{AgentSession, Conversation, Decision, Event, Limit, ModelInfo, PERMISSION_FULL_ACCESS, Past, Permission, Resume, SlashCommand, Usage, parse_utc};
+use crate::ai::image::Picture;
 
 /// How many conversations the list holds, and how many pages we ask for it.
 const LIST_MAX: usize = 40;
@@ -566,9 +571,12 @@ enum Call {
 
 /// What the chat asked before the handshake was done.
 enum Queued {
-    Prompt(String),
+    /// What to say, as the content blocks of a prompt.
+    Prompt(Vec<Value>),
     Models,
     Usage,
+    /// Which effort level applies now.
+    EffortNow,
     Model(Option<String>),
     Effort(Option<String>),
     Mode(String),
@@ -600,14 +608,18 @@ struct Proto {
     modes: Vec<(String, String)>,
     queued: Vec<Queued>,
     /// What the user said while a turn was running: one prompt at a time.
-    waiting: VecDeque<String>,
+    waiting: VecDeque<Vec<Value>>,
     turn: Option<u64>,
     tools: Book,
     asked: HashMap<String, Ask>,
     commands: Vec<String>,
-    /// The models and the model's name as the chat was last told.
+    slash: Vec<SlashCommand>,
+    /// Whether it reads pictures: unknown until it has said.
+    images: Option<bool>,
+    /// The models, the model's name and the effort as the chat was last told.
     models: Option<Vec<ModelInfo>>,
     model_name: String,
+    effort_shown: Option<String>,
     context: Option<Limit>,
     cost: Option<f64>,
     replay: Option<Replay>,
@@ -637,8 +649,11 @@ impl Proto {
             tools: Book::default(),
             asked: HashMap::new(),
             commands: Vec::new(),
+            slash: Vec::new(),
+            images: None,
             models: None,
             model_name: String::new(),
+            effort_shown: None,
             context: None,
             cost: None,
             replay: None,
@@ -736,7 +751,11 @@ impl Proto {
         }
         self.models = Some(self.models());
         self.model_name = self.current_model_name();
+        self.effort_shown = self.current_effort();
         s.events.push(self.ready_event());
+        if !self.slash.is_empty() {
+            s.events.push(Event::Commands(self.slash.clone()));
+        }
         // The model first: a new model comes with its own default effort.
         if let Some(m) = self.model.take() {
             let _ = self.set_option(Role::Model, Some(&m), s);
@@ -746,7 +765,8 @@ impl Proto {
         }
         for q in std::mem::take(&mut self.queued) {
             match q {
-                Queued::Prompt(t) => self.start_prompt(t, s),
+                Queued::Prompt(blocks) => self.start_prompt(blocks, s),
+                Queued::EffortNow => s.events.push(Event::Effort(self.current_effort())),
                 Queued::Models => s.events.push(Event::Models(self.models())),
                 Queued::Usage => self.usage(s),
                 Queued::Model(m) => {
@@ -789,6 +809,11 @@ impl Proto {
         m.choices.iter().find(|c| c.value == m.current).map(|c| c.name.clone()).unwrap_or_else(|| m.current.clone())
     }
 
+    /// The effort level in force, if the agent has such a setting.
+    fn current_effort(&self) -> Option<String> {
+        self.find(Role::Effort).map(|o| o.current.clone()).filter(|c| !c.is_empty())
+    }
+
     /// The settings changed (the agent answered a change of ours, or says so by itself).
     fn config_changed(&mut self, options: Vec<ConfigOption>, s: &mut Step) {
         self.config = options;
@@ -804,6 +829,12 @@ impl Proto {
         if name != self.model_name {
             self.model_name = name;
             s.events.push(self.ready_event());
+        }
+        // A new model comes with its own default effort.
+        let effort = self.current_effort();
+        if effort != self.effort_shown {
+            self.effort_shown = effort.clone();
+            s.events.push(Event::Effort(effort));
         }
     }
 
@@ -864,23 +895,36 @@ impl Proto {
 
     // -- what the chat asks
 
-    fn start_prompt(&mut self, text: String, s: &mut Step) {
+    fn start_prompt(&mut self, blocks: Vec<Value>, s: &mut Step) {
         if self.turn.is_some() {
-            self.waiting.push_back(text);
+            self.waiting.push_back(blocks);
+            return;
+        }
+        // Pictures were accepted before it said it cannot read them: say so, once.
+        if self.images == Some(false) && blocks.iter().any(|b| b["type"] == "image") {
+            let error = Some(format!("{} cannot read pictures.", self.label));
+            s.events.push(Event::TurnDone { error, cost_usd: self.cost, session: self.session.clone() });
             return;
         }
         let call = self.call(Call::Prompt);
         self.turn = Some(call);
-        s.lines.push(request(call, "session/prompt", json!({ "sessionId": self.session, "prompt": [{ "type": "text", "text": text }] })));
+        s.lines.push(request(call, "session/prompt", json!({ "sessionId": self.session, "prompt": blocks })));
     }
 
-    fn send(&mut self, text: &str) -> Step {
+    /// Say something, with pictures before it. An agent that has said it cannot
+    /// read them refuses; before it has said, they are kept for when it does.
+    fn send(&mut self, text: &str, pictures: &[Picture]) -> io::Result<Step> {
+        if !pictures.is_empty() && self.images == Some(false) {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, format!("{} cannot read pictures", self.label)));
+        }
+        let mut blocks: Vec<Value> = pictures.iter().map(|p| json!({ "type": "image", "data": p.base64(), "mimeType": p.mime })).collect();
+        blocks.push(json!({ "type": "text", "text": text }));
         let mut s = Step::default();
         match self.phase {
-            Phase::Ready => self.start_prompt(text.to_string(), &mut s),
-            _ => self.queued.push(Queued::Prompt(text.to_string())),
+            Phase::Ready => self.start_prompt(blocks, &mut s),
+            _ => self.queued.push(Queued::Prompt(blocks)),
         }
-        s
+        Ok(s)
     }
 
     /// Stop the turn: the agent finishes it with `cancelled`, and a question it
@@ -1010,9 +1054,16 @@ impl Proto {
                 }
             }
             "available_commands_update" => {
-                self.commands = u["availableCommands"].as_array().into_iter().flatten().map(|c| text_at(c, "name")).filter(|n| !n.is_empty()).collect();
+                self.slash = u["availableCommands"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| SlashCommand { name: text_at(c, "name"), description: text_at(c, "description"), hint: text_at(&c["input"], "hint") })
+                    .filter(|c| !c.name.is_empty())
+                    .collect();
+                self.commands = self.slash.iter().map(|c| c.name.clone()).collect();
                 if self.phase == Phase::Ready {
-                    s.events.push(self.ready_event());
+                    s.events.push(Event::Commands(self.slash.clone()));
                 }
             }
             "current_mode_update" => {}
@@ -1031,6 +1082,7 @@ impl Proto {
                 None => {
                     let c = &result["agentCapabilities"];
                     self.caps = Caps { load: c["loadSession"] == true, resume: !c["sessionCapabilities"]["resume"].is_null(), list: !c["sessionCapabilities"]["list"].is_null() };
+                    self.images = Some(c["promptCapabilities"]["image"] == true);
                     if let Some(name) = result["agentInfo"]["title"].as_str().filter(|n| !n.is_empty()) {
                         self.label = name.into();
                     }
@@ -1251,9 +1303,10 @@ impl AcpSession {
             // The handshake is ours to start, and it does not block the caller.
             let first = lock(&reader_proto).begin();
             let _ = reader_link.run(first);
-            for line in BufReader::new(stdout).lines() {
+            // By bytes: a line that is not text is skipped, it does not end the session.
+            for line in BufReader::new(stdout).split(b'\n') {
                 let Ok(line) = line else { break };
-                let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+                let Ok(value) = serde_json::from_slice::<Value>(&line) else { continue };
                 let step = lock(&reader_proto).on_message(&value);
                 let _ = reader_link.run(step);
             }
@@ -1303,7 +1356,31 @@ impl AcpSession {
 
     /// Say something; a message sent while a turn runs waits for its end.
     pub fn send(&self, text: &str) -> io::Result<()> {
-        self.act(|p| Ok(p.send(text)))
+        self.act(|p| p.send(text, &[]))
+    }
+
+    /// Say something with pictures attached: an error when the agent has said it
+    /// cannot read them (see [`AcpSession::reads_pictures`]).
+    pub fn send_with_pictures(&self, text: &str, pictures: &[Picture]) -> io::Result<()> {
+        self.act(|p| p.send(text, pictures))
+    }
+
+    /// Whether it reads pictures: what it declared in the handshake, and yes
+    /// until it has said no, so that nothing is refused while it starts.
+    pub fn reads_pictures(&self) -> bool {
+        lock(&self.proto).images != Some(false)
+    }
+
+    /// Ask which effort level applies now: answered as [`Event::Effort`].
+    pub fn request_effort(&self) -> io::Result<()> {
+        self.act(|p| {
+            let mut s = Step::default();
+            match p.phase {
+                Phase::Ready => s.events.push(Event::Effort(p.current_effort())),
+                _ => p.queued.push(Queued::EffortNow),
+            }
+            Ok(s)
+        })
     }
 
     /// Answer a [`Permission`] it asked.
@@ -1392,6 +1469,15 @@ impl AgentSession for AcpSession {
     fn send(&self, text: &str) -> io::Result<()> {
         AcpSession::send(self, text)
     }
+    fn send_with_pictures(&self, text: &str, pictures: &[Picture]) -> io::Result<()> {
+        AcpSession::send_with_pictures(self, text, pictures)
+    }
+    fn reads_pictures(&self) -> bool {
+        AcpSession::reads_pictures(self)
+    }
+    fn request_effort(&self) -> io::Result<()> {
+        AcpSession::request_effort(self)
+    }
     fn answer(&self, id: &str, decision: &Decision) -> io::Result<()> {
         AcpSession::answer(self, id, decision)
     }
@@ -1478,6 +1564,10 @@ mod tests {
 
     fn events(p: &mut Proto, line: &str) -> Vec<Event> {
         input(p, line).events
+    }
+
+    fn say(p: &mut Proto, text: &str) -> Step {
+        p.send(text, &[]).unwrap()
     }
 
     // -- the handshake, as DeepSeek Harness does it
@@ -1668,7 +1758,7 @@ mod tests {
     fn a_turn_ends_with_the_reason_it_gave() {
         for (stop, error) in [("end_turn", None), ("cancelled", None), ("max_tokens", Some("length")), ("refusal", Some("refused")), ("max_turn_requests", Some("requests")), ("odd", Some("odd"))] {
             let mut p = dsh_ready();
-            let sent = p.send("go");
+            let sent = say(&mut p, "go");
             let id = sent.lines[0]["id"].clone();
             let out = p.on_message(&json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": stop } })).events;
             let [Event::TurnDone { error: got, cost_usd: None, session: Some(s) }] = &out[..] else { panic!("{out:?}") };
@@ -1681,7 +1771,7 @@ mod tests {
         }
         // A failed turn says why, without the JSON-RPC wrapping.
         let mut p = dsh_ready();
-        let id = p.send("go").lines[0]["id"].clone();
+        let id = say(&mut p, "go").lines[0]["id"].clone();
         let failed = json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": "Internal error: turn failed: no API key for provider route \"x\"" } });
         assert_eq!(p.on_message(&failed).events, vec![Event::TurnDone { error: Some("turn failed: no API key for provider route \"x\"".into()), cost_usd: None, session: Some("00000000-0000-4000-8000-000000000001".into()) }]);
     }
@@ -1689,16 +1779,16 @@ mod tests {
     #[test]
     fn what_is_said_while_a_turn_runs_waits_for_its_end_and_stopping_drops_it() {
         let mut p = dsh_ready();
-        let first = p.send("one");
+        let first = say(&mut p, "one");
         assert_eq!(first.lines.len(), 1);
-        assert!(p.send("two").lines.is_empty(), "one prompt at a time");
+        assert!(say(&mut p, "two").lines.is_empty(), "one prompt at a time");
         let end = json!({ "jsonrpc": "2.0", "id": first.lines[0]["id"], "result": { "stopReason": "end_turn" } });
         let s = p.on_message(&end);
         assert!(matches!(&s.events[..], [Event::TurnDone { .. }]));
         assert_eq!(s.lines[0]["params"]["prompt"], json!([{ "type": "text", "text": "two" }]));
 
         let second = s.lines[0]["id"].clone();
-        p.send("three");
+        say(&mut p, "three");
         let stop = p.interrupt();
         assert_eq!(stop.lines.len(), 1, "only the cancel");
         let s = p.on_message(&json!({ "jsonrpc": "2.0", "id": second, "result": { "stopReason": "cancelled" } }));
@@ -1708,7 +1798,7 @@ mod tests {
     #[test]
     fn calls_that_never_report_an_end_are_ended_with_their_turn() {
         let mut p = dsh_ready();
-        let id = p.send("go").lines[0]["id"].clone();
+        let id = say(&mut p, "go").lines[0]["id"].clone();
         let call = r#"{"sessionUpdate":"tool_call","toolCallId":"t","title":"bash","kind":"other","rawInput":{"command":"sleep 99"}}"#;
         assert_eq!(events(&mut p, &update(call)).len(), 1);
         let out = p.on_message(&json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "cancelled" } })).events;
@@ -1924,6 +2014,74 @@ mod tests {
     }
 
     #[test]
+    fn pictures_are_image_blocks_before_the_text_when_the_agent_says_it_reads_them() {
+        let pic = Picture { mime: "image/png", bytes: vec![1, 2, 3], width: 1, height: 1 };
+        let mut p = proto(Resume::Fresh);
+        // Until it has said, it is taken to read them.
+        assert_eq!(p.images, None);
+        p.begin();
+        input(&mut p, r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"promptCapabilities":{"image":true}}}}"#);
+        input(&mut p, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","configOptions":[]}}"#);
+        assert_eq!(p.images, Some(true));
+        let s = p.send("what is this?", std::slice::from_ref(&pic)).unwrap();
+        assert_eq!(s.lines[0]["params"]["prompt"], json!([{ "type": "image", "data": "AQID", "mimeType": "image/png" }, { "type": "text", "text": "what is this?" }]));
+
+        // DeepSeek Harness's handshake says it does not: refused, and text alone is not.
+        let mut p = dsh_ready();
+        assert_eq!(p.images, Some(false));
+        assert_eq!(p.send("x", &[pic]).err().map(|e| e.kind()), Some(io::ErrorKind::Unsupported));
+        assert_eq!(p.send("x", &[]).unwrap().lines.len(), 1);
+    }
+
+    #[test]
+    fn pictures_asked_for_before_the_handshake_are_checked_when_it_is_done() {
+        let pic = Picture { mime: "image/jpeg", bytes: vec![9], width: 1, height: 1 };
+        let mut p = proto(Resume::Fresh);
+        p.begin();
+        assert!(p.send("see this", &[pic]).unwrap().lines.is_empty(), "kept for later");
+        input(&mut p, DSH_INIT);
+        let s = input(&mut p, DSH_NEW);
+        assert!(s.lines.is_empty(), "nothing is sent");
+        let [Event::Ready { .. }, Event::TurnDone { error: Some(e), .. }] = &s.events[..] else { panic!("{:?}", s.events) };
+        assert_eq!(e, "dsh cannot read pictures.");
+    }
+
+    #[test]
+    fn the_effort_in_force_is_what_the_agent_says_and_a_change_of_it_is_told() {
+        let mut p = dsh_ready();
+        assert_eq!(p.current_effort().as_deref(), Some("high"));
+        let mut s = Step::default();
+        p.set_option(Role::Effort, Some("low"), &mut s).unwrap();
+        let mut answer: Value = serde_json::from_str(DSH_NEW).unwrap();
+        answer["id"] = s.lines[0]["id"].clone();
+        answer["result"].as_object_mut().unwrap().remove("sessionId");
+        answer["result"]["configOptions"][1]["currentValue"] = json!("low");
+        assert_eq!(p.on_message(&answer).events, vec![Event::Effort(Some("low".into()))]);
+        // The agent may have no such setting.
+        p.config.retain(|o| o.category != "thought_level");
+        assert_eq!(p.current_effort(), None);
+    }
+
+    #[test]
+    fn commands_come_with_what_they_do_and_what_they_take_and_wait_for_the_session() {
+        let line = update(r#"{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"web","description":"Search the web","input":{"hint":"what to look for"}},{"name":"init","description":"Set up"},{"description":"no name"}]}"#);
+        let commands = vec![
+            SlashCommand { name: "web".into(), description: "Search the web".into(), hint: "what to look for".into() },
+            SlashCommand { name: "init".into(), description: "Set up".into(), hint: String::new() },
+        ];
+        let mut p = dsh_ready();
+        assert_eq!(events(&mut p, &line), vec![Event::Commands(commands.clone())]);
+
+        // Said before the session is up, they come with it.
+        let mut q = proto(Resume::Fresh);
+        q.begin();
+        input(&mut q, DSH_INIT);
+        assert!(events(&mut q, &line).is_empty());
+        let up = input(&mut q, DSH_NEW).events;
+        assert!(matches!(&up[..], [Event::Ready { commands: names, .. }, Event::Commands(c)] if names == &["web".to_string(), "init".to_string()] && *c == commands), "{up:?}");
+    }
+
+    #[test]
     fn a_failure_to_start_or_to_continue_says_why_and_stops_the_program() {
         let mut p = proto(Resume::Fresh);
         p.begin();
@@ -1962,8 +2120,10 @@ mod tests {
     /// does what the words of a prompt say.
     #[cfg(unix)]
     const FAKE: &str = r#"printf '%s\n' "$@" > args.txt
+printf '\377\376 not text\nWarning: noise on stdout\n\n'
 OPTIONS='[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m1","options":[{"group":"Group","name":"Group","options":[{"value":"m1","name":"Model One"},{"value":"m2","name":"Model Two","description":"Bigger"}]}]},{"id":"reasoning_effort","name":"Effort","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]'
 ONLY_M2='[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m2","options":[{"value":"m2","name":"Model Two"}]},{"id":"reasoning_effort","name":"Effort","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]'
+LOW='[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m2","options":[{"value":"m2","name":"Model Two"}]},{"id":"reasoning_effort","name":"Effort","category":"thought_level","type":"select","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]'
 SESSIONS='{"sessions":[@LIST@]}'
 SID=s-1
 pid=0
@@ -1994,7 +2154,7 @@ while IFS= read -r line; do
       printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":1,"agentInfo":{"name":"fake-acp"},"agentCapabilities":@CAPS@,"authMethods":[]}}' ;;
     *'"method":"session/new"'*)
       printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"s-1","configOptions":'"$OPTIONS"'}}'
-      upd '{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Shrink"}]}' ;;
+      upd '{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Shrink","input":{"hint":"<how>"}}]}' ;;
     *'"method":"session/resume"'*|*'"method":"session/load"'*)
       SID=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       if [ "$SID" = gone ]; then
@@ -2015,7 +2175,11 @@ while IFS= read -r line; do
     *'"method":"session/list"'*)
       printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":'"$SESSIONS"'}' ;;
     *'"method":"session/set_config_option"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"configOptions":'"$ONLY_M2"'}}' ;;
+      case "$line" in
+        *'"configId":"reasoning_effort"'*'"value":"low"'*) answer="$LOW" ;;
+        *) answer="$ONLY_M2" ;;
+      esac
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"configOptions":'"$answer"'}}' ;;
     *'"method":"session/prompt"'*)
       pid=$id
       case "$line" in
@@ -2055,7 +2219,9 @@ done
 "#;
 
     #[cfg(unix)]
-    const DSH_LIKE: &str = r#"{"mcpCapabilities":{"http":true},"sessionCapabilities":{"close":{},"list":{},"resume":{}}}"#;
+    const DSH_LIKE: &str = r#"{"mcpCapabilities":{"http":true},"promptCapabilities":{"image":false,"audio":false,"embeddedContext":false},"sessionCapabilities":{"close":{},"list":{},"resume":{}}}"#;
+    #[cfg(unix)]
+    const SEES_PICTURES: &str = r#"{"promptCapabilities":{"image":true},"sessionCapabilities":{"list":{},"resume":{}}}"#;
     #[cfg(unix)]
     const CAN_LOAD: &str = r#"{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{}}}"#;
     #[cfg(unix)]
@@ -2096,11 +2262,11 @@ done
         (session, rx)
     }
 
-    /// The two `Ready`s of a start: the session, then the commands it announces.
+    /// What a start brings: the session, then the commands it announces.
     #[cfg(unix)]
     fn started(rx: &std::sync::mpsc::Receiver<Event>) {
         assert!(matches!(next(rx), Event::Ready { commands, .. } if commands.is_empty()));
-        assert!(matches!(next(rx), Event::Ready { commands, .. } if commands == ["compact"]));
+        assert_eq!(next(rx), Event::Commands(vec![SlashCommand { name: "compact".into(), description: "Shrink".into(), hint: "<how>".into() }]));
     }
 
     #[cfg(unix)]
@@ -2114,7 +2280,7 @@ done
         let dir = temp("start");
         let (session, rx) = launch(&dir, DSH_LIKE, "", Resume::Fresh);
         assert_eq!(next(&rx), Event::Ready { session: "s-1".into(), model: "Model One".into(), commands: vec![] });
-        assert_eq!(next(&rx), Event::Ready { session: "s-1".into(), model: "Model One".into(), commands: vec!["compact".into()] });
+        assert_eq!(next(&rx), Event::Commands(vec![SlashCommand { name: "compact".into(), description: "Shrink".into(), hint: "<how>".into() }]));
         assert!(std::fs::read_to_string(dir.join("args.txt")).unwrap().contains("--profile\nacp"));
         let log = std::fs::read_to_string(dir.join("log.txt")).unwrap();
         assert!(log.lines().next().unwrap().contains(r#""method":"initialize""#) && log.contains(r#""method":"session/new""#) && log.contains(r#""mcpServers":[]"#), "{log}");
@@ -2128,8 +2294,11 @@ done
                 ModelInfo { value: "m2".into(), name: "Model Two".into(), description: "Group · Bigger".into(), efforts },
             ])
         );
-        // It has told nothing of its use yet.
+        // It has told nothing of its use yet, and has said it cannot read pictures.
         session.request_usage().unwrap();
+        session.request_effort().unwrap();
+        assert_eq!(next(&rx), Event::Effort(Some("high".into())));
+        assert!(!session.reads_pictures());
         drop(session);
         assert_eq!(next(&rx), Event::Exited);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2227,8 +2396,11 @@ done
         let Event::Models(models) = next(&rx) else { panic!("models") };
         assert_eq!(models.iter().map(|m| m.value.as_str()).collect::<Vec<_>>(), ["m2"]);
         assert_eq!(next(&rx), Event::Ready { session: "s-1".into(), model: "Model Two".into(), commands: vec!["compact".into()] });
+        // The effort the chat shows follows what the program says it is now.
         session.set_effort(Some("low")).unwrap();
+        assert_eq!(next(&rx), Event::Effort(Some("low".into())));
         session.set_model(Some("Model Two")).unwrap();
+        assert_eq!(next(&rx), Event::Effort(Some("high".into())), "a model starts at its own default");
         session.set_effort(None).unwrap();
         session.send("say hello").unwrap();
         loop {
@@ -2262,10 +2434,12 @@ done
         // All of it before the handshake could have been answered.
         session.send("say hello").unwrap();
         session.request_models().unwrap();
+        session.request_effort().unwrap();
         session.set_model(Some("m2")).unwrap();
         assert!(matches!(next(&rx), Event::Ready { .. }));
         assert!(matches!(next(&rx), Event::Models(m) if m.len() == 2));
-        assert!(matches!(next(&rx), Event::Ready { commands, .. } if commands == ["compact"]));
+        assert_eq!(next(&rx), Event::Effort(Some("high".into())));
+        assert!(matches!(next(&rx), Event::Commands(c) if c.len() == 1));
         assert_eq!(next(&rx), Event::Thinking("hmm".into()));
         assert_eq!(next(&rx), Event::Text("hel".into()));
         assert_eq!(next(&rx), Event::Text("lo".into()));
@@ -2423,6 +2597,37 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn pictures_go_to_an_agent_that_reads_them_and_are_refused_by_one_that_does_not() {
+        let pic = Picture { mime: "image/png", bytes: vec![1, 2, 3], width: 1, height: 1 };
+        let dir = temp("sees");
+        let (session, rx) = launch(&dir, SEES_PICTURES, "", Resume::Fresh);
+        started(&rx);
+        assert!(session.reads_pictures());
+        session.send_with_pictures("what is this?", std::slice::from_ref(&pic)).unwrap();
+        done(&rx);
+        let log = std::fs::read_to_string(dir.join("log.txt")).unwrap();
+        let prompt = log.lines().find(|l| l.contains(r#""method":"session/prompt""#)).unwrap();
+        assert!(prompt.contains(r#"{"data":"AQID","mimeType":"image/png","type":"image"}"#) && prompt.contains(r#"{"text":"what is this?","type":"text"}"#), "{prompt}");
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // DeepSeek Harness's own handshake says no.
+        let dir = temp("blind");
+        let (session, rx) = launch(&dir, DSH_LIKE, "", Resume::Fresh);
+        started(&rx);
+        assert!(!session.reads_pictures());
+        assert_eq!(session.send_with_pictures("what is this?", &[pic]).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        // Text is still welcome, and nothing of the refused message was sent.
+        session.send_with_pictures("say hello", &[]).unwrap();
+        assert_eq!(next(&rx), Event::Thinking("hmm".into()));
+        let log = std::fs::read_to_string(dir.join("log.txt")).unwrap();
+        assert!(!log.contains("what is this?"), "{log}");
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_missing_program_is_an_error_not_a_hang() {
         let opts = AcpOptions { program: PathBuf::from("/nonexistent/agent"), cwd: std::env::temp_dir(), ..Default::default() };
@@ -2449,13 +2654,21 @@ done
     ///
     /// It needs a DeepSeek login in the Harness app, or `DEEPSEEK_API_KEY` in
     /// the environment (the default model is the API's). Set `MOJIPAD_DSH_MODEL`
-    /// to pick another one, by its value or its name.
+    /// to pick another one, by its value or its name. DeepSeek Harness keeps a
+    /// record of the session in its own folder (`~/.dsh/sessions`).
     #[ignore = "calls the real DeepSeek Harness and costs a little of its balance"]
     #[test]
     fn real_dsh_answers_a_tiny_question_in_a_new_folder() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(format!("mojipad-real-dsh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut opts = dsh_options(&dir);
         opts.model = std::env::var("MOJIPAD_DSH_MODEL").ok();
@@ -2479,8 +2692,6 @@ done
                     assert_eq!(error, None);
                     assert!(id.is_some());
                     assert!(reply.to_lowercase().contains("ok"), "{reply:?}");
-                    drop(session);
-                    let _ = std::fs::remove_dir_all(&dir);
                     return;
                 }
                 Event::Failed(why) => panic!("failed: {why}"),
