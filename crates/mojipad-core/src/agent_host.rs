@@ -189,6 +189,22 @@ pub trait AgentSession: Send {
     }
 }
 
+/// Start a program. Linux refuses to run a file that some process still has open for
+/// writing ("text file busy"), which happens for a moment when another thread has just
+/// written a script and a fork of its own briefly holds the file: that passes, so try again.
+pub(crate) fn spawn_child(cmd: &mut Command) -> io::Result<Child> {
+    let mut tries = 0;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// The id of the mode that never asks, for every agent. The chat only enters
 /// it after the user confirmed.
 pub const PERMISSION_FULL_ACCESS: &str = "full-access";
@@ -518,7 +534,7 @@ impl ClaudeSession {
             use std::os::windows::process::CommandExt as _;
             cmd.creation_flags(0x0800_0000);
         }
-        let mut child = cmd.spawn()?;
+        let mut child = spawn_child(&mut cmd)?;
         let (stdin, stdout, mut stderr) = match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
             (Some(i), Some(o), Some(e)) => (i, o, e),
             _ => return Err(io::Error::other("the program's pipes are missing")),

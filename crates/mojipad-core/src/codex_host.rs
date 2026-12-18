@@ -538,7 +538,7 @@ impl CodexSession {
             use std::os::windows::process::CommandExt as _;
             cmd.creation_flags(0x0800_0000);
         }
-        let mut child = cmd.spawn()?;
+        let mut child = crate::agent_host::spawn_child(&mut cmd)?;
         let (stdin, stdout, mut stderr) = match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
             (Some(i), Some(o), Some(e)) => (i, o, e),
             _ => return Err(io::Error::other("the program's pipes are missing")),
