@@ -2609,7 +2609,9 @@ done
         done(&rx);
         let log = std::fs::read_to_string(dir.join("log.txt")).unwrap();
         let prompt = log.lines().find(|l| l.contains(r#""method":"session/prompt""#)).unwrap();
-        assert!(prompt.contains(r#"{"data":"AQID","mimeType":"image/png","type":"image"}"#) && prompt.contains(r#"{"text":"what is this?","type":"text"}"#), "{prompt}");
+        // Compared as JSON: the order of an object's keys is not what is promised.
+        let sent: Value = serde_json::from_str(prompt).unwrap();
+        assert_eq!(sent["params"]["prompt"], json!([{ "type": "image", "data": "AQID", "mimeType": "image/png" }, { "type": "text", "text": "what is this?" }]), "{prompt}");
         drop(session);
         let _ = std::fs::remove_dir_all(&dir);
 

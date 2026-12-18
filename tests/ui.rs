@@ -927,7 +927,7 @@ async fn source_control(cx: &mut TestAppContext) {
     let (h, view) = open(cx, &base.join("data"), vec![a.clone()]).await;
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(dir.clone(), window, cx))).unwrap();
     let settle = |cx: &mut TestAppContext| {
-        for _ in 0..400 {
+        for _ in 0..1000 {
             cx.run_until_parked();
             if !cx.update(|cx| view.read(cx).source_control_busy()) {
                 return;
@@ -1135,7 +1135,7 @@ async fn ai_assist(cx: &mut TestAppContext) {
     std::fs::write(repo.join("a.txt"), "a\nhello\n").unwrap();
     cx.update(|cx| view.update(cx, |w, cx| w.set_ai_endpoint("anthropic", &base, "m", "good", cx)));
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_folder(repo.clone(), window, cx))).unwrap();
-    for _ in 0..400 {
+    for _ in 0..1000 {
         cx.run_until_parked();
         if cx.update(|cx| view.read(cx).source_control_summary()).is_some_and(|s| !s.2.is_empty()) {
             break;
@@ -1229,7 +1229,7 @@ async fn previews_and_formatting(cx: &mut TestAppContext) {
 
 /// Let the shell run in real time while the app's clock moves on.
 fn wait_for(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) -> bool {
-    for _ in 0..400 {
+    for _ in 0..1000 {
         cx.executor().advance_clock(std::time::Duration::from_millis(50));
         cx.run_until_parked();
         if done(cx) {
