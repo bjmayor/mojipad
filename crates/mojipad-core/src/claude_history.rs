@@ -145,10 +145,30 @@ pub fn history(config: &Path, cwd: &Path, id: &str) -> Vec<Past> {
     out
 }
 
+/// What the user asked, without the notes Mojipad puts before a message: which file
+/// is open, and what is selected in it (a fenced block, then a blank line).
+pub fn without_context(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    loop {
+        if rest.starts_with("[The user has ") {
+            let Some(end) = rest.find("]\n") else { break };
+            rest = rest[end + 2..].trim_start_matches('\n');
+        } else if rest.starts_with("[Selected, lines ") {
+            let Some(open) = rest.find("```\n") else { break };
+            let after = &rest[open + 4..];
+            let Some(close) = after.find("\n```\n\n") else { break };
+            rest = after[close + 6..].trim_start_matches('\n');
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
 /// A user's message as a question, or nothing for what Claude Code writes
 /// into the transcript on its own (slash-command and hook wrappers, notes).
 fn question(text: &str) -> Option<String> {
-    let t = text.trim();
+    let t = without_context(text).trim();
     if t.is_empty() || t.starts_with('<') || t.starts_with("Caveat:") || t.starts_with("[Request interrupted") {
         return None;
     }
@@ -277,6 +297,21 @@ mod tests {
         assert_eq!(list[0].title, "What does main.rs do?");
         assert_eq!(list[1].title, "First thing");
         assert!(list.iter().all(|c| c.updated.is_some_and(|t| t > 0)));
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn the_notes_mojipad_puts_before_a_message_are_not_the_question() {
+        assert_eq!(without_context("[The user has src/main.rs open.]\n\nWhy does it fail?"), "Why does it fail?");
+        let selected = "[The user has a.md open.]\n[Selected, lines 3–5 of a.md:]\n```\nfn x() {}\n```text inside\n```\n\nExplain this";
+        assert_eq!(without_context(selected), "Explain this");
+        assert_eq!(without_context("No notes here"), "No notes here");
+        assert_eq!(without_context("[The user has a.md open.]\n\n"), "");
+        // In the list and in the conversation, it is the question that shows.
+        let (h, cwd) = (home("context"), PathBuf::from("/work/shop"));
+        write(&h, &cwd, "s", &[json!({"type":"user","message":{"role":"user","content":"[The user has a.md open.]\n\nHow do I build this?"}})]);
+        assert_eq!(conversations(&h, &cwd)[0].title, "How do I build this?");
+        assert_eq!(history(&h, &cwd, "s"), vec![Past::User("How do I build this?".into())]);
         let _ = std::fs::remove_dir_all(&h);
     }
 

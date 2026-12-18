@@ -151,6 +151,8 @@ pub(super) struct AgentChat {
     waiting: Vec<(String, Vec<Picture>)>,
     /// Pictures pasted into the box, waiting for the message.
     pictures: Vec<(Picture, Arc<gpui_kit::Image>)>,
+    /// The last message that went out (as sent), for "Retry".
+    last_sent: Option<(String, Vec<Picture>)>,
     /// The slash commands and skills on offer.
     slash: Vec<SlashCommand>,
     /// Those that only work in a terminal.
@@ -170,6 +172,8 @@ pub(super) struct AgentChat {
     effort: Option<String>,
     /// The level the agent says applies now.
     effort_applied: Option<String>,
+    /// The agent is trying a failed request again: (try, of how many, seconds before it).
+    retrying: Option<(u32, u32, u64)>,
     running_model: String,
     models: Vec<ModelInfo>,
     mode: &'static str,
@@ -277,6 +281,7 @@ impl AgentChat {
             starting: false,
             waiting: Vec::new(),
             pictures: Vec::new(),
+            last_sent: None,
             slash: Vec::new(),
             terminal_only: Vec::new(),
             files: Vec::new(),
@@ -287,6 +292,7 @@ impl AgentChat {
             model: None,
             effort: None,
             effort_applied: None,
+            retrying: None,
             running_model: String::new(),
             models: Vec::new(),
             mode: "default",
@@ -342,6 +348,8 @@ struct Launch {
     mode: String,
     model: Option<String>,
     effort: Option<String>,
+    /// Claude in Chrome on or off, or Claude Code's own choice (`None`).
+    chrome: Option<bool>,
 }
 
 /// Claude Code's name for a mode id of ours.
@@ -353,13 +361,17 @@ fn claude_mode(mode: &str) -> &str {
 /// from its transcripts, and what was said in it goes to the chat first.
 /// Returns the session and the id of the conversation it continues.
 fn start_claude(launch: Launch, start: Start, events: futures::channel::mpsc::UnboundedSender<Event>) -> Result<(Box<dyn AgentSession>, Option<String>), String> {
-    let Launch { program, cwd, config, mode, model, effort } = launch;
+    let Launch { program, cwd, config, mode, model, effort, chrome } = launch;
     let program = program
         .map(PathBuf::from)
         .or_else(|| mojipad_core::servers::which("claude"))
         .ok_or_else(|| tr("没有找到 Claude Code。先安装它（claude 命令），再回到这里。", "Claude Code isn't installed. Install it (the claude command), then come back.").to_string())?;
     // Where it keeps its files: the setting, else what Claude Code itself would use.
-    let env: Vec<(String, String)> = config.iter().map(|c| ("CLAUDE_CONFIG_DIR".to_string(), c.to_string_lossy().into_owned())).collect();
+    let mut env: Vec<(String, String)> = config.iter().map(|c| ("CLAUDE_CONFIG_DIR".to_string(), c.to_string_lossy().into_owned())).collect();
+    // Claude Code records who started a conversation, and the terminal's /resume hides the ones
+    // started as `sdk-cli` (what a program speaking stream-json is taken for). Under its own name
+    // the conversation is listed there like any other.
+    env.push(("CLAUDE_CODE_ENTRYPOINT".to_string(), "mojipad".to_string()));
     let config = config.or_else(claude_history::config_dir);
     let list = config.as_deref().map(|c| claude_history::conversations(c, &cwd)).unwrap_or_default();
     let id = match &start {
@@ -383,7 +395,11 @@ fn start_claude(launch: Launch, start: Start, events: futures::channel::mpsc::Un
         model,
         env,
         // The first lets the mode menu switch to Full Access without restarting; it is not on by itself.
-        extra_args: ["--allow-dangerously-skip-permissions".to_string()].into_iter().chain(effort.into_iter().flat_map(|e| ["--effort".to_string(), e])).collect(),
+        extra_args: ["--allow-dangerously-skip-permissions".to_string()]
+            .into_iter()
+            .chain(effort.into_iter().flat_map(|e| ["--effort".to_string(), e]))
+            .chain(chrome.map(|on| if on { "--chrome" } else { "--no-chrome" }.to_string()))
+            .collect(),
     };
     let session = ClaudeSession::start(&opts, move |e| drop(events.unbounded_send(e))).map_err(|e| format!("{}{e}", tr("无法启动 Claude Code：", "Can't start Claude Code: ")))?;
     Ok((Box::new(session), id))
@@ -573,6 +589,7 @@ impl Workspace {
     fn start_native(&mut self, start: Start, reset: bool, window: &mut Window, cx: &mut Context<Self>) {
         let files_root = self.default_root();
         let cwd = self.default_root().or_else(dirs::home_dir).unwrap_or_default();
+        let chrome = self.settings.claude_chrome;
         let program = match self.native_kind() {
             Some(Kind::Codex) => self.settings.codex_command.clone(),
             Some(Kind::DeepSeek) => self.settings.deepseek_command.clone(),
@@ -614,9 +631,9 @@ impl Workspace {
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Event>();
         let begin = cx.background_executor().spawn(async move {
             match kind {
-                Kind::Claude => start_claude(Launch { program, cwd, config, mode, model, effort }, start, tx),
-                Kind::Codex => start_codex(Launch { program, cwd, config, mode, model, effort }, start, tx),
-                Kind::DeepSeek => start_deepseek(Launch { program, cwd, config, mode, model, effort }, start, tx),
+                Kind::Claude => start_claude(Launch { program, cwd, config, mode, model, effort, chrome }, start, tx),
+                Kind::Codex => start_codex(Launch { program, cwd, config, mode, model, effort, chrome }, start, tx),
+                Kind::DeepSeek => start_deepseek(Launch { program, cwd, config, mode, model, effort, chrome }, start, tx),
             }
         });
         let pump_root = root.clone();
@@ -696,6 +713,7 @@ impl Workspace {
         let Some(chat) = self.chat_of(root, kind) else { return };
         match ev {
             Event::Effort(level) => chat.effort_applied = level,
+            Event::Retrying { attempt, max, delay_ms } => chat.retrying = Some((attempt, max, delay_ms.div_ceil(1000))),
             Event::Commands(list) => chat.slash = list,
             Event::TerminalCommands(list) => chat.terminal_only = list,
             Event::Conversations(list) => chat.conversations = list,
@@ -716,6 +734,7 @@ impl Workspace {
                 }
             }
             Event::Text(t) => {
+                chat.retrying = None;
                 chat.finish_thought();
                 match chat.entries.last_mut() {
                     Some(Entry::Assistant { text, .. }) => text.push_str(&t),
@@ -729,6 +748,7 @@ impl Workspace {
                 }
             }
             Event::ToolStart { id, name, input } => {
+                chat.retrying = None;
                 chat.finish_thought();
                 chat.entries.push(Entry::Tool { id, name, input, output: None, mark: Mark::Running });
             }
@@ -763,6 +783,7 @@ impl Workspace {
                 }
             }
             Event::TurnDone { error, .. } => {
+                chat.retrying = None;
                 chat.finish_thought();
                 chat.busy = false;
                 let stopped = std::mem::take(&mut chat.stopping);
@@ -799,13 +820,19 @@ impl Workspace {
                 }
             }
             Event::Failed(msg) => {
+                chat.retrying = None;
                 chat.finish_thought();
                 chat.busy = false;
                 chat.session = None;
                 chat.entries.push(Entry::Error(msg));
             }
             Event::Exited => {
+                chat.retrying = None;
                 chat.session = None;
+                // The program went away in the middle of a turn: say so (a failed start already did).
+                if chat.busy && !chat.stopping {
+                    chat.entries.push(Entry::Error(tr("连接中断了，这一轮没有完成。", "The connection was lost before this turn finished.").into()));
+                }
                 chat.busy = false;
                 chat.starting = false;
             }
@@ -853,6 +880,7 @@ impl Workspace {
         chat.banner_closed = chat.banner_closed && chat.warning().is_none();
         chat.busy = true;
         let pictures: Vec<Picture> = sent.into_iter().map(|p| p.0).collect();
+        chat.last_sent = Some((full.clone(), pictures.clone()));
         match chat.session.as_ref().map(|s| s.send_with_pictures(&full, &pictures)) {
             Some(Ok(())) => {}
             Some(Err(e)) => {
@@ -889,6 +917,14 @@ impl Workspace {
                 self.focus_native_input(window, cx);
             }
             "resume" => say(chat, Some(Entry::Choose { what: Choose::History, done: None }), window, cx),
+            "chrome" | "claude-in-chrome" if chat.kind == Kind::Claude => {
+                say(chat, None, window, cx);
+                if self.settings.claude_chrome != Some(true) {
+                    self.native_toggle_chrome(window, cx);
+                }
+                let note = tr("已连接 Claude in Chrome（需要装了 Chrome 扩展）。再点一次工具栏的 Chrome 关闭。", "Claude in Chrome is connected (it needs the Chrome extension). Click Chrome in the toolbar to turn it off.");
+                self.native_chat_mut(window, cx).entries.push(Entry::Note(note.into()));
+            }
             "model" if args.is_empty() => say(chat, Some(Entry::Choose { what: Choose::Model, done: None }), window, cx),
             "effort" if args.is_empty() => say(chat, Some(Entry::Choose { what: Choose::Effort, done: None }), window, cx),
             "model" => {
@@ -985,6 +1021,35 @@ impl Workspace {
         })
         .detach();
         true
+    }
+
+    /// "Retry" under an error: the conversation goes on from where it was (a new
+    /// process on the same conversation when the old one is gone) and the message
+    /// that did not get through is sent again.
+    pub(super) fn native_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = self.native_chat_mut(window, cx);
+        if matches!(chat.entries.last(), Some(Entry::Error(_))) {
+            chat.entries.pop();
+        }
+        let again = chat.current.clone().map_or(Start::Last, Start::Conversation);
+        let message = chat.last_sent.clone();
+        if chat.session.is_none() {
+            self.start_native(again, false, window, cx);
+        }
+        let chat = self.native_chat_mut(window, cx);
+        if let Some((full, pictures)) = message {
+            chat.busy = true;
+            match chat.session.as_ref().map(|s| s.send_with_pictures(&full, &pictures)) {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    chat.busy = false;
+                    chat.entries.push(Entry::Error(e.to_string()));
+                }
+                None => chat.waiting.push((full, pictures)),
+            }
+        }
+        chat.scroll.scroll_to_bottom();
+        cx.notify();
     }
 
     pub(super) fn native_stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1114,6 +1179,23 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Claude in Chrome on or off. Claude Code takes it when it starts, so it is started
+    /// again on the same conversation, with what is on screen left as it is.
+    pub(super) fn native_toggle_chrome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.claude_chrome = Some(self.settings.claude_chrome != Some(true));
+        self.schedule_persist(cx);
+        let chat = self.native_chat_mut(window, cx);
+        if chat.kind == Kind::Claude && chat.session.is_some() {
+            let again = chat.current.clone().map_or(Start::Fresh, Start::Conversation);
+            chat.session = None;
+            chat._pump = None;
+            chat.starting = false;
+            chat.busy = false;
+            self.start_native(again, false, window, cx);
+        }
+        cx.notify();
+    }
+
     /// The mode menu: Full Access asks first, the others switch at once.
     pub(super) fn native_choose_mode(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         if mode != FULL_ACCESS || self.native_chat().is_some_and(|c| c.mode == FULL_ACCESS) {
@@ -1201,7 +1283,11 @@ impl Workspace {
                             .xsmall()
                             .label(tr("终端", "Terminal"))
                             .tooltip(format!("{} {}", tr("改用终端里的", "Use in a terminal:"), self.native_kind().map_or("", Kind::name)))
-                            .on_click(cx.listener(|this, _, window, cx| this.set_ai_native(false, window, cx)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(agent) = this.ai_mode().agent() {
+                                    this.set_agent_native(agent, false, window, cx);
+                                }
+                            }))
                     }))
                     .child(
                         Button::new("claude-new")
@@ -1236,7 +1322,16 @@ impl Workspace {
             list = list.child(self.render_entry(i, e, chat, root, cx));
         }
         if chat.busy {
-            let working = if chat.thinking_since.is_some() { tr("思考中…", "Thinking…") } else { tr("工作中…", "Working…") };
+            let working = match chat.retrying {
+                Some((attempt, max, secs)) => format!(
+                    "{} {attempt}/{max} {} {secs} {}",
+                    tr("接口出错了，Claude Code 正在自动重试：第", "The request failed; it is trying again, try"),
+                    tr("次，", "in"),
+                    tr("秒后…", "s…")
+                ),
+                None if chat.thinking_since.is_some() => tr("思考中…", "Thinking…").to_string(),
+                None => tr("工作中…", "Working…").to_string(),
+            };
             list = list.child(div().text_xs().text_color(theme.muted_foreground).child(working));
         }
 
@@ -1356,14 +1451,26 @@ impl Workspace {
         } else {
             Button::new("claude-send").small().primary().label(tr("发送", "Send")).on_click(cx.listener(|this, _, window, cx| this.native_send(window, cx)))
         };
+        let chrome_button = (chat.kind == Kind::Claude).then(|| {
+            let on = self.settings.claude_chrome == Some(true);
+            let button = Button::new("claude-chrome").xsmall().label("Chrome").tooltip(if on {
+                tr("已连接 Claude in Chrome。点一下关闭（会在同一个对话上重启 Claude Code）", "Claude in Chrome is on. Click to turn it off (restarts Claude Code on the same conversation)")
+            } else {
+                tr("连接 Claude in Chrome：让它操作你的 Chrome（需要装了 Chrome 扩展；会在同一个对话上重启 Claude Code）", "Connect Claude in Chrome so it can use your browser (needs the Chrome extension; restarts Claude Code on the same conversation)")
+            });
+            let button = if on { button.primary() } else { button.ghost() };
+            button.on_click(cx.listener(|this, _, window, cx| this.native_toggle_chrome(window, cx)))
+        });
         let toolbar = h_flex()
             .gap_1()
+            .flex_wrap()
             .items_center()
             .child(model_button)
             .children(effort_button)
             .children(mode_button)
             .children((selected_lines > 0).then(|| div().text_xs().text_color(theme.muted_foreground).child(format!("{selected_lines} {}", tr("行已选中", "lines selected")))))
             .children(limit_chip)
+            .children(chrome_button)
             .child(div().flex_1())
             .child(action);
 
@@ -1535,7 +1642,12 @@ impl Workspace {
                 .into_any_element(),
             Entry::Choose { what, done } => self.render_choose(i, *what, done.as_deref(), chat, cx),
             Entry::Note(t) => row().child(div().text_xs().text_color(theme.muted_foreground).child(t.clone())).into_any_element(),
-            Entry::Error(t) => row().child(dot(theme.danger)).child(div().text_sm().text_color(theme.danger).child(t.clone())).into_any_element(),
+            Entry::Error(t) => {
+                let retry = (i + 1 == chat.entries.len() && !chat.busy && !chat.starting).then(|| {
+                    Button::new(("claude-retry", i)).xsmall().outline().label(tr("重试", "Retry")).on_click(cx.listener(|this, _, window, cx| this.native_retry(window, cx)))
+                });
+                row().child(dot(theme.danger)).child(v_flex().gap_1().child(div().text_sm().text_color(theme.danger).child(t.clone())).children(retry)).into_any_element()
+            }
         }
     }
 
@@ -1950,6 +2062,18 @@ impl Workspace {
 
     pub fn native_mode(&self) -> String {
         self.native_chat().map(|c| c.mode.to_string()).unwrap_or_default()
+    }
+
+    pub fn native_toggle_chrome_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.native_toggle_chrome(window, cx);
+    }
+
+    pub fn native_chrome(&self) -> Option<bool> {
+        self.settings.claude_chrome
+    }
+
+    pub fn native_retry_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.native_retry(window, cx);
     }
 
     pub fn native_stop_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {

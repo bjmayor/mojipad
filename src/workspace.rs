@@ -111,12 +111,17 @@ struct Settings {
     ai_panel_default_open: bool,
     /// What the AI panel showed last: "claude", "codex" or "chat" (empty: not chosen yet).
     ai_mode: String,
-    /// Draw Claude Code's conversation in the panel (off: run it in a terminal).
+    /// Draw Claude Code's and Codex's conversations in the panel (off: run them in a terminal).
     ai_native: bool,
+    /// Of those, the agents ("claude", "codex") that the user switched to a terminal.
+    ai_terminal: Vec<String>,
     /// The `claude` program, when it is not on the usual path.
     claude_command: Option<String>,
     /// The `codex` program, when it is not on the PATH.
     codex_command: Option<String>,
+    /// Claude in Chrome: `Some(true)` starts Claude Code with `--chrome`, `Some(false)` with
+    /// `--no-chrome`, `None` leaves it to Claude Code's own setting.
+    claude_chrome: Option<bool>,
     /// DeepSeek Harness's `dsh`, when it is not on the PATH or in its app.
     deepseek_command: Option<String>,
     /// Where Claude Code keeps its files, when not `CLAUDE_CONFIG_DIR` / `~/.claude`.
@@ -150,8 +155,10 @@ impl Default for Settings {
             ai_panel_default_open: true,
             ai_mode: String::new(),
             ai_native: true,
+            ai_terminal: Vec::new(),
             claude_command: None,
             codex_command: None,
+            claude_chrome: None,
             deepseek_command: None,
             claude_config_dir: None,
             tells: false,

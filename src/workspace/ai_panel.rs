@@ -97,8 +97,8 @@ impl Workspace {
     pub(super) fn native_kind(&self) -> Option<super::agent_chat::Kind> {
         use super::agent_chat::Kind;
         match self.ai_mode() {
-            AiMode::Claude if self.settings.ai_native => Some(Kind::Claude),
-            AiMode::Codex if self.settings.ai_native => Some(Kind::Codex),
+            AiMode::Claude if self.agent_native(Agent::Claude) => Some(Kind::Claude),
+            AiMode::Codex if self.agent_native(Agent::Codex) => Some(Kind::Codex),
             AiMode::DeepSeek => Some(Kind::DeepSeek),
             _ => None,
         }
@@ -113,7 +113,7 @@ impl Workspace {
     /// Make sure `agent` runs in this project: reuse its session, or start one
     /// (`fresh`: replace it, and don't resume the last conversation).
     pub(super) fn ensure_ai_agent(&mut self, agent: Agent, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.ai_native {
+        if self.agent_native(agent) {
             self.ensure_native(fresh, window, cx);
             return;
         }
@@ -148,12 +148,29 @@ impl Workspace {
         self.focus_ai(window, cx);
     }
 
-    /// Draw Claude Code's conversation in the panel, or run it in a terminal.
-    pub(super) fn set_ai_native(&mut self, native: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.ai_native = native;
-        if let Some(agent) = self.ai_mode().agent() {
-            self.ensure_ai_agent(agent, false, window, cx);
+    /// Whether `agent` is drawn as a chat in the panel (or run in a terminal).
+    pub(super) fn agent_native(&self, agent: Agent) -> bool {
+        let id = match agent {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+        };
+        self.settings.ai_native && !self.settings.ai_terminal.iter().any(|a| a == id)
+    }
+
+    /// Draw `agent`'s conversation in the panel, or run it in a terminal: for this agent only.
+    pub(super) fn set_agent_native(&mut self, agent: Agent, native: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let id = match agent {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
         }
+        .to_string();
+        self.settings.ai_terminal.retain(|a| *a != id);
+        if native {
+            self.settings.ai_native = true;
+        } else {
+            self.settings.ai_terminal.push(id);
+        }
+        self.ensure_ai_agent(agent, false, window, cx);
         self.focus_ai(window, cx);
         cx.notify();
     }
@@ -230,7 +247,7 @@ impl Workspace {
 
     /// The panel while an agent is selected: the switch, and the agent's terminal.
     pub(super) fn render_ai_agent(&self, agent: Agent, cx: &mut Context<Self>) -> AnyElement {
-        if self.settings.ai_native {
+        if self.agent_native(agent) {
             return self.render_native_chat(cx);
         }
         let theme = cx.theme().clone();
@@ -242,6 +259,14 @@ impl Workspace {
             .border_b_1()
             .border_color(theme.border)
             .child(div().flex_1().child(self.render_ai_switch(cx)))
+            .child(
+                Button::new("ai-chat")
+                    .ghost()
+                    .xsmall()
+                    .label(tr("聊天界面", "Chat view"))
+                    .tooltip(tr("改回聊天界面（不是终端）", "Go back to the chat view (not a terminal)"))
+                    .on_click(cx.listener(move |this, _, window, cx| this.set_agent_native(agent, true, window, cx))),
+            )
             .child(
                 Button::new("ai-restart")
                     .ghost()

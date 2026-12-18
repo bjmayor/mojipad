@@ -260,11 +260,18 @@ returns to asking), shows how much of the
 5-hour and weekly limits you have used, and a banner appears when you are close
 to a limit. Type while it works and the message is sent when the turn ends; ⎋
 or Stop interrupts. Type `/` for Claude Code's own commands (`/effort high` works like in the
-terminal). The command list is there from the start, with what each command does; arrows, Tab and Enter
+terminal). Its conversations are recorded under Mojipad's own name, so Claude Code's own `/resume` in a
+terminal lists them too (conversations started by earlier builds were recorded as SDK sessions, which that
+list hides; `claude --resume <id>` and Mojipad's History still open them). The command list is there from the start, with what each command does; arrows, Tab and Enter
 pick from it. Type `@` and a file name to attach a file from the project; paste a screenshot or
 a picture file to send it with the message (Claude Code and Codex). `/model`, `/effort` and `/resume` open a
 list in the chat where a terminal would open a screen, `/clear` is New, and commands that only work in
-a terminal (such as `/doctor`) say so. When it asks you a question with options (`AskUserQuestion`) the options are
+a terminal (such as `/doctor`) say so. A **Chrome** switch in the toolbar connects Claude in Chrome
+(it starts Claude Code with `--chrome`, on the same conversation; `/chrome` does the same, and
+`"claude_chrome": true` makes it the default; the Chrome extension must be installed). When Claude Code
+retries a failed request itself, the working line says which try it is on; when a turn ends in an
+error or the connection is lost, **Retry** under the error sends the message again. In a terminal version,
+**Chat view** goes back to the chat, and the choice is kept per agent. When it asks you a question with options (`AskUserQuestion`) the options are
 buttons, and a plan (plan mode) can be approved or sent back, in the chat. **Terminal** in the
 header shows the real Claude Code terminal instead (set `"ai_native": false` to
 make that the default; `"claude_command"` names a `claude` that is not on your

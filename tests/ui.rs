@@ -1644,6 +1644,7 @@ async fn ai_panel_forgets_an_agent_that_exited(cx: &mut TestAppContext) {
 #[cfg(unix)]
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 printf '%s\n' "$@" > args.txt
+printf '%s' "$CLAUDE_CODE_ENTRYPOINT" > entrypoint.txt
 echo '{"type":"system","subtype":"init","session_id":"s1","model":"claude-fake","slash_commands":["compact","review"],"terminal_slash_commands":["doctor"]}'
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
@@ -1686,6 +1687,23 @@ while IFS= read -r line; do
       echo '{"type":"control_request","request_id":"q2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which size?","header":"Size","multiSelect":false,"options":[{"label":"S","description":""},{"label":"L","description":""}]},{"question":"Which extras?","header":"Extras","multiSelect":true,"options":[{"label":"Tax","description":""},{"label":"Gift","description":""},{"label":"Rush","description":""}]}]}}}' ;;
     *'make a plan'*)
       echo '{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"1. Do the thing"}}}' ;;
+    *'crash once'*)
+      if [ -e crashed ]; then
+        echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"back again"}}}'
+        echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1"}'
+      else
+        : > crashed
+        exit 1
+      fi ;;
+    *'fail once'*)
+      if [ -e failed ]; then
+        echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"second time lucky"}}}'
+        echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1"}'
+      else
+        : > failed
+        echo '{"type":"system","subtype":"api_retry","attempt":1,"max_retries":3,"retry_delay_ms":2000,"error_status":529,"error":"overloaded"}'
+        echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Overloaded","session_id":"s1"}'
+      fi ;;
     *'wait forever'*) ;;
     *'"type":"user"'*)
       echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello back"}}}'
@@ -1741,6 +1759,8 @@ async fn native_claude_chat_converses_asks_and_obeys(cx: &mut TestAppContext) {
     assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_model_names()) == ["Sonnet", "Haiku"]), "the models are listed");
     let args = std::fs::read_to_string(project.join("args.txt")).unwrap();
     assert!(args.contains("--permission-prompt-tool=stdio") && !args.contains("--resume") && !args.contains("--continue"), "{args}");
+    // Under its own name, not `sdk-cli`: the terminal's /resume lists conversations started this way.
+    assert_eq!(std::fs::read_to_string(project.join("entrypoint.txt")).unwrap(), "mojipad");
     assert!(args.contains("--allow-dangerously-skip-permissions") && !args.lines().any(|l| l == "--dangerously-skip-permissions"), "Full Access is allowed, not on: {args}");
     assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_limits()) == [("seven_day".to_string(), 98)]));
     assert_eq!(cx.update(|cx| view.read(cx).native_warning()).as_deref(), Some("seven_day"), "98% of the weekly limit is a warning");
@@ -1852,7 +1872,8 @@ async fn native_claude_chat_shows_the_projects_history(cx: &mut TestAppContext) 
     let starts = std::fs::read_to_string(project.join("args.txt")).unwrap();
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_set_effort_for_test("high", window, cx))).unwrap();
     assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("settings.log")).is_ok_and(|l| l.contains(r#""effortLevel":"high""#))), "Claude Code is told");
-    assert_eq!(cx.update(|cx| view.read(cx).native_effort()).as_deref(), Some("high"));
+    // An answer to an earlier question about the level may still be on its way; the last one is the truth.
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_effort()).as_deref() == Some("high")));
     assert_eq!(std::fs::read_to_string(project.join("args.txt")).unwrap(), starts, "it was not restarted");
     assert_eq!(entries(cx), ["you: How do I build this?", "agent: Run cargo build."]);
     // Typing /effort in the box works as in the terminal, and the chip follows.
@@ -2331,6 +2352,74 @@ async fn native_deepseek_chat_converses_asks_and_restarts_for_full_access(cx: &m
     assert_eq!(cx.update(|cx| view.read(cx).native_mode()), "full-access");
     // The terminal is not offered for it: there is none.
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A turn that ends in an error, or a program that goes away in the middle of
+/// one, can be tried again from the error: the same conversation, the same message.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn native_claude_chat_retries_what_did_not_get_through(cx: &mut TestAppContext) {
+    let (h, view, project) = open_native_project(cx, "native-claude-retry").await;
+    let entries = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).native_entries());
+    let sent = |text: &str| std::fs::read_to_string(project.join("messages.log")).unwrap_or_default().lines().filter(|l| l.contains(text)).count();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("claude", window, cx))).unwrap();
+    let say = |cx: &mut TestAppContext, text: &str| {
+        cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft(text, window, cx))).unwrap();
+        cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    };
+
+    // The turn ends with an error (the agent's own tries are over): Retry sends the message again.
+    say(cx, "fail once");
+    assert!(wait_for(cx, |cx| entries(cx) == ["you: fail once", "error: Overloaded"]), "{:?}", entries(cx));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_retry_for_test(window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| entries(cx) == ["you: fail once", "agent: second time lucky"] && !cx.update(|cx| view.read(cx).native_busy())), "{:?}", entries(cx));
+    assert_eq!(sent("fail once"), 2, "the same message went again");
+
+    // The program dies in the middle of a turn: one error says so, and Retry starts it again on the same conversation.
+    say(cx, "crash once");
+    assert!(wait_for(cx, |cx| entries(cx).len() == 4 && entries(cx)[3].starts_with("error: ") && !cx.update(|cx| view.read(cx).native_busy())), "{:?}", entries(cx));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_retry_for_test(window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "agent: back again") && !cx.update(|cx| view.read(cx).native_busy())), "{:?}", entries(cx));
+    assert_eq!(entries(cx).iter().filter(|e| e.starts_with("error:")).count(), 0, "the error is gone");
+    assert_eq!(sent("crash once"), 2);
+    assert!(std::fs::read_to_string(project.join("args.txt")).is_ok_and(|a| a.lines().any(|l| l == "--resume")), "the new process continued the conversation");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Claude in Chrome is a way of starting Claude Code (`--chrome`): the toolbar's switch
+/// and `/chrome` start it again on the same conversation, with what is on screen left as it is.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn native_claude_chat_connects_to_chrome_by_restarting(cx: &mut TestAppContext) {
+    let (h, view, project) = open_native_project(cx, "native-claude-chrome").await;
+    let entries = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).native_entries());
+    let args = || std::fs::read_to_string(project.join("args.txt")).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("claude", window, cx))).unwrap();
+    assert!(wait_for(cx, |_| !args().is_empty()));
+    assert!(!args().iter().any(|a| a.contains("chrome")), "left to Claude Code's own setting: {:?}", args());
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft("hello", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| entries(cx) == ["you: hello", "agent: hello back"] && !cx.update(|cx| view.read(cx).native_busy())));
+    let before = entries(cx);
+
+    // On: started again with the flag, on the same conversation.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_toggle_chrome_for_test(window, cx))).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).native_chrome()), Some(true));
+    assert!(wait_for(cx, |_| args().iter().any(|a| a == "--chrome") && args().iter().any(|a| a == "--resume")), "{:?}", args());
+    assert_eq!(entries(cx), before, "what was said stays on screen");
+
+    // Off again: the flag that says so.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_toggle_chrome_for_test(window, cx))).unwrap();
+    assert!(wait_for(cx, |_| args().iter().any(|a| a == "--no-chrome")), "{:?}", args());
+    assert_eq!(cx.update(|cx| view.read(cx).native_chrome()), Some(false));
+
+    // /chrome in the box turns it on, and says what it needs.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft("/chrome", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |_| args().iter().any(|a| a == "--chrome")), "{:?}", args());
+    assert_eq!(cx.update(|cx| view.read(cx).native_chrome()), Some(true));
+    assert!(entries(cx).last().unwrap().starts_with("note: "), "{:?}", entries(cx));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
 /// No `claude` to run: say so in the conversation instead of hanging.

@@ -39,6 +39,9 @@ pub enum Event {
     Usage(Usage),
     /// Limits that just changed (after a turn, or when one is nearly used up).
     Limits(Vec<Limit>),
+    /// A request to the model failed in a way that will be tried again by the agent
+    /// itself: which try is next, out of how many, and how long it waits first.
+    Retrying { attempt: u32, max: u32, delay_ms: u64 },
     /// The slash commands (and skills) the agent offers, with what they do.
     Commands(Vec<SlashCommand>),
     /// Of those, the ones that only work in a terminal (they open a screen of their own).
@@ -234,6 +237,11 @@ pub fn parse_claude_value(v: &Value) -> Vec<Event> {
             }
             events
         }
+        "system" if v.get("subtype").and_then(Value::as_str) == Some("api_retry") => vec![Event::Retrying {
+            attempt: v["attempt"].as_u64().unwrap_or(1) as u32,
+            max: v["max_retries"].as_u64().unwrap_or(0) as u32,
+            delay_ms: v["retry_delay_ms"].as_u64().unwrap_or(0),
+        }],
         "stream_event" if !sub_agent => {
             let delta = &v["event"]["delta"];
             if v["event"]["type"] != "content_block_delta" {
@@ -773,6 +781,12 @@ mod tests {
         assert_eq!(content[0]["source"], json!({ "type": "base64", "media_type": "image/png", "data": "AQID" }));
         assert_eq!(content[1], json!({ "type": "text", "text": "what is this?" }));
         assert_eq!(claude_user_message("hi"), claude_user_message_with("hi", &[]));
+    }
+
+    #[test]
+    fn the_agents_own_retry_of_a_failed_request_is_reported() {
+        let line = r#"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":4000,"error_status":529,"error":"overloaded","uuid":"u","session_id":"s"}"#;
+        assert_eq!(one(line), Event::Retrying { attempt: 2, max: 10, delay_ms: 4000 });
     }
 
     #[test]
