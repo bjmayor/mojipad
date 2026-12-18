@@ -341,6 +341,9 @@ mojipad project add-git-base ~/code     # every repository under it is a project
 mojipad project import-vscode
 ```
 
+Raycast users can search these projects and open files in Mojipad with the
+extension in [`integrations/raycast`](integrations/raycast).
+
 The AI chat can manage them too: ask it to "save the projects I've worked on
 this month" and it looks at your folders and Git activity, then shows the
 change to your project list for you to accept.

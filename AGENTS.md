@@ -5,6 +5,7 @@ Mojipad is a GPUI text editor (UI toolkit: gpui-kit) for macOS, Windows and Linu
 - `src/`: the app. `src/workspace/` has one module per feature (terminal, sidebar, find …). `src/actions.rs` holds the actions, menus and key bindings.
 - `crates/mojipad-core/`: logic without a UI: encoding detection, the terminal session (alacritty_terminal), task runners, source control.
 - `tests/ui.rs`: UI tests that drive the real `Workspace` in a headless GPUI window.
+- `integrations/raycast/`: the Raycast extension (TypeScript, Node 22). In that folder: `npm install`, then `npm test`, `npm run typecheck`, `npm run lint`, `npm run build`. CI does not run them yet. See its README.
 - `scripts/package-macos.sh`, `.github/workflows/`: packaging, CI and release.
 
 ## Rules
@@ -42,4 +43,6 @@ CI runs both on macOS, Windows and Ubuntu 24.04. Run them locally first:
 - The terminal's selection is exposed to macOS Accessibility (`expose_selection` in `src/workspace/terminal.rs`). Tools such as PopClip read it from there. Without it they press Copy and then put the old clipboard back over copy-on-select. Do not work around that by rewriting the clipboard.
 - On macOS keep `accesskit_macos` at 0.27.3 or newer: 0.26.x crashes when a folder is opened on macOS 26. Check with `cargo tree -i accesskit_macos@0.26.3 --target aarch64-apple-darwin`, which should print "nothing to print".
 - To see what an Accessibility client sees in the running app, query it with `AXUIElement`. A small Swift script run from a shell works when that shell's app has Accessibility access. Print lengths, not the text.
+- `mojipad project list --all` also reads the developer's own VS Code project list, and `MOJIPAD_DATA_DIR` does not redirect that. Never keep its raw output as a fixture or paste it into a commit: filter the `vscode` entries out first.
+- `MOJIPAD_DATA_DIR` points the app and the `mojipad project` command at a throwaway data folder. Use it for tests and samples instead of the real one.
 - When tracing a problem in the real app, write metadata only (event kinds, lengths, flags) to a file in `/tmp`, and remove the tracing before you commit.

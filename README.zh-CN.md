@@ -219,6 +219,8 @@ mojipad project add-git-base ~/code     # 下面的每个仓库都算项目
 mojipad project import-vscode
 ```
 
+用 Raycast 的话，可以通过 [`integrations/raycast`](integrations/raycast) 里的扩展搜索这些项目，并用 Mojipad 打开文件。
+
 AI 对话也能管理项目：比如说「把我这个月改过代码的项目存起来」，它会看你的文件夹和 Git 活动，把对项目列表的修改并排给你看，你接受后才生效。
 
 **在文件夹中替换**：「在文件夹中查找」（⇧⌘F）→「全部替换」；文件保持原来的编码（GBK 还是 GBK）和换行符，打开着的文件改在编辑器里（可撤销）。编辑器上方的路径栏显示 文件夹 › 文件 › 光标所在的函数。

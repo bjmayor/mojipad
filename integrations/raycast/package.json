@@ -1,0 +1,61 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "mojipad",
+  "title": "Mojipad",
+  "description": "Find your Mojipad projects and open files and folders in Mojipad.",
+  "icon": "command-icon.png",
+  "author": "bjmayor",
+  "license": "MIT",
+  "platforms": [
+    "macOS"
+  ],
+  "categories": [
+    "Developer Tools"
+  ],
+  "commands": [
+    {
+      "name": "search-projects",
+      "title": "Search Projects",
+      "subtitle": "Mojipad",
+      "description": "Find a project by name, path, tag or language and open it in Mojipad.",
+      "mode": "view"
+    },
+    {
+      "name": "open-with-mojipad",
+      "title": "Open with Mojipad",
+      "subtitle": "Mojipad",
+      "description": "Open the files and folders selected in Finder in Mojipad.",
+      "mode": "no-view"
+    }
+  ],
+  "preferences": [
+    {
+      "name": "mojipadCommand",
+      "type": "textfield",
+      "required": false,
+      "title": "Mojipad Command",
+      "description": "Full path of the mojipad command. Leave empty to look in /Applications, ~/Applications and Homebrew.",
+      "placeholder": "/Applications/Mojipad.app/Contents/Resources/mojipad"
+    }
+  ],
+  "scripts": {
+    "build": "ray build",
+    "dev": "ray develop",
+    "lint": "ray lint",
+    "fix-lint": "ray lint --fix",
+    "typecheck": "tsc --noEmit",
+    "test": "node --no-warnings --experimental-strip-types --test \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "@raycast/api": "^2.18.0",
+    "@raycast/utils": "^2.3.3"
+  },
+  "devDependencies": {
+    "@raycast/eslint-config": "^2.0.4",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "eslint": "^9.0.0",
+    "prettier": "^3.0.0",
+    "typescript": "^5.0.0"
+  }
+}

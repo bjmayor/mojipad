@@ -1,0 +1,38 @@
+[
+  {
+    "name": "rs/shop",
+    "path": "~/code/shop",
+    "tags": [
+      "work",
+      "rust"
+    ],
+    "source": "saved",
+    "languages": [
+      "Rust"
+    ]
+  },
+  {
+    "name": "go/api",
+    "path": "~/code/api",
+    "tags": [
+      "work"
+    ],
+    "source": "saved",
+    "git_activity_days": 0,
+    "languages": [
+      "Go"
+    ]
+  },
+  {
+    "name": "old/gone",
+    "path": "~/code/gone",
+    "source": "saved",
+    "missing": true
+  },
+  {
+    "name": "off/switched-off",
+    "path": "~/code/off",
+    "source": "saved",
+    "disabled": true
+  }
+]
