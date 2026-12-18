@@ -37,6 +37,8 @@ pub enum Event {
     Usage(Usage),
     /// Limits that just changed (after a turn, or when one is nearly used up).
     Limits(Vec<Limit>),
+    /// The effort level the next message runs at (`None`: the agent says none applies).
+    Effort(Option<String>),
     /// The earlier conversations of this project, newest first.
     Conversations(Vec<Conversation>),
     /// What was said earlier in the conversation this session continues, oldest first.
@@ -261,6 +263,8 @@ fn limits_of_event(info: &Value) -> Vec<Limit> {
 pub enum Asked {
     Models,
     Usage,
+    /// The settings in force: what the effort level is now.
+    Settings,
 }
 
 /// The events in Claude Code's answer to one of our control requests.
@@ -282,6 +286,7 @@ pub fn parse_claude_answer(asked: Asked, v: &Value) -> Vec<Event> {
                 .collect();
             vec![Event::Models(models)]
         }
+        Asked::Settings => vec![Event::Effort(body["applied"]["effort"].as_str().map(String::from))],
         Asked::Usage => {
             // Here a limit is a percentage, and its reset time is a date.
             let limits = body["rate_limits"]
@@ -551,6 +556,19 @@ impl ClaudeSession {
         self.control("get_usage", json!({}), Some(Asked::Usage))
     }
 
+    /// Ask which effort level applies now: answered as [`Event::Effort`].
+    pub fn request_effort(&self) -> io::Result<()> {
+        self.control("get_settings", json!({}), Some(Asked::Settings))
+    }
+
+    /// Change the effort level for the next message on, in the running
+    /// session (`None`: back to the model's default). Earlier turns are untouched.
+    pub fn set_effort(&self, effort: Option<&str>) -> io::Result<()> {
+        self.control("apply_flag_settings", json!({ "settings": { "effortLevel": effort } }), None)?;
+        // Say what it ended up as (a level the model lacks is lowered).
+        self.request_effort()
+    }
+
     /// Switch the model from the next message on (`None`: the default).
     pub fn set_model(&self, model: Option<&str>) -> io::Result<()> {
         self.control("set_model", json!({ "model": model }), None)
@@ -573,7 +591,8 @@ impl AgentSession for ClaudeSession {
         ClaudeSession::interrupt(self)
     }
     fn request_models(&self) -> io::Result<()> {
-        ClaudeSession::request_models(self)
+        ClaudeSession::request_models(self)?;
+        ClaudeSession::request_effort(self)
     }
     fn request_usage(&self) -> io::Result<()> {
         ClaudeSession::request_usage(self)
@@ -581,8 +600,8 @@ impl AgentSession for ClaudeSession {
     fn set_model(&self, model: Option<&str>) -> io::Result<()> {
         ClaudeSession::set_model(self, model)
     }
-    fn set_effort(&self, _effort: Option<&str>) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "Claude Code takes its effort level at start"))
+    fn set_effort(&self, effort: Option<&str>) -> io::Result<()> {
+        ClaudeSession::set_effort(self, effort)
     }
     fn set_mode(&self, mode: &str) -> io::Result<()> {
         // Claude Code's own name for it.
@@ -642,6 +661,22 @@ mod tests {
         assert_eq!(one(plain), Event::ToolResult { id: "toolu_1".into(), text: "hi\n".into(), error: false });
         let blocks = r#"{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","is_error":true,"content":[{"type":"text","text":"no such file"},{"type":"image","source":{}},{"type":"text","text":"tried ./a"}]}]}}"#;
         assert_eq!(one(blocks), Event::ToolResult { id: "toolu_2".into(), text: "no such file\ntried ./a".into(), error: true });
+    }
+
+    #[test]
+    fn the_settings_answer_says_which_effort_applies() {
+        let v: Value = serde_json::from_str(r#"{"type":"control_response","response":{"subtype":"success","request_id":"m-1","response":{"applied":{"effort":"high","model":"claude-x"}}}}"#).unwrap();
+        assert_eq!(parse_claude_answer(Asked::Settings, &v), vec![Event::Effort(Some("high".into()))]);
+        let none: Value = serde_json::from_str(r#"{"type":"control_response","response":{"subtype":"success","request_id":"m-1","response":{"applied":{"effort":null}}}}"#).unwrap();
+        assert_eq!(parse_claude_answer(Asked::Settings, &none), vec![Event::Effort(None)]);
+    }
+
+    #[test]
+    fn changing_the_effort_is_a_flag_setting() {
+        let line = claude_control("m-2", "apply_flag_settings", json!({ "settings": { "effortLevel": "low" } }));
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["request"]["subtype"], "apply_flag_settings");
+        assert_eq!(v["request"]["settings"]["effortLevel"], "low");
     }
 
     #[test]

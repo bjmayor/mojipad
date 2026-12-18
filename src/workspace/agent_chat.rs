@@ -134,8 +134,10 @@ pub(super) struct AgentChat {
     stopping: bool,
     /// The model the user picked, else what Claude Code runs.
     model: Option<String>,
-    /// The effort level the user picked, else the agent's default.
+    /// The effort level the user picked (kept for sessions started later).
     effort: Option<String>,
+    /// The level the agent says applies now.
+    effort_applied: Option<String>,
     running_model: String,
     models: Vec<ModelInfo>,
     mode: &'static str,
@@ -170,6 +172,7 @@ impl AgentChat {
             stopping: false,
             model: None,
             effort: None,
+            effort_applied: None,
             running_model: String::new(),
             models: Vec::new(),
             mode: "default",
@@ -490,6 +493,7 @@ impl Workspace {
     fn native_event(&mut self, root: &Option<PathBuf>, kind: Kind, ev: Event, cx: &mut Context<Self>) {
         let Some(chat) = self.chat_of(root, kind) else { return };
         match ev {
+            Event::Effort(level) => chat.effort_applied = level,
             Event::Conversations(list) => chat.conversations = list,
             // What was said before this session: it goes above whatever was typed since.
             Event::Past(items) => {
@@ -660,14 +664,13 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The effort menu. Claude Code takes its level when it starts, so it restarts
-    /// on the same conversation; the others change it for the next message.
+    /// The effort menu: from the next message on, in the running session.
     pub(super) fn native_set_effort(&mut self, level: &str, window: &mut Window, cx: &mut Context<Self>) {
         let chat = self.native_chat_mut(window, cx);
         chat.effort = Some(level.to_string());
-        let live = chat.session.as_ref().map(|s| s.set_effort(Some(level)));
-        if matches!(live, Some(Err(_))) && let Some(id) = chat.current.clone() {
-            self.native_open_conversation(&id, window, cx);
+        chat.effort_applied = Some(level.to_string());
+        if let Some(s) = &chat.session {
+            let _ = s.set_effort(Some(level));
         }
         cx.notify();
     }
@@ -831,7 +834,7 @@ impl Workspace {
         let efforts = chat.efforts();
         let effort_button = (!efforts.is_empty()).then(|| {
             let view = view.clone();
-            let label = chat.effort.clone().unwrap_or_else(|| tr("强度", "Effort").to_string());
+            let label = chat.effort_applied.clone().or_else(|| chat.effort.clone()).unwrap_or_else(|| tr("强度", "Effort").to_string());
             Button::new("claude-effort").ghost().xsmall().label(format!("{label} ▾")).tooltip(tr("思考强度", "Reasoning effort")).dropdown_menu(move |mut menu: PopupMenu, w, _| {
                 for level in efforts.clone() {
                     let value = level.clone();
@@ -1160,6 +1163,11 @@ impl Workspace {
 
     pub fn native_efforts(&self) -> Vec<String> {
         self.native_chat().map(AgentChat::efforts).unwrap_or_default()
+    }
+
+    /// The level the chip shows.
+    pub fn native_effort(&self) -> Option<String> {
+        self.native_chat().and_then(|c| c.effort_applied.clone().or_else(|| c.effort.clone()))
     }
 
     pub fn native_set_effort_for_test(&mut self, level: &str, window: &mut Window, cx: &mut Context<Self>) {

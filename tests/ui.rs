@@ -1652,8 +1652,10 @@ while IFS= read -r line; do
       echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"models":[{"value":"sonnet","displayName":"Sonnet","description":"Efficient","supportedEffortLevels":["low","high"]},{"value":"haiku","displayName":"Haiku","description":"Fast"}]}}}' ;;
     *'"get_usage"'*)
       echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"subscription_type":"max","rate_limits":{"seven_day":{"utilization":98,"resets_at":"2099-01-01T00:00:00Z"}}}}}' ;;
-    *'"set_model"'*|*'"set_permission_mode"'*)
+    *'"set_model"'*|*'"set_permission_mode"'*|*'"apply_flag_settings"'*)
       printf '%s\n' "$line" >> settings.log ;;
+    *'"get_settings"'*)
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"applied":{"effort":"xhigh","model":"claude-fake"}}}}' ;;
     *'"interrupt"'*)
       echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"","session_id":"s1"}' ;;
     *'"control_response"'*)
@@ -1823,15 +1825,16 @@ async fn native_claude_chat_shows_the_projects_history(cx: &mut TestAppContext) 
     assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("args.txt")).is_ok_and(|a| a.lines().any(|l| l == "older"))));
     assert_eq!(cx.update(|cx| view.read(cx).native_current()).as_deref(), Some("older"));
 
-    // The effort level comes with the model; Claude Code takes it at start, so
-    // choosing one restarts it on the same conversation.
+    // The effort level in force is shown, and choosing another changes it in the
+    // running session: no restart, and the conversation stays as it is.
     assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_efforts()) == ["low", "high"]));
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_effort()).as_deref() == Some("xhigh")), "what the agent reports");
+    let starts = std::fs::read_to_string(project.join("args.txt")).unwrap();
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_set_effort_for_test("high", window, cx))).unwrap();
-    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("args.txt")).is_ok_and(|a| {
-        let l: Vec<&str> = a.lines().collect();
-        l.windows(2).any(|w| w == ["--effort", "high"]) && l.windows(2).any(|w| w == ["--resume", "older"])
-    })), "restarted on the same conversation with the level");
-    assert!(wait_for(cx, |cx| entries(cx) == ["you: How do I build this?", "claude: Run cargo build."]), "{:?}", entries(cx));
+    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("settings.log")).is_ok_and(|l| l.contains(r#""effortLevel":"high""#))), "Claude Code is told");
+    assert_eq!(cx.update(|cx| view.read(cx).native_effort()).as_deref(), Some("high"));
+    assert_eq!(std::fs::read_to_string(project.join("args.txt")).unwrap(), starts, "it was not restarted");
+    assert_eq!(entries(cx), ["you: How do I build this?", "claude: Run cargo build."]);
 
     // New: nothing is continued.
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.ensure_native_for_test(true, window, cx))).unwrap();
