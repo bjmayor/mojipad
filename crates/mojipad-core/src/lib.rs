@@ -1,5 +1,6 @@
 pub mod agent_host;
 pub mod claude_history;
+pub mod codex_host;
 pub mod ai;
 pub mod appearance;
 pub mod bigfile;
