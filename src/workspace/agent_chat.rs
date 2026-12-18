@@ -23,6 +23,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use mojipad_core::agent_host::{self, AgentSession, ClaudeOptions, ClaudeSession, Conversation, Decision, Event, Limit, ModelInfo, Past, Resume, Usage};
 use mojipad_core::claude_history;
+use mojipad_core::codex_host::{CodexOptions, CodexSession};
 use serde_json::Value;
 
 use super::Workspace;
@@ -74,8 +75,6 @@ const FULL_ACCESS: &str = agent_host::PERMISSION_FULL_ACCESS;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Claude,
-    // Not started from the panel yet: their sessions are being written.
-    #[allow(dead_code)]
     Codex,
     #[allow(dead_code)]
     DeepSeek,
@@ -275,6 +274,24 @@ fn start_claude(launch: Launch, start: Start, events: futures::channel::mpsc::Un
     Ok((Box::new(session), id))
 }
 
+/// Start Codex. It lists its own conversations and says what was said in the
+/// one it continues, so there is nothing to read here.
+fn start_codex(launch: Launch, start: Start, events: futures::channel::mpsc::UnboundedSender<Event>) -> Result<(Box<dyn AgentSession>, Option<String>), String> {
+    let program = launch
+        .program
+        .map(PathBuf::from)
+        .or_else(|| mojipad_core::servers::which("codex"))
+        .ok_or_else(|| tr("没有找到 Codex。先安装它（codex 命令），再回到这里。", "Codex isn't installed. Install it (the codex command), then come back.").to_string())?;
+    let (resume, current) = match start {
+        Start::Fresh => (Resume::Fresh, None),
+        Start::Last => (Resume::Continue, None),
+        Start::Conversation(id) => (Resume::Session(id.clone()), Some(id)),
+    };
+    let opts = CodexOptions { program, cwd: launch.cwd, resume, model: launch.model, effort: launch.effort, mode: Some(launch.mode), ..Default::default() };
+    let session = CodexSession::start(&opts, move |e| drop(events.unbounded_send(e))).map_err(|e| format!("{}{e}", tr("无法启动 Codex：", "Can't start Codex: ")))?;
+    Ok((Box::new(session), current))
+}
+
 /// "3 小时前".
 fn ago(unix: i64) -> String {
     let secs = (now_secs() - unix).max(0);
@@ -410,7 +427,11 @@ impl Workspace {
     /// Start the agent (`reset`: drop what is on screen and the running session first).
     fn start_native(&mut self, start: Start, reset: bool, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.default_root().or_else(dirs::home_dir).unwrap_or_default();
-        let program = self.settings.claude_command.clone().filter(|c| !c.trim().is_empty());
+        let program = match self.native_kind() {
+            Some(Kind::Codex) => self.settings.codex_command.clone(),
+            _ => self.settings.claude_command.clone(),
+        }
+        .filter(|c| !c.trim().is_empty());
         let config = self.settings.claude_config_dir.clone().filter(|d| !d.trim().is_empty()).map(PathBuf::from);
         let full_access = self.agent_full_access();
         let chat = self.native_chat_mut(window, cx);
@@ -447,6 +468,7 @@ impl Workspace {
         let begin = cx.background_executor().spawn(async move {
             match kind {
                 Kind::Claude => start_claude(Launch { program, cwd, config, mode, model, effort }, start, tx),
+                Kind::Codex => start_codex(Launch { program, cwd, config, mode, model, effort }, start, tx),
                 other => Err(format!("{} {}", other.name(), tr("还不能在这里使用。", "is not available here yet."))),
             }
         });
@@ -750,7 +772,7 @@ impl Workspace {
                     .ghost()
                     .xsmall()
                     .label(tr("终端", "Terminal"))
-                    .tooltip(tr("改用终端里的 Claude Code", "Use Claude Code in a terminal instead"))
+                    .tooltip(format!("{} {}", tr("改用终端里的", "Use in a terminal:"), self.native_kind().map_or("", Kind::name)))
                     .on_click(cx.listener(|this, _, window, cx| this.set_ai_native(false, window, cx))),
             )
             .child(
@@ -1018,11 +1040,17 @@ impl Workspace {
                     _ => tool_subject(tool, input, root),
                 };
                 let (aid, did) = (id.clone(), id.clone());
-                let mut card = v_flex().gap_1().p_2().rounded(px(6.)).border_1().border_color(theme.warning).child(
-                    div().text_sm().child(format!("{} {tool}？", tr("要使用", "Use"))),
-                );
+                let question = match tool.as_str() {
+                    "Patch" => tr("要修改这些文件吗？", "Make these changes?").to_string(),
+                    "Bash" => tr("要运行这条命令吗？", "Run this command?").to_string(),
+                    _ => format!("{} {tool}？", tr("要使用", "Use")),
+                };
+                let mut card = v_flex().gap_1().p_2().rounded(px(6.)).border_1().border_color(theme.warning).child(div().text_sm().child(question));
                 if !subject.is_empty() {
                     card = card.child(div().text_xs().font_family(theme.mono_font_family.clone()).text_color(theme.muted_foreground).child(subject));
+                }
+                if tool == "Patch" {
+                    card = card.children(self.render_tool_card(i, "Patch", input, None, chat, cx));
                 }
                 if let Some(r) = reason {
                     card = card.child(div().text_xs().text_color(theme.muted_foreground).child(r.clone()));
@@ -1154,7 +1182,7 @@ impl Workspace {
                     .iter()
                     .map(|e| match e {
                         Entry::User(t) => format!("you: {t}"),
-                        Entry::Assistant { text, .. } => format!("claude: {text}"),
+                        Entry::Assistant { text, .. } => format!("agent: {text}"),
                         Entry::Thought { secs } => format!("thought: {}", secs.is_some()),
                         Entry::Reasoned => "reasoned".to_string(),
                         Entry::Tool { name, mark, .. } => format!("tool: {name} {mark:?}"),

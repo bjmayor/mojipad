@@ -115,6 +115,8 @@ struct Settings {
     ai_native: bool,
     /// The `claude` program, when it is not on the usual path.
     claude_command: Option<String>,
+    /// The `codex` program, when it is not on the PATH.
+    codex_command: Option<String>,
     /// Where Claude Code keeps its files, when not `CLAUDE_CONFIG_DIR` / `~/.claude`.
     claude_config_dir: Option<String>,
     /// Underline AI tells in prose (View → Mark AI Tells).
@@ -147,6 +149,7 @@ impl Default for Settings {
             ai_mode: String::new(),
             ai_native: true,
             claude_command: None,
+            codex_command: None,
             claude_config_dir: None,
             tells: false,
             style_samples: None,

@@ -1736,7 +1736,7 @@ async fn native_claude_chat_converses_asks_and_obeys(cx: &mut TestAppContext) {
     // An ordinary turn. Enter in the box sends it.
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft("hello", window, cx))).unwrap();
     cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
-    assert!(wait_for(cx, |cx| entries(cx) == ["you: hello", "claude: hello back"] && !cx.update(|cx| view.read(cx).native_busy())), "{:?}", entries(cx));
+    assert!(wait_for(cx, |cx| entries(cx) == ["you: hello", "agent: hello back"] && !cx.update(|cx| view.read(cx).native_busy())), "{:?}", entries(cx));
 
     // A tool that needs permission: it thinks, uses the tool, and waits for yes or no.
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft("please run ls", window, cx))).unwrap();
@@ -1745,7 +1745,7 @@ async fn native_claude_chat_converses_asks_and_obeys(cx: &mut TestAppContext) {
     let now = entries(cx);
     assert_eq!(&now[2..], ["you: please run ls", "thought: true", "tool: Bash Running", "ask: Bash None"]);
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_answer_for_test(true, window, cx))).unwrap();
-    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "claude: It lists a.txt.")), "{:?}", entries(cx));
+    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "agent: It lists a.txt.")), "{:?}", entries(cx));
     let now = entries(cx);
     assert!(now.contains(&"ask: Bash Some(true)".to_string()) && now.contains(&"tool: Bash Done".to_string()), "{now:?}");
 
@@ -1819,7 +1819,7 @@ async fn native_claude_chat_shows_the_projects_history(cx: &mut TestAppContext) 
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("claude", window, cx))).unwrap();
 
     // The latest conversation is continued, and its messages are on screen.
-    assert!(wait_for(cx, |cx| entries(cx) == ["you: Explain main.rs", "tool: Read Done", "claude: It starts the app."]), "{:?}", entries(cx));
+    assert!(wait_for(cx, |cx| entries(cx) == ["you: Explain main.rs", "tool: Read Done", "agent: It starts the app."]), "{:?}", entries(cx));
     assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("args.txt")).is_ok_and(|a| a.lines().any(|l| l == "--resume") && a.lines().any(|l| l == "latest"))), "it resumes that one");
     assert_eq!(cx.update(|cx| view.read(cx).native_current()).as_deref(), Some("latest"));
     // Only this project's conversations are listed, newest first.
@@ -1829,7 +1829,7 @@ async fn native_claude_chat_shows_the_projects_history(cx: &mut TestAppContext) 
 
     // Choosing the older one shows it instead and resumes it.
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_open_conversation_for_test("older", window, cx))).unwrap();
-    assert!(wait_for(cx, |cx| entries(cx) == ["you: How do I build this?", "claude: Run cargo build."]), "{:?}", entries(cx));
+    assert!(wait_for(cx, |cx| entries(cx) == ["you: How do I build this?", "agent: Run cargo build."]), "{:?}", entries(cx));
     assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("args.txt")).is_ok_and(|a| a.lines().any(|l| l == "older"))));
     assert_eq!(cx.update(|cx| view.read(cx).native_current()).as_deref(), Some("older"));
 
@@ -1842,7 +1842,7 @@ async fn native_claude_chat_shows_the_projects_history(cx: &mut TestAppContext) 
     assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("settings.log")).is_ok_and(|l| l.contains(r#""effortLevel":"high""#))), "Claude Code is told");
     assert_eq!(cx.update(|cx| view.read(cx).native_effort()).as_deref(), Some("high"));
     assert_eq!(std::fs::read_to_string(project.join("args.txt")).unwrap(), starts, "it was not restarted");
-    assert_eq!(entries(cx), ["you: How do I build this?", "claude: Run cargo build."]);
+    assert_eq!(entries(cx), ["you: How do I build this?", "agent: Run cargo build."]);
     // Typing /effort in the box works as in the terminal, and the chip follows.
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft("/effort low", window, cx))).unwrap();
     cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
@@ -1852,6 +1852,142 @@ async fn native_claude_chat_shows_the_projects_history(cx: &mut TestAppContext) 
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.ensure_native_for_test(true, window, cx))).unwrap();
     assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("args.txt")).is_ok_and(|a| !a.contains("--resume"))));
     assert!(entries(cx).is_empty(), "{:?}", entries(cx));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `codex app-server` that answers like the real one (canned replies, and it
+/// records what it is sent in `received.log`).
+#[cfg(unix)]
+const FAKE_CODEX: &str = r#"printf '%s\n' "$@" > args.txt
+note() { printf '%s\n' "{\"method\":\"$1\",\"params\":$2}"; }
+item() { note "$1" '{"threadId":"th-5","turnId":"turn-1","item":'"$2"'}'; }
+finish() { note turn/completed '{"threadId":"th-5","turn":{"id":"turn-1","items":[],"status":"'"$1"'","error":null}}'; }
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> received.log
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  tid=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":'"$id"',"result":{"userAgent":"fake","codexHome":"/h","platformFamily":"unix","platformOs":"linux"}}' ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"id":'"$id"',"result":{"thread":{"id":"th-5","turns":[]},"model":"fake-model"}}' ;;
+    *'"method":"thread/resume"'*)
+      printf '%s\n' '{"id":'"$id"',"result":{"thread":{"id":"'"$tid"'","turns":[{"id":"t0","status":"completed","items":[{"type":"userMessage","id":"u1","content":[{"type":"text","text":"earlier question","text_elements":[]}]},{"type":"agentMessage","id":"a1","text":"earlier answer"}]}]},"model":"fake-model"}}' ;;
+    *'"method":"thread/list"'*)
+      printf '%s\n' '{"id":'"$id"',"result":{"data":[{"id":"th-5","name":null,"preview":"first question","updatedAt":1700000000}],"nextCursor":null}}' ;;
+    *'"method":"model/list"'*)
+      printf '%s\n' '{"id":'"$id"',"result":{"data":[{"id":"fake-model","model":"fake-model","displayName":"Fake","description":"A fake","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]}],"nextCursor":null}}' ;;
+    *'"method":"account/rateLimits/read"'*)
+      printf '%s\n' '{"id":'"$id"',"result":{"rateLimits":{"primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":3600},"secondary":null,"planType":"pro"}}}' ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"id":'"$id"',"result":{"turn":{"id":"turn-1","items":[],"status":"inProgress"}}}'
+      note turn/started '{"threadId":"th-5","turn":{"id":"turn-1","items":[],"status":"inProgress"}}'
+      case "$line" in
+        *'say hello'*)
+          item item/started '{"type":"agentMessage","id":"m1","text":"","phase":"final_answer"}'
+          note item/agentMessage/delta '{"threadId":"th-5","turnId":"turn-1","itemId":"m1","delta":"hel"}'
+          note item/agentMessage/delta '{"threadId":"th-5","turnId":"turn-1","itemId":"m1","delta":"lo"}'
+          item item/completed '{"type":"agentMessage","id":"m1","text":"hello","phase":"final_answer"}'
+          finish completed ;;
+        *'run ls'*)
+          echo ls > scenario.txt
+          item item/started '{"type":"commandExecution","id":"c1","command":"/bin/sh -lc \u0027ls\u0027","cwd":"/w","status":"inProgress","commandActions":[],"aggregatedOutput":null,"exitCode":null}'
+          printf '%s\n' '{"method":"item/commandExecution/requestApproval","id":0,"params":{"threadId":"th-5","turnId":"turn-1","itemId":"c1","startedAtMs":1,"command":"/bin/sh -lc \u0027ls\u0027","cwd":"/w","reason":"outside the sandbox"}}' ;;
+        *'run rm'*)
+          echo ls > scenario.txt
+          item item/started '{"type":"commandExecution","id":"c1","command":"rm x","cwd":"/w","status":"inProgress","commandActions":[],"aggregatedOutput":null,"exitCode":null}'
+          printf '%s\n' '{"method":"item/commandExecution/requestApproval","id":"req-2","params":{"threadId":"th-5","turnId":"turn-1","itemId":"c1","startedAtMs":1,"command":"rm x"}}' ;;
+        *'write a.txt'*)
+          echo patch > scenario.txt
+          item item/started '{"type":"fileChange","id":"f1","status":"inProgress","changes":[{"path":"/w/a.txt","kind":{"type":"add"},"diff":"hi\n"}]}'
+          printf '%s\n' '{"method":"item/fileChange/requestApproval","id":7,"params":{"threadId":"th-5","turnId":"turn-1","itemId":"f1","startedAtMs":1,"reason":null,"grantRoot":null}}' ;;
+        *'wait forever'*) ;;
+        *) finish completed ;;
+      esac ;;
+    *'"decision":"accept"'*|*'"decision":"decline"'*)
+      case "$line" in *'"accept"'*) yes=1 ;; *) yes=0 ;; esac
+      if [ "$(cat scenario.txt)" = patch ]; then
+        if [ $yes = 1 ]; then st=completed; else st=declined; fi
+        item item/completed '{"type":"fileChange","id":"f1","status":"'"$st"'","changes":[{"path":"/w/a.txt","kind":{"type":"add"},"diff":"hi\n"}]}'
+      elif [ $yes = 1 ]; then
+        item item/completed '{"type":"commandExecution","id":"c1","command":"ls","status":"completed","aggregatedOutput":"files\n","exitCode":0,"commandActions":[]}'
+      else
+        item item/completed '{"type":"commandExecution","id":"c1","command":"rm x","status":"declined","aggregatedOutput":null,"exitCode":null,"commandActions":[]}'
+      fi
+      finish completed ;;
+    *'"method":"turn/interrupt"'*)
+      printf '%s\n' '{"id":'"$id"',"result":{}}'
+      finish interrupted ;;
+  esac
+done
+"#;
+
+/// Codex in the panel as a conversation, through the same chat as Claude Code:
+/// its own history, replies, a command that asks, a file change that is refused,
+/// its models and limits, and a mode that reaches the next turn.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn native_codex_chat_converses_asks_and_obeys(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    cx.executor().allow_parking();
+    let dir = scratch("native-codex");
+    let project = dir.join("shop");
+    std::fs::create_dir_all(&project).unwrap();
+    let codex = dir.join("fake-codex");
+    std::fs::write(&codex, format!("#!/bin/sh\n{FAKE_CODEX}")).unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(
+        dir.join("data/settings.json"),
+        format!(r#"{{"language_servers": false, "ai_panel_default_open": false, "ai_native": true, "codex_command": "{}"}}"#, codex.display()),
+    )
+    .unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![project.clone()]).await;
+    let entries = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).native_entries());
+    let idle = |cx: &mut TestAppContext| !cx.update(|cx| view.read(cx).native_busy());
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("codex", window, cx))).unwrap();
+
+    // It continues the project's latest conversation: what was said in it is shown,
+    // and the models, the limits and the history menu come from Codex itself.
+    assert!(wait_for(cx, |cx| entries(cx) == ["you: earlier question", "agent: earlier answer"]), "{:?}", entries(cx));
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_model_names()) == ["Fake"]));
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_limits()) == [("five_hour".to_string(), 42)]));
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_conversations()) == [("th-5".to_string(), "first question".to_string())]));
+    assert_eq!(cx.update(|cx| view.read(cx).native_efforts()), ["low", "high"]);
+    assert_eq!(cx.update(|cx| view.read(cx).native_mode()), "default");
+
+    // An ordinary turn.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft("say hello", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "agent: hello") && idle(cx)), "{:?}", entries(cx));
+
+    // A command that asks: allowed, it runs and its output is shown.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft("run ls", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "ask: Bash None")), "{:?}", entries(cx));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_answer_for_test(true, window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| entries(cx).contains(&"tool: Bash Done".to_string()) && idle(cx)), "{:?}", entries(cx));
+
+    // A file change that asks: refused.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft("write a.txt", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "ask: Patch None")), "{:?}", entries(cx));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_answer_for_test(false, window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| entries(cx).iter().any(|e| e == "ask: Patch Some(false)") && idle(cx)), "{:?}", entries(cx));
+
+    // A mode and an effort level reach the next turn.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_set_mode_for_test("read-only", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_set_effort_for_test("high", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft("say hello", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("received.log")).is_ok_and(|l| l.lines().filter(|l| l.contains("turn/start")).last().is_some_and(|l| l.contains("readOnly") && l.contains(r#""effort":"high""#)))));
+
+    // Full Access asks first, as for Claude Code.
+    use gpui_kit::component::WindowExt as _;
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_choose_mode_for_test("full-access", window, cx))).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).native_mode()), "read-only");
+    assert!(cx.update_window(h, |_, window, cx| window.has_active_dialog(cx)).unwrap());
+    cx.update_window(h, |_, window, cx| window.close_dialog(cx)).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

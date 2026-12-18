@@ -262,7 +262,10 @@ to a limit. Type while it works and the message is sent when the turn ends; ⎋
 or Stop interrupts. Type `/` for Claude Code's own commands. **Terminal** in the
 header shows the real Claude Code terminal instead (set `"ai_native": false` to
 make that the default; `"claude_command"` names a `claude` that is not on your
-PATH). Codex still runs in a terminal inside the panel. Each project keeps its
+PATH). **Codex is the same chat**: it runs `codex app-server`, so you get its replies, commands
+with their output, file changes as diffs, Allow / Deny before it acts, its models and reasoning
+effort, its weekly limit, and its own history list (`"codex_command"` names a `codex` that is
+not on your PATH). Its permission modes are Ask first, Read only and Full Access. Each project keeps its
 own sessions, and switching never ends one. New starts a fresh conversation.
 The panel remembers your last choice; the first time it picks the first agent
 it finds installed. To stop it opening by itself, set
