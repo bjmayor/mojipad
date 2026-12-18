@@ -483,6 +483,7 @@ impl Workspace {
             chat.current = id;
         }
         let _ = session.request_models();
+        let _ = session.request_effort();
         let _ = session.request_usage();
         let _ = session.request_conversations();
         for text in std::mem::take(&mut chat.waiting) {
@@ -572,6 +573,7 @@ impl Workspace {
                 // conversation joins the history list.
                 if let Some(s) = &chat.session {
                     let _ = s.request_usage();
+                    let _ = s.request_effort();
                     let _ = s.request_conversations();
                 }
                 if kind == Kind::Claude
@@ -664,6 +666,16 @@ impl Workspace {
         chat.model = Some(value.to_string());
         if let Some(s) = &chat.session {
             let _ = s.set_model(Some(value));
+        }
+        cx.notify();
+    }
+
+    /// The effort menu's "auto": the model's own level.
+    pub(super) fn native_set_effort_auto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = self.native_chat_mut(window, cx);
+        chat.effort = None;
+        if let Some(s) = &chat.session {
+            let _ = s.set_effort(None);
         }
         cx.notify();
     }
@@ -844,7 +856,7 @@ impl Workspace {
                     let value = level.clone();
                     menu = menu.item(PopupMenuItem::new(level).on_click(w.listener_for(&view, move |this, _, window, cx| this.native_set_effort(&value, window, cx))));
                 }
-                menu
+                menu.item(PopupMenuItem::new(tr("自动（模型默认）", "Auto (the model's default)")).on_click(w.listener_for(&view, |this, _, window, cx| this.native_set_effort_auto(window, cx))))
             })
         });
         let modes = chat.kind.modes();

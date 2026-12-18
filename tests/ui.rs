@@ -1652,10 +1652,18 @@ while IFS= read -r line; do
       echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"models":[{"value":"sonnet","displayName":"Sonnet","description":"Efficient","supportedEffortLevels":["low","high"]},{"value":"haiku","displayName":"Haiku","description":"Fast"}]}}}' ;;
     *'"get_usage"'*)
       echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"subscription_type":"max","rate_limits":{"seven_day":{"utilization":98,"resets_at":"2099-01-01T00:00:00Z"}}}}}' ;;
-    *'"set_model"'*|*'"set_permission_mode"'*|*'"apply_flag_settings"'*)
+    *'"apply_flag_settings"'*)
+      printf '%s\n' "$line" >> settings.log
+      printf '%s\n' "$line" | sed -n 's/.*"effortLevel":"\([a-z]*\)".*/\1/p' > effort.txt ;;
+    *'"set_model"'*|*'"set_permission_mode"'*)
       printf '%s\n' "$line" >> settings.log ;;
     *'"get_settings"'*)
-      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"applied":{"effort":"xhigh","model":"claude-fake"}}}}' ;;
+      e=$(cat effort.txt 2>/dev/null); e=${e:-xhigh}
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"applied":{"effort":"'"$e"'","model":"claude-fake"}}}}' ;;
+    *'/effort '*)
+      printf '%s\n' "$line" | sed -n 's|.*/effort \([a-z]*\).*|\1|p' > effort.txt
+      echo '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Set effort level (this session only)"}]}}'
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1"}' ;;
     *'"interrupt"'*)
       echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"","session_id":"s1"}' ;;
     *'"control_response"'*)
@@ -1835,6 +1843,10 @@ async fn native_claude_chat_shows_the_projects_history(cx: &mut TestAppContext) 
     assert_eq!(cx.update(|cx| view.read(cx).native_effort()).as_deref(), Some("high"));
     assert_eq!(std::fs::read_to_string(project.join("args.txt")).unwrap(), starts, "it was not restarted");
     assert_eq!(entries(cx), ["you: How do I build this?", "claude: Run cargo build."]);
+    // Typing /effort in the box works as in the terminal, and the chip follows.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft("/effort low", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_effort()).as_deref() == Some("low") && !cx.update(|cx| view.read(cx).native_busy())), "{:?}", cx.update(|cx| view.read(cx).native_effort()));
 
     // New: nothing is continued.
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.ensure_native_for_test(true, window, cx))).unwrap();

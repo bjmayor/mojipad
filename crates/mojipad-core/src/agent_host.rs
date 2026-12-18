@@ -148,6 +148,11 @@ pub trait AgentSession: Send {
     /// Use this permission mode, one of the agent's own ids (see
     /// [`PERMISSION_FULL_ACCESS`] for the one every agent has).
     fn set_mode(&self, mode: &str) -> io::Result<()>;
+    /// Ask which effort level applies now: answered as [`Event::Effort`]. Worth
+    /// asking again after a turn, since the user can change it with `/effort`.
+    fn request_effort(&self) -> io::Result<()> {
+        Ok(())
+    }
     /// Ask for the project's earlier conversations: answered as
     /// [`Event::Conversations`]. Only for agents that keep their history in
     /// their own program; the others' are read from disk (see `claude_history`).
@@ -591,7 +596,9 @@ impl AgentSession for ClaudeSession {
         ClaudeSession::interrupt(self)
     }
     fn request_models(&self) -> io::Result<()> {
-        ClaudeSession::request_models(self)?;
+        ClaudeSession::request_models(self)
+    }
+    fn request_effort(&self) -> io::Result<()> {
         ClaudeSession::request_effort(self)
     }
     fn request_usage(&self) -> io::Result<()> {
