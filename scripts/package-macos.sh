@@ -142,9 +142,48 @@ else
   codesign --force --deep --sign - "$APP"
 fi
 
+# Notarization needs an App Store Connect API key; without one the build is
+# only signed.
+NOTARIZING=
+if [ -n "$IDENTITY" ] && [ -n "${NOTARY_KEY:-}" ] && [ "${NOTARIZE:-1}" != 0 ]; then
+  NOTARIZING=1
+else
+  echo "(not notarized: needs a Developer ID identity and NOTARY_KEY)"
+fi
+
+# Submit $1 to Apple and wait for the verdict; the log is $DIST/$2.
+# Uploads occasionally hang (seen for 45 min on GitHub's macOS runners):
+# no S3 acceleration, give up after 20 minutes, up to 3 attempts.
+notarize() {
+  local file=$1 log="$DIST/$2" rc attempt
+  for attempt in 1 2 3; do
+    echo "Notarizing $(basename "$file") (attempt $attempt, usually a few minutes)…"
+    rc=0
+    with_timeout 1200 xcrun notarytool submit "$file" --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" \
+      --no-s3-acceleration --wait --timeout 15m > "$log" 2>&1 || rc=$?
+    cat "$log"
+    if grep -q "status: Accepted" "$log"; then return 0; fi
+    if grep -q "status: Invalid" "$log"; then break; fi
+    echo "(not accepted, exit code $rc)"
+  done
+  echo "Notarization failed, see $log"
+  exit 1
+}
+
+# Notarize and staple the app itself before it goes into the disk image.
+# Stapling only the image leaves the app inside it without its ticket, and
+# that app's first launch then has to reach Apple's servers.
+if [ -n "$NOTARIZING" ]; then
+  ditto -c -k --keepParent "$APP" "$DIST/$APP_NAME-notarize.zip"
+  notarize "$DIST/$APP_NAME-notarize.zip" notary-app.log
+  rm -f "$DIST/$APP_NAME-notarize.zip"
+  xcrun stapler staple "$APP"
+  spctl --assess --type execute -v "$APP"
+fi
+
 # DMG with an Applications shortcut: drag the app onto it.
 STAGE="$(mktemp -d)"
-cp -R "$APP" "$STAGE/"
+ditto "$APP" "$STAGE/$APP_NAME.app"
 ln -s /Applications "$STAGE/Applications"
 # hdiutil's own size guess is sometimes too small ("No space left on
 # device"): give it room, and retry (it also fails now and then when the
@@ -162,26 +201,24 @@ rm -rf "$STAGE"
 
 if [ -n "$IDENTITY" ]; then
   codesign --force --timestamp --sign "$IDENTITY" "$DMG"
-  if [ -n "${NOTARY_KEY:-}" ] && [ "${NOTARIZE:-1}" != 0 ]; then
-    # Uploads occasionally hang (seen for 45 min on GitHub's macOS runners):
-    # no S3 acceleration, give up after 20 minutes, up to 3 attempts.
-    for attempt in 1 2 3; do
-      echo "Notarizing (attempt $attempt, usually a few minutes)…"
-      rc=0
-      with_timeout 1200 xcrun notarytool submit "$DMG" --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" \
-        --no-s3-acceleration --wait --timeout 15m > "$DIST/notary.log" 2>&1 || rc=$?
-      cat "$DIST/notary.log"
-      if grep -q "status: Accepted" "$DIST/notary.log"; then break; fi
-      if grep -q "status: Invalid" "$DIST/notary.log"; then break; fi
-      echo "(not accepted, exit code $rc)"
-    done
-    grep -q "status: Accepted" "$DIST/notary.log" || { echo "Notarization failed, see $DIST/notary.log"; exit 1; }
+  codesign --verify "$DMG"
+  if [ -n "$NOTARIZING" ]; then
+    notarize "$DMG" notary-dmg.log
     xcrun stapler staple "$DMG"
-    xcrun stapler staple "$APP"
     spctl --assess --type open --context context:primary-signature -v "$DMG"
-    spctl --assess --type execute -v "$APP"
-  else
-    echo "(NOTARY_KEY not set: not notarized)"
   fi
 fi
+
+# Check what users will get: the app inside the disk image keeps its
+# signature and, when notarized, its stapled ticket.
+VOLUME="$(mktemp -d)"
+hdiutil attach -quiet -readonly -nobrowse -mountpoint "$VOLUME" "$DMG"
+rc=0
+codesign --verify --strict --deep "$VOLUME/$APP_NAME.app" || rc=$?
+if [ "$rc" = 0 ] && [ -n "$NOTARIZING" ]; then
+  xcrun stapler validate "$VOLUME/$APP_NAME.app" || rc=$?
+fi
+hdiutil detach -quiet "$VOLUME" || hdiutil detach -quiet -force "$VOLUME" || true
+rmdir "$VOLUME" 2>/dev/null || true
+[ "$rc" = 0 ] || { echo "The app inside $DMG failed verification"; exit 1; }
 echo "Built $DMG"
