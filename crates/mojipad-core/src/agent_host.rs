@@ -146,6 +146,12 @@ pub trait AgentSession: Send {
     /// Use this permission mode, one of the agent's own ids (see
     /// [`PERMISSION_FULL_ACCESS`] for the one every agent has).
     fn set_mode(&self, mode: &str) -> io::Result<()>;
+    /// Ask for the project's earlier conversations: answered as
+    /// [`Event::Conversations`]. Only for agents that keep their history in
+    /// their own program; the others' are read from disk (see `claude_history`).
+    fn request_conversations(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The id of the mode that never asks, for every agent. The chat only enters
