@@ -322,6 +322,8 @@ impl Workspace {
     pub(super) fn claude_event(&mut self, root: &Option<PathBuf>, ev: Event, cx: &mut Context<Self>) {
         let Some(chat) = self.agent_chats.iter_mut().find(|c| &c.root == root) else { return };
         match ev {
+            // Shown by the history menu, below.
+            Event::Conversations(_) | Event::Past(_) => {}
             // Sent again at the start of every turn.
             Event::Ready { model, commands, .. } => {
                 chat.running_model = model;

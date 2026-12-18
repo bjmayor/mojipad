@@ -37,6 +37,10 @@ pub enum Event {
     Usage(Usage),
     /// Limits that just changed (after a turn, or when one is nearly used up).
     Limits(Vec<Limit>),
+    /// The earlier conversations of this project, newest first.
+    Conversations(Vec<Conversation>),
+    /// What was said earlier in the conversation this session continues, oldest first.
+    Past(Vec<Past>),
     /// The turn is over. `error` is set when it ended badly.
     TurnDone { error: Option<String>, cost_usd: Option<f64>, session: Option<String> },
     /// Something went wrong outside a turn: the program could not start or died.
@@ -96,6 +100,57 @@ pub enum Decision {
     /// Don't, and tell the agent why.
     Deny(String),
 }
+
+/// An earlier conversation, for the history list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Conversation {
+    /// What to pass to [`Resume::Session`] to continue it.
+    pub id: String,
+    /// Its first question, or the title the agent gave it.
+    pub title: String,
+    /// When it was last used, in Unix seconds.
+    pub updated: Option<i64>,
+}
+
+/// One thing said earlier in a conversation, as the chat shows it when the
+/// conversation is continued.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Past {
+    User(String),
+    Assistant(String),
+    /// It thought here (the reasoning itself is not kept).
+    Thought,
+    Tool { id: String, name: String, input: Value, output: Option<String>, error: bool },
+}
+
+/// A running agent, whatever program is behind it: the chat only needs this.
+/// Everything the agent says comes back as [`Event`]s to the callback the
+/// session was started with, on a thread of its own; these calls return at
+/// once. Dropping the session stops the program.
+pub trait AgentSession: Send {
+    /// Say something; the turn's events follow, ending with [`Event::TurnDone`].
+    fn send(&self, text: &str) -> io::Result<()>;
+    /// Answer an [`Event::Permission`].
+    fn answer(&self, id: &str, decision: &Decision) -> io::Result<()>;
+    /// Stop the turn that is running.
+    fn interrupt(&self) -> io::Result<()>;
+    /// Ask for the models: answered as [`Event::Models`].
+    fn request_models(&self) -> io::Result<()>;
+    /// Ask for the plan and limits: answered as [`Event::Usage`].
+    fn request_usage(&self) -> io::Result<()>;
+    /// Use this model from the next message on (`None`: the agent's default).
+    fn set_model(&self, model: Option<&str>) -> io::Result<()>;
+    /// Use this effort level from the next message on (`None`: the default).
+    /// Agents that can't change it mid-session say so with an error.
+    fn set_effort(&self, effort: Option<&str>) -> io::Result<()>;
+    /// Use this permission mode, one of the agent's own ids (see
+    /// [`PERMISSION_FULL_ACCESS`] for the one every agent has).
+    fn set_mode(&self, mode: &str) -> io::Result<()>;
+}
+
+/// The id of the mode that never asks, for every agent. The chat only enters
+/// it after the user confirmed.
+pub const PERMISSION_FULL_ACCESS: &str = "full-access";
 
 // ---------------------------------------------------------------------
 // Times
@@ -498,6 +553,35 @@ impl ClaudeSession {
     /// `default`, `acceptEdits`, `plan` or `bypassPermissions`.
     pub fn set_permission_mode(&self, mode: &str) -> io::Result<()> {
         self.control("set_permission_mode", json!({ "mode": mode }), None)
+    }
+}
+
+impl AgentSession for ClaudeSession {
+    fn send(&self, text: &str) -> io::Result<()> {
+        ClaudeSession::send(self, text)
+    }
+    fn answer(&self, id: &str, decision: &Decision) -> io::Result<()> {
+        ClaudeSession::answer(self, id, decision)
+    }
+    fn interrupt(&self) -> io::Result<()> {
+        ClaudeSession::interrupt(self)
+    }
+    fn request_models(&self) -> io::Result<()> {
+        ClaudeSession::request_models(self)
+    }
+    fn request_usage(&self) -> io::Result<()> {
+        ClaudeSession::request_usage(self)
+    }
+    fn set_model(&self, model: Option<&str>) -> io::Result<()> {
+        ClaudeSession::set_model(self, model)
+    }
+    fn set_effort(&self, _effort: Option<&str>) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Claude Code takes its effort level at start"))
+    }
+    fn set_mode(&self, mode: &str) -> io::Result<()> {
+        // Claude Code's own name for it.
+        let mode = if mode == PERMISSION_FULL_ACCESS { "bypassPermissions" } else { mode };
+        ClaudeSession::set_permission_mode(self, mode)
     }
 }
 
