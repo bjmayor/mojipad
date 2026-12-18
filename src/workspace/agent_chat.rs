@@ -1170,38 +1170,51 @@ impl Workspace {
     pub(super) fn render_native_chat(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let view = cx.entity();
-        let header = h_flex()
-            .h(px(34.))
-            .px_2()
-            .gap_1()
-            .items_center()
+        // Two rows, so that none of it is cut off in a narrow panel: the switch and
+        // close on top, what belongs to this conversation below.
+        let header = v_flex()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().flex_1().child(self.render_ai_switch(cx)))
-            .children(self.render_history_menu(cx))
-            .children((self.native_kind() != Some(Kind::DeepSeek)).then(|| {
-                Button::new("claude-terminal")
-                    .ghost()
-                    .xsmall()
-                    .label(tr("终端", "Terminal"))
-                    .tooltip(format!("{} {}", tr("改用终端里的", "Use in a terminal:"), self.native_kind().map_or("", Kind::name)))
-                    .on_click(cx.listener(|this, _, window, cx| this.set_ai_native(false, window, cx)))
-            }))
             .child(
-                Button::new("claude-new")
-                    .ghost()
-                    .xsmall()
-                    .label(tr("新对话", "New"))
-                    .tooltip(tr("开一个新的对话（不接上之前的）", "Start a new conversation (not continuing the earlier one)"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.ensure_native(true, window, cx);
-                        this.focus_ai(window, cx);
-                    })),
+                h_flex()
+                    .h(px(34.))
+                    .px_2()
+                    .gap_1()
+                    .items_center()
+                    .child(div().flex_1().child(self.render_ai_switch(cx)))
+                    .child(Button::new("claude-close").ghost().xsmall().icon(IconName::Close).on_click(cx.listener(|this, _, _, cx| {
+                        this.chat.open = false;
+                        cx.notify();
+                    }))),
             )
-            .child(Button::new("claude-close").ghost().xsmall().icon(IconName::Close).on_click(cx.listener(|this, _, _, cx| {
-                this.chat.open = false;
-                cx.notify();
-            })));
+            .child(
+                h_flex()
+                    .h(px(28.))
+                    .px_2()
+                    .gap_1()
+                    .items_center()
+                    .justify_end()
+                    .children(self.render_history_menu(cx))
+                    .children((self.native_kind() != Some(Kind::DeepSeek)).then(|| {
+                        Button::new("claude-terminal")
+                            .ghost()
+                            .xsmall()
+                            .label(tr("终端", "Terminal"))
+                            .tooltip(format!("{} {}", tr("改用终端里的", "Use in a terminal:"), self.native_kind().map_or("", Kind::name)))
+                            .on_click(cx.listener(|this, _, window, cx| this.set_ai_native(false, window, cx)))
+                    }))
+                    .child(
+                        Button::new("claude-new")
+                            .ghost()
+                            .xsmall()
+                            .label(tr("新对话", "New"))
+                            .tooltip(tr("开一个新的对话（不接上之前的）", "Start a new conversation (not continuing the earlier one)"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ensure_native(true, window, cx);
+                                this.focus_ai(window, cx);
+                            })),
+                    ),
+            );
 
         let Some(chat) = self.native_chat() else {
             return v_flex().size_full().bg(theme.sidebar).border_l_1().border_color(theme.border).child(header).into_any_element();
@@ -1557,7 +1570,7 @@ impl Workspace {
                 card = card.child(h_flex().flex_wrap().gap_1().children(items.into_iter().enumerate().map(|(k, (label, value, current))| {
                     let shown = label.clone();
                     let button = Button::new(("claude-choose", i * 1000 + k)).xsmall().label(if current { format!("✓ {shown}") } else { shown });
-                    let button = if current { button.primary() } else { button.ghost() };
+                    let button = if current { button.primary() } else { button.outline() };
                     button.on_click(cx.listener(move |this, _, window, cx| this.native_choose(i, what, &value, label.clone(), window, cx)))
                 })));
             }
@@ -1594,7 +1607,7 @@ impl Workspace {
                             label = format!("✓ {label}");
                         }
                         let button = Button::new(("claude-option", i * 10_000 + qi * 100 + oi)).xsmall().label(label).tooltip(o["description"].as_str().unwrap_or("").to_string());
-                        let button = if chosen.contains(&oi) { button.primary() } else { button.ghost() };
+                        let button = if chosen.contains(&oi) { button.primary() } else { button.outline() };
                         button.disabled(!open).on_click(cx.listener(move |this, _, window, cx| this.native_pick(&id, qi, oi, window, cx)))
                     })))
                     // What the option chosen last stands for, when it comes with a preview.
