@@ -8,6 +8,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use futures::StreamExt as _;
@@ -20,8 +22,11 @@ use gpui_kit::component::{
     text::TextView,
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mojipad_core::agent_host::{self, AgentSession, ClaudeOptions, ClaudeSession, Conversation, Decision, Event, Limit, ModelInfo, Past, Resume, Usage};
+use mojipad_core::agent_host::{self, AgentSession, ClaudeOptions, ClaudeSession, Conversation, Decision, Event, Limit, ModelInfo, Past, Resume, SlashCommand, Usage};
+use mojipad_core::ai::image::{self as picture, Picture};
+use mojipad_core::fuzzy;
 use mojipad_core::claude_history;
 use mojipad_core::codex_host::{CodexOptions, CodexSession};
 use serde_json::Value;
@@ -47,6 +52,10 @@ pub(super) enum Entry {
     Thought { secs: Option<u64> },
     /// It thought here, in an earlier part of the conversation (how long is not kept).
     Reasoned,
+    /// Pictures the user sent with the next message.
+    Pictures(Vec<Arc<gpui_kit::Image>>),
+    /// A list to pick from, opened by a command that has no screen of its own here.
+    Choose { what: Choose, done: Option<String> },
     Tool { id: String, name: String, input: Value, output: Option<String>, mark: Mark },
     /// A tool waits for yes or no.
     Ask { id: String, tool: String, input: Value, reason: Option<String>, answer: Option<bool> },
@@ -55,6 +64,14 @@ pub(super) enum Entry {
 }
 
 /// The permission modes the chat offers, with what each is called.
+/// What a picker card lets the user choose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Choose {
+    Model,
+    Effort,
+    History,
+}
+
 type Mode = (&'static str, &'static str, &'static str);
 
 const CLAUDE_MODES: [Mode; 4] = [
@@ -127,7 +144,19 @@ pub(super) struct AgentChat {
     config: Option<PathBuf>,
     starting: bool,
     /// Said while no session was up: sent once it is.
-    waiting: Vec<String>,
+    waiting: Vec<(String, Vec<Picture>)>,
+    /// Pictures pasted into the box, waiting for the message.
+    pictures: Vec<(Picture, Arc<gpui_kit::Image>)>,
+    /// The slash commands and skills on offer.
+    slash: Vec<SlashCommand>,
+    /// Those that only work in a terminal.
+    terminal_only: Vec<String>,
+    /// The project's files, for `@` (relative paths).
+    files: Vec<String>,
+    /// The menu under the box: what it was about (the word being typed) and the row picked.
+    menu: (String, usize),
+    /// A word whose menu was closed with Esc.
+    menu_closed: Option<String>,
     pub busy: bool,
     /// The turn is being stopped by the user.
     stopping: bool,
@@ -143,7 +172,6 @@ pub(super) struct AgentChat {
     usage: Option<Usage>,
     limits: Vec<Limit>,
     banner_closed: bool,
-    commands: Vec<String>,
     scroll: ScrollHandle,
     thinking_since: Option<Instant>,
     expanded: HashSet<usize>,
@@ -153,7 +181,81 @@ pub(super) struct AgentChat {
     _pump: Option<Task<()>>,
 }
 
+/// What the menu under the box is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuKind {
+    Slash,
+    File,
+}
+
+/// One row of that menu.
+struct MenuItem {
+    label: String,
+    detail: String,
+    /// What the box holds once it is picked.
+    text: String,
+    /// The command's name, for a slash row.
+    name: String,
+}
+
+const MENU_ROWS: usize = 8;
+
 impl AgentChat {
+    /// The menu for what is typed: typing `/` lists commands, a word starting
+    /// with `@` lists the project's files. (Kind, the word it is about, rows.)
+    fn menu_rows(&self, typed: &str) -> Option<(MenuKind, String, Vec<MenuItem>)> {
+        if typed.starts_with('/') && !typed.contains(char::is_whitespace) {
+            if self.menu_closed.as_deref() == Some(typed) {
+                return None;
+            }
+            let query = &typed[1..];
+            let mut picked: Vec<usize> = if query.is_empty() {
+                (0..self.slash.len().min(MENU_ROWS)).collect()
+            } else {
+                fuzzy::rank(query, self.slash.iter().map(|c| c.name.as_str()), MENU_ROWS).into_iter().map(|(i, _)| i).collect()
+            };
+            // Commands that start with what is typed come first, as in a terminal.
+            picked.sort_by_key(|i| !self.slash[*i].name.starts_with(query));
+            let rows: Vec<MenuItem> = picked
+                .into_iter()
+                .map(|i| {
+                    let c = &self.slash[i];
+                    let terminal = self.terminal_only.contains(&c.name);
+                    let mut detail = c.description.lines().next().unwrap_or("").to_string();
+                    if terminal {
+                        detail = format!("{} {detail}", tr("（只能在终端里用）", "(terminal only)"));
+                    }
+                    MenuItem { label: if c.hint.is_empty() { format!("/{}", c.name) } else { format!("/{} {}", c.name, c.hint) }, detail, text: format!("/{} ", c.name), name: c.name.clone() }
+                })
+                .collect();
+            return (!rows.is_empty()).then(|| (MenuKind::Slash, typed.to_string(), rows));
+        }
+        let token = typed.rsplit(char::is_whitespace).next().unwrap_or("");
+        let query = token.strip_prefix('@')?;
+        if self.menu_closed.as_deref() == Some(token) {
+            return None;
+        }
+        let picked: Vec<usize> = if query.is_empty() {
+            (0..self.files.len().min(MENU_ROWS)).collect()
+        } else {
+            fuzzy::rank(query, self.files.iter().map(String::as_str), MENU_ROWS).into_iter().map(|(i, _)| i).collect()
+        };
+        let before = &typed[..typed.len() - token.len()];
+        let rows: Vec<MenuItem> = picked
+            .into_iter()
+            .map(|i| {
+                let path = &self.files[i];
+                MenuItem { label: path.clone(), detail: String::new(), text: format!("{before}@{path} "), name: String::new() }
+            })
+            .collect();
+        (!rows.is_empty()).then(|| (MenuKind::File, token.to_string(), rows))
+    }
+
+    /// The row picked in the menu about `token`.
+    fn menu_selected(&self, token: &str, rows: usize) -> usize {
+        if self.menu.0 == token { self.menu.1.min(rows.saturating_sub(1)) } else { 0 }
+    }
+
     fn new(root: Option<PathBuf>, kind: Kind, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx).auto_grow(2, 8).placeholder(tr("问点什么…（回车发送，⇧回车换行）", "Ask anything… (Enter sends, Shift+Enter for a new line)"))
@@ -170,6 +272,12 @@ impl AgentChat {
             config: None,
             starting: false,
             waiting: Vec::new(),
+            pictures: Vec::new(),
+            slash: Vec::new(),
+            terminal_only: Vec::new(),
+            files: Vec::new(),
+            menu: (String::new(), 0),
+            menu_closed: None,
             busy: false,
             stopping: false,
             model: None,
@@ -181,7 +289,6 @@ impl AgentChat {
             usage: None,
             limits: Vec::new(),
             banner_closed: false,
-            commands: Vec::new(),
             scroll: ScrollHandle::new(),
             thinking_since: None,
             expanded: HashSet::new(),
@@ -430,6 +537,7 @@ impl Workspace {
 
     /// Start the agent (`reset`: drop what is on screen and the running session first).
     fn start_native(&mut self, start: Start, reset: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let files_root = self.default_root();
         let cwd = self.default_root().or_else(dirs::home_dir).unwrap_or_default();
         let program = match self.native_kind() {
             Some(Kind::Codex) => self.settings.codex_command.clone(),
@@ -500,6 +608,34 @@ impl Workspace {
                 }
             }
         }));
+        // The project's files, for `@` in the box.
+        if let Some(files_root) = files_root
+            && self.native_chat().is_some_and(|c| c.files.is_empty())
+        {
+            let key = root.clone();
+            cx.spawn(async move |this, cx| {
+                let base = files_root.clone();
+                let list = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut files: Vec<String> = mojipad_core::folder::walk(&base, "", &AtomicBool::new(false))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|p| p.strip_prefix(&base).ok().map(|r| r.to_string_lossy().replace('\\', "/")))
+                            .collect();
+                        files.sort();
+                        files
+                    })
+                    .await;
+                let _ = this.update(cx, |w, cx| {
+                    if let Some(c) = w.chat_of(&key, kind) {
+                        c.files = list;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn native_started(&mut self, root: &Option<PathBuf>, kind: Kind, session: Box<dyn AgentSession>, id: Option<String>, cx: &mut Context<Self>) {
@@ -512,8 +648,8 @@ impl Workspace {
         let _ = session.request_effort();
         let _ = session.request_usage();
         let _ = session.request_conversations();
-        for text in std::mem::take(&mut chat.waiting) {
-            let _ = session.send(&text);
+        for (text, pictures) in std::mem::take(&mut chat.waiting) {
+            let _ = session.send_with_pictures(&text, &pictures);
             chat.busy = true;
         }
         chat.session = Some(session);
@@ -525,6 +661,8 @@ impl Workspace {
         let Some(chat) = self.chat_of(root, kind) else { return };
         match ev {
             Event::Effort(level) => chat.effort_applied = level,
+            Event::Commands(list) => chat.slash = list,
+            Event::TerminalCommands(list) => chat.terminal_only = list,
             Event::Conversations(list) => chat.conversations = list,
             // What was said before this session: it goes above whatever was typed since.
             Event::Past(items) => {
@@ -534,7 +672,10 @@ impl Workspace {
             // Sent again at the start of every turn.
             Event::Ready { session, model, commands } => {
                 chat.running_model = model;
-                chat.commands = commands;
+                // Names only, until the handshake says what they do.
+                if chat.slash.is_empty() {
+                    chat.slash = commands.into_iter().map(|name| SlashCommand { name, description: String::new(), hint: String::new() }).collect();
+                }
                 if chat.current.is_none() {
                     chat.current = Some(session);
                 }
@@ -638,32 +779,174 @@ impl Workspace {
     // -----------------------------------------------------------------
     // What the user does
 
-    /// Enter in the box: say it, even while Claude Code is still working (it queues).
+    /// Enter in the box: say it, even while the agent is still working (it queues).
     pub fn native_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.native_chat_mut(window, cx).input.read(cx).value().trim().to_string();
-        if text.is_empty() {
+        let typed = self.native_chat_mut(window, cx).input.read(cx).value().trim().to_string();
+        let has_pictures = !self.native_chat_mut(window, cx).pictures.is_empty();
+        if typed.is_empty() && !has_pictures {
             return;
         }
-        let full = format!("{}{text}", self.chat_context(cx));
+        // Commands that have no screen here, or that this chat answers itself.
+        if let Some(rest) = typed.strip_prefix('/')
+            && !has_pictures
+            && self.native_local_command(&typed, rest, window, cx)
+        {
+            return;
+        }
+        // A slash command must be the whole message: nothing goes before it.
+        let context = if typed.starts_with('/') { String::new() } else { self.chat_context(cx) };
+        let text = if typed.is_empty() { tr("请看这张图片。", "Please look at this picture.").to_string() } else { typed.clone() };
+        let full = format!("{context}{text}");
         let chat = self.native_chat_mut(window, cx);
+        // An agent that cannot read pictures says so now, and nothing is lost.
+        if has_pictures && chat.session.as_ref().is_some_and(|s| !s.reads_pictures()) {
+            chat.entries.push(Entry::Error(format!("{} {}", chat.kind.name(), tr("看不了图片。先把图片移除，或换一个能看图的 agent。", "can't read pictures. Remove them, or use an agent that can."))));
+            cx.notify();
+            return;
+        }
+        let sent = std::mem::take(&mut chat.pictures);
         chat.input.update(cx, |i, cx| i.set_value("", window, cx));
-        chat.entries.push(Entry::User(text));
+        if !sent.is_empty() {
+            chat.entries.push(Entry::Pictures(sent.iter().map(|p| p.1.clone()).collect()));
+        }
+        if !typed.is_empty() {
+            chat.entries.push(Entry::User(typed));
+        }
         chat.banner_closed = chat.banner_closed && chat.warning().is_none();
         chat.busy = true;
-        match chat.session.as_ref().map(|s| s.send(&full)) {
+        let pictures: Vec<Picture> = sent.into_iter().map(|p| p.0).collect();
+        match chat.session.as_ref().map(|s| s.send_with_pictures(&full, &pictures)) {
             Some(Ok(())) => {}
             Some(Err(e)) => {
                 chat.busy = false;
                 chat.entries.push(Entry::Error(e.to_string()));
             }
             // Not up yet: it goes out as soon as it is.
-            None => chat.waiting.push(full),
+            None => chat.waiting.push((full, pictures)),
         }
         if self.native_chat().is_some_and(|c| c.session.is_none() && !c.starting) {
             self.ensure_native(false, window, cx);
         }
         self.native_chat_mut(window, cx).scroll.scroll_to_bottom();
         cx.notify();
+    }
+
+    /// A slash command this chat deals with itself: the ones that open a screen in
+    /// a terminal get a list here, `/clear` is New, a terminal-only one says so, a
+    /// made-up one says so. True when it was dealt with (and nothing is sent).
+    fn native_local_command(&mut self, typed: &str, rest: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (name, args) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(n, a)| (n, a.trim()));
+        let chat = self.native_chat_mut(window, cx);
+        let known = chat.slash.iter().any(|c| c.name == name);
+        let say = |chat: &mut AgentChat, entry: Option<Entry>, window: &mut Window, cx: &mut Context<Workspace>| {
+            chat.input.update(cx, |i, cx| i.set_value("", window, cx));
+            chat.entries.push(Entry::User(typed.to_string()));
+            chat.entries.extend(entry);
+            chat.scroll.scroll_to_bottom();
+        };
+        match name {
+            "clear" | "new" | "reset" => {
+                chat.input.update(cx, |i, cx| i.set_value("", window, cx));
+                self.ensure_native(true, window, cx);
+                self.focus_native_input(window, cx);
+            }
+            "resume" => say(chat, Some(Entry::Choose { what: Choose::History, done: None }), window, cx),
+            "model" if args.is_empty() => say(chat, Some(Entry::Choose { what: Choose::Model, done: None }), window, cx),
+            "effort" if args.is_empty() => say(chat, Some(Entry::Choose { what: Choose::Effort, done: None }), window, cx),
+            "model" => {
+                let Some(m) = chat.models.iter().find(|m| m.value == args || m.name.eq_ignore_ascii_case(args)).cloned() else { return false };
+                say(chat, Some(Entry::Note(format!("{} {}", tr("已切换到", "Switched to"), m.name))), window, cx);
+                self.native_set_model(&m.value, window, cx);
+            }
+            _ if chat.terminal_only.iter().any(|c| c == name) => {
+                let note = format!("/{name} {}", tr("要在终端里用：点上面的「终端」改用终端里的它。", "only works in a terminal: choose Terminal above to use it there."));
+                say(chat, Some(Entry::Note(note)), window, cx);
+            }
+            _ if !chat.slash.is_empty() && !known => {
+                let note = format!("{} /{name}", tr("没有这个命令：", "No such command:"));
+                say(chat, Some(Entry::Note(note)), window, cx);
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    /// An arrow, Tab, Enter or Esc while a menu is open under the box. True when the menu used it.
+    pub(super) fn native_menu_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let chat = self.native_chat_mut(window, cx);
+        let typed = chat.input.read(cx).value().to_string();
+        let Some((kind, token, rows)) = chat.menu_rows(&typed) else { return false };
+        let sel = chat.menu_selected(&token, rows.len());
+        match key {
+            "up" => chat.menu = (token, sel.saturating_sub(1)),
+            "down" => chat.menu = (token, (sel + 1).min(rows.len() - 1)),
+            "escape" => chat.menu_closed = Some(token),
+            "tab" => return self.native_menu_accept(sel, window, cx),
+            // A command typed out in full is sent, not completed again.
+            "enter" if kind == MenuKind::Slash && typed == format!("/{}", rows[sel].name) => return false,
+            "enter" => return self.native_menu_accept(sel, window, cx),
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    /// Take row `index` of the menu into the box.
+    pub(super) fn native_menu_accept(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let chat = self.native_chat_mut(window, cx);
+        let typed = chat.input.read(cx).value().to_string();
+        let Some((_, _, rows)) = chat.menu_rows(&typed) else { return false };
+        let Some(row) = rows.into_iter().nth(index) else { return false };
+        chat.menu_closed = None;
+        chat.input.update(cx, |i, cx| i.set_value(row.text, window, cx));
+        self.focus_native_input(window, cx);
+        cx.notify();
+        true
+    }
+
+    /// A choice made on a picker card.
+    pub(super) fn native_choose(&mut self, entry: usize, what: Choose, value: &str, label: String, window: &mut Window, cx: &mut Context<Self>) {
+        match what {
+            Choose::Model => self.native_set_model(value, window, cx),
+            Choose::Effort if value.is_empty() => self.native_set_effort_auto(window, cx),
+            Choose::Effort => self.native_set_effort(value, window, cx),
+            // The conversation changes: the card goes with the rest of what was on screen.
+            Choose::History => return self.native_open_conversation(value, window, cx),
+        }
+        if let Some(Entry::Choose { done, .. }) = self.native_chat_mut(window, cx).entries.get_mut(entry) {
+            *done = Some(label);
+        }
+        cx.notify();
+    }
+
+    /// A paste into the box: pictures are attached; anything else pastes as text.
+    pub(super) fn native_paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let raw = super::chat::clipboard_pictures(item);
+        if raw.is_empty() {
+            return false;
+        }
+        let task = cx.background_executor().spawn(async move { raw.iter().map(|b| picture::prepare(b)).collect::<Vec<_>>() });
+        cx.spawn(async move |this, cx| {
+            let done = task.await;
+            let _ = this.update(cx, |w, cx| {
+                let Some(i) = w.native_ix() else { return };
+                let chat = &mut w.agent_chats[i];
+                for r in done {
+                    match r {
+                        Ok(p) => {
+                            let format = if p.mime == "image/png" { ImageFormat::Png } else { ImageFormat::Jpeg };
+                            let thumb = Arc::new(gpui_kit::Image::from_bytes(format, p.bytes.clone()));
+                            chat.pictures.push((p, thumb));
+                        }
+                        Err(e) => chat.entries.push(Entry::Error(format!("{}{e}", tr("这张图片打不开：", "Couldn't read that picture: ")))),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
     }
 
     pub(super) fn native_stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -741,6 +1024,19 @@ impl Workspace {
         if let Some(s) = &chat.session {
             let _ = s.answer(id, &Decision::Allow(Some(updated)));
         }
+        cx.notify();
+    }
+
+    /// "Answer myself": the question is set aside and the agent waits for what is typed in the box.
+    pub(super) fn native_reply_in_chat(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = self.native_chat_mut(window, cx);
+        if let Some(Entry::Ask { answer, .. }) = chat.entries.iter_mut().rev().find(|e| matches!(e, Entry::Ask { id: i, .. } if i == id)) {
+            *answer = Some(false);
+        }
+        if let Some(s) = &chat.session {
+            let _ = s.answer(id, &Decision::Deny(tr("用户想直接在聊天里回答，请等他的下一条消息。", "The user will answer in the chat instead; wait for their next message.").into()));
+        }
+        self.focus_native_input(window, cx);
         cx.notify();
     }
 
@@ -905,23 +1201,27 @@ impl Workspace {
                 })))
         });
 
-        // Slash commands: the ones that match what is typed.
+        // The menu under the box: commands after `/`, files after `@`.
         let typed = chat.input.read(cx).value().to_string();
-        let commands: Vec<String> = if typed.starts_with('/') && !typed.contains(' ') {
-            let prefix = typed.trim_start_matches('/').to_lowercase();
-            chat.commands.iter().filter(|c| c.to_lowercase().starts_with(&prefix)).take(8).cloned().collect()
-        } else {
-            Vec::new()
-        };
-        let menu = (!commands.is_empty()).then(|| {
-            v_flex().mx_2().mb_1().p_1().rounded(px(6.)).border_1().border_color(theme.border).bg(theme.background).children(commands.into_iter().enumerate().map(|(i, c)| {
-                let name = c.clone();
-                Button::new(("claude-cmd", i)).ghost().xsmall().label(format!("/{c}")).on_click(cx.listener(move |this, _, window, cx| {
-                    let text = format!("/{name} ");
-                    let chat = this.native_chat_mut(window, cx);
-                    chat.input.update(cx, |input, cx| input.set_value(text.clone(), window, cx));
-                    this.focus_native_input(window, cx);
-                }))
+        let menu = chat.menu_rows(&typed).map(|(kind, token, rows)| {
+            let selected = chat.menu_selected(&token, rows.len());
+            let mono = theme.mono_font_family.clone();
+            v_flex().mx_2().mb_1().p_1().rounded(px(6.)).border_1().border_color(theme.border).bg(theme.background).children(rows.into_iter().enumerate().map(|(r, row)| {
+                let label = div().when(kind == MenuKind::File, |d| d.font_family(mono.clone())).text_sm().child(row.label);
+                div()
+                    .id(("claude-menu", r))
+                    .flex()
+                    .gap_2()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .when(r == selected, |d| d.bg(theme.accent))
+                    .child(label)
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_xs().text_color(theme.muted_foreground).child(row.detail))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.native_menu_accept(r, window, cx);
+                    }))
             }))
         });
 
@@ -1005,7 +1305,28 @@ impl Workspace {
             .gap_1()
             .border_t_1()
             .border_color(theme.border)
-            .child(Textarea::new(&chat.input).text_sm())
+            .when(!chat.pictures.is_empty(), |d| {
+                d.child(h_flex().flex_wrap().gap_1().children(chat.pictures.iter().enumerate().map(|(i, (_, thumb))| {
+                    div()
+                        .relative()
+                        .child(img(thumb.clone()).h(px(56.)).max_w(px(96.)).rounded(px(4.)).border_1().border_color(theme.border))
+                        .child(
+                            div().absolute().top(px(-4.)).right(px(-4.)).child(
+                                Button::new(("claude-unattach", i)).xsmall().icon(IconName::Close).rounded(px(8.)).on_click(cx.listener(move |this, _, window, cx| {
+                                    let chat = this.native_chat_mut(window, cx);
+                                    if i < chat.pictures.len() {
+                                        chat.pictures.remove(i);
+                                    }
+                                    cx.notify();
+                                })),
+                            ),
+                        )
+                })))
+            })
+            .child({
+                let ws = cx.entity().downgrade();
+                Textarea::new(&chat.input).text_sm().on_paste(move |item, _, cx| ws.update(cx, |w, cx| w.native_paste(item, cx)).unwrap_or(false))
+            })
             .child(toolbar);
 
         v_flex()
@@ -1136,9 +1457,52 @@ impl Workspace {
                 };
                 row().child(dot(theme.warning)).child(card).into_any_element()
             }
+            Entry::Pictures(thumbs) => row()
+                .child(h_flex().flex_wrap().gap_1().justify_end().children(thumbs.iter().map(|t| img(t.clone()).h(px(72.)).max_w(px(120.)).rounded(px(6.)).border_1().border_color(theme.border))))
+                .into_any_element(),
+            Entry::Choose { what, done } => self.render_choose(i, *what, done.as_deref(), chat, cx),
             Entry::Note(t) => row().child(div().text_xs().text_color(theme.muted_foreground).child(t.clone())).into_any_element(),
             Entry::Error(t) => row().child(dot(theme.danger)).child(div().text_sm().text_color(theme.danger).child(t.clone())).into_any_element(),
         }
+    }
+
+    /// A list to pick from, in place of the screen a terminal would open.
+    fn render_choose(&self, i: usize, what: Choose, done: Option<&str>, chat: &AgentChat, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        // (label, value, whether it is the one in use)
+        let items: Vec<(String, String, bool)> = match what {
+            Choose::Model => chat.models.iter().map(|m| (m.name.clone(), m.value.clone(), chat.model.as_deref() == Some(m.value.as_str()))).collect(),
+            Choose::Effort => {
+                let now = chat.effort_applied.clone().or_else(|| chat.effort.clone());
+                let mut v: Vec<(String, String, bool)> = chat.efforts().into_iter().map(|e| (e.clone(), e.clone(), now.as_deref() == Some(e.as_str()))).collect();
+                v.push((tr("自动（模型默认）", "Auto (the model's default)").to_string(), String::new(), false));
+                v
+            }
+            Choose::History => chat
+                .conversations
+                .iter()
+                .map(|c| (format!("{}  ·  {}", c.title.chars().take(40).collect::<String>(), c.updated.map(ago).unwrap_or_default()), c.id.clone(), chat.current.as_deref() == Some(c.id.as_str())))
+                .collect(),
+        };
+        let title = match what {
+            Choose::Model => tr("选一个模型", "Pick a model"),
+            Choose::Effort => tr("选思考强度", "Pick the reasoning effort"),
+            Choose::History => tr("选一个对话", "Pick a conversation"),
+        };
+        let mut card = v_flex().gap_1().p_2().rounded(px(6.)).border_1().border_color(theme.border).child(div().text_sm().child(title));
+        match done {
+            Some(label) => card = card.child(div().text_xs().text_color(theme.muted_foreground).child(format!("{} {label}", tr("已选择：", "Chosen:")))),
+            None if items.is_empty() => card = card.child(div().text_xs().text_color(theme.muted_foreground).child(tr("现在没有可选的。", "Nothing to pick yet."))),
+            None => {
+                card = card.child(h_flex().flex_wrap().gap_1().children(items.into_iter().enumerate().map(|(k, (label, value, current))| {
+                    let shown = label.clone();
+                    let button = Button::new(("claude-choose", i * 1000 + k)).xsmall().label(if current { format!("✓ {shown}") } else { shown });
+                    let button = if current { button.primary() } else { button.ghost() };
+                    button.on_click(cx.listener(move |this, _, window, cx| this.native_choose(i, what, &value, label.clone(), window, cx)))
+                })));
+            }
+        }
+        div().relative().w_full().child(div().absolute().left(px(-17.)).top(px(7.)).size(px(7.)).rounded_full().bg(theme.muted_foreground)).child(card).into_any_element()
     }
 
     /// A question the agent asks with options to choose from.
@@ -1172,18 +1536,24 @@ impl Workspace {
                         let button = Button::new(("claude-option", i * 10_000 + qi * 100 + oi)).xsmall().label(label).tooltip(o["description"].as_str().unwrap_or("").to_string());
                         let button = if chosen.contains(&oi) { button.primary() } else { button.ghost() };
                         button.disabled(!open).on_click(cx.listener(move |this, _, window, cx| this.native_pick(&id, qi, oi, window, cx)))
-                    }))),
+                    })))
+                    // What the option chosen last stands for, when it comes with a preview.
+                    .children(chosen.last().and_then(|oi| options.get(*oi)).and_then(|o| o["preview"].as_str()).filter(|p| !p.is_empty()).map(|p| {
+                        div().p_2().rounded(px(6.)).border_1().border_color(theme.border).bg(theme.background).text_xs().font_family(theme.mono_font_family.clone()).whitespace_normal().child(p.to_string())
+                    })),
             );
         }
         let alone = questions.len() == 1 && !questions[0]["multiSelect"].as_bool().unwrap_or(false);
         if open {
             let complete = !questions.is_empty() && questions.iter().enumerate().all(|(qi, _)| picks.get(qi).is_some_and(|p| !p.is_empty()));
-            let (sid, did) = (id.to_string(), id.to_string());
+            let (sid, did, cid) = (id.to_string(), id.to_string(), id.to_string());
             let mut buttons = h_flex().gap_1();
             if !alone {
                 buttons = buttons.child(Button::new(("claude-submit", i)).xsmall().primary().label(tr("提交", "Submit")).disabled(!complete).on_click(cx.listener(move |this, _, window, cx| this.native_submit_answers(&sid, window, cx))));
             }
-            buttons = buttons.child(Button::new(("claude-skip", i)).xsmall().ghost().label(tr("跳过", "Skip")).on_click(cx.listener(move |this, _, window, cx| this.native_answer(&did, false, window, cx))));
+            buttons = buttons
+                .child(Button::new(("claude-own", i)).xsmall().ghost().label(tr("我自己回答", "Answer myself")).tooltip(tr("在下面的输入框里直接回答", "Answer in the box below")).on_click(cx.listener(move |this, _, window, cx| this.native_reply_in_chat(&cid, window, cx))))
+                .child(Button::new(("claude-skip", i)).xsmall().ghost().label(tr("跳过", "Skip")).on_click(cx.listener(move |this, _, window, cx| this.native_answer(&did, false, window, cx))));
             card = card.child(buttons);
         } else if answer == Some(false) {
             card = card.child(div().text_xs().text_color(theme.muted_foreground).child(tr("已跳过", "Skipped")));
@@ -1333,6 +1703,8 @@ impl Workspace {
                         Entry::Assistant { text, .. } => format!("agent: {text}"),
                         Entry::Thought { secs } => format!("thought: {}", secs.is_some()),
                         Entry::Reasoned => "reasoned".to_string(),
+                        Entry::Pictures(p) => format!("pictures: {}", p.len()),
+                        Entry::Choose { what, done } => format!("choose: {what:?} {}", done.is_some()),
                         Entry::Tool { name, mark, .. } => format!("tool: {name} {mark:?}"),
                         Entry::Ask { tool, answer, .. } => format!("ask: {tool} {answer:?}"),
                         Entry::Note(t) => format!("note: {t}"),
@@ -1391,10 +1763,56 @@ impl Workspace {
         }
     }
 
+    pub fn native_reply_in_chat_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.native_chat().and_then(|c| c.entries.iter().rev().find_map(|e| if let Entry::Ask { id, tool, answer: None, .. } = e && tool == "AskUserQuestion" { Some(id.clone()) } else { None }));
+        if let Some(id) = id {
+            self.native_reply_in_chat(&id, window, cx);
+        }
+    }
+
     pub fn native_approve_plan_for_test(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.native_chat().and_then(|c| c.entries.iter().rev().find_map(|e| if let Entry::Ask { id, tool, answer: None, .. } = e && tool == "ExitPlanMode" { Some(id.clone()) } else { None }));
         if let Some(id) = id {
             self.native_approve_plan(&id, mode, window, cx);
+        }
+    }
+
+    /// The rows of the menu under the box, as drawn.
+    pub fn native_menu(&self, cx: &App) -> Vec<String> {
+        let Some(chat) = self.native_chat() else { return Vec::new() };
+        let typed = chat.input.read(cx).value().to_string();
+        chat.menu_rows(&typed).map(|(_, _, rows)| rows.into_iter().map(|r| r.label).collect()).unwrap_or_default()
+    }
+
+    pub fn native_input_value(&self, cx: &App) -> String {
+        self.native_chat().map(|c| c.input.read(cx).value().to_string()).unwrap_or_default()
+    }
+
+    pub fn native_menu_key_for_test(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.native_menu_key(key, window, cx)
+    }
+
+    pub fn focus_native_input_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_native_input(window, cx);
+    }
+
+    pub fn native_slash_names(&self) -> Vec<String> {
+        self.native_chat().map(|c| c.slash.iter().map(|s| s.name.clone()).collect()).unwrap_or_default()
+    }
+
+    pub fn native_files(&self) -> usize {
+        self.native_chat().map_or(0, |c| c.files.len())
+    }
+
+    pub fn native_pictures(&self) -> usize {
+        self.native_chat().map_or(0, |c| c.pictures.len())
+    }
+
+    /// Pick `value` on the picker card that is open.
+    pub fn native_choose_for_test(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.native_chat().and_then(|c| c.entries.iter().enumerate().rev().find_map(|(i, e)| if let Entry::Choose { what, done: None } = e { Some((i, *what)) } else { None }));
+        if let Some((i, what)) = found {
+            self.native_choose(i, what, value, value.to_string(), window, cx);
         }
     }
 

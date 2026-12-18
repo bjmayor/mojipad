@@ -147,6 +147,29 @@ fn tool_label(name: &str, input: &Value) -> String {
     }
 }
 
+/// The pictures on the clipboard: an image, or picture files copied in the Finder.
+pub(super) fn clipboard_pictures(item: &ClipboardItem) -> Vec<Vec<u8>> {
+    let mut raw: Vec<Vec<u8>> = Vec::new();
+    for e in item.entries() {
+        match e {
+            ClipboardEntry::Image(img) => raw.push(img.bytes.clone()),
+            ClipboardEntry::ExternalPaths(paths) => {
+                for p in paths.paths() {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    if picture::is_picture_name(&name)
+                        && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= picture::MAX_FILE)
+                        && let Ok(b) = std::fs::read(p)
+                    {
+                        raw.push(b);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    raw
+}
+
 impl Workspace {
     /// The project folder the chat's tools work in.
     fn chat_root(&self) -> Option<PathBuf> {
@@ -216,6 +239,12 @@ impl Workspace {
     /// Enter in the chat box sends (⇧Enter: a new line).
     pub(super) fn chat_intercept(&mut self, ev: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let k = &ev.keystroke;
+        // A menu under the native box (commands after `/`, files after `@`) takes the arrows, Tab, Enter and Esc.
+        let plain = !(k.modifiers.shift || k.modifiers.alt || k.modifiers.control || k.modifiers.platform);
+        if self.chat.open && plain && matches!(k.key.as_str(), "up" | "down" | "tab" | "enter" | "escape") && self.native_input_focused(window, cx) && self.native_menu_key(&k.key, window, cx) {
+            cx.stop_propagation();
+            return true;
+        }
         // Esc stops a running Claude Code turn, as it does in its own terminal.
         if self.chat.open && k.key == "escape" && self.native_busy() && self.native_input_focused(window, cx) {
             cx.stop_propagation();
@@ -242,24 +271,7 @@ impl Workspace {
     /// A paste into the chat box: pictures (an image, or picture files
     /// copied in the Finder) are attached; anything else pastes as text.
     pub fn chat_paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
-        let mut raw: Vec<Vec<u8>> = Vec::new();
-        for e in item.entries() {
-            match e {
-                ClipboardEntry::Image(img) => raw.push(img.bytes.clone()),
-                ClipboardEntry::ExternalPaths(paths) => {
-                    for p in paths.paths() {
-                        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        if picture::is_picture_name(&name)
-                            && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= picture::MAX_FILE)
-                            && let Ok(b) = std::fs::read(p)
-                        {
-                            raw.push(b);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        let raw = clipboard_pictures(item);
         if raw.is_empty() {
             return false;
         }

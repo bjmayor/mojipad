@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use crate::ai::image::Picture;
+
 /// What an agent tells the chat, the same for every agent.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -37,6 +39,10 @@ pub enum Event {
     Usage(Usage),
     /// Limits that just changed (after a turn, or when one is nearly used up).
     Limits(Vec<Limit>),
+    /// The slash commands (and skills) the agent offers, with what they do.
+    Commands(Vec<SlashCommand>),
+    /// Of those, the ones that only work in a terminal (they open a screen of their own).
+    TerminalCommands(Vec<String>),
     /// The effort level the next message runs at (`None`: the agent says none applies).
     Effort(Option<String>),
     /// The earlier conversations of this project, newest first.
@@ -103,6 +109,16 @@ pub enum Decision {
     Deny(String),
 }
 
+/// A slash command or skill, for the menu typing `/` opens.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlashCommand {
+    /// Without the slash.
+    pub name: String,
+    pub description: String,
+    /// What it takes, e.g. `<file>` (empty: nothing).
+    pub hint: String,
+}
+
 /// An earlier conversation, for the history list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Conversation {
@@ -148,6 +164,15 @@ pub trait AgentSession: Send {
     /// Use this permission mode, one of the agent's own ids (see
     /// [`PERMISSION_FULL_ACCESS`] for the one every agent has).
     fn set_mode(&self, mode: &str) -> io::Result<()>;
+    /// Say something with pictures attached. Agents that cannot read pictures
+    /// ([`AgentSession::reads_pictures`]) refuse with an error.
+    fn send_with_pictures(&self, text: &str, pictures: &[Picture]) -> io::Result<()> {
+        if pictures.is_empty() { self.send(text) } else { Err(io::Error::new(io::ErrorKind::Unsupported, "this agent cannot read pictures")) }
+    }
+    /// Whether it can read pictures.
+    fn reads_pictures(&self) -> bool {
+        false
+    }
     /// Ask which effort level applies now: answered as [`Event::Effort`]. Worth
     /// asking again after a turn, since the user can change it with `/effort`.
     fn request_effort(&self) -> io::Result<()> {
@@ -198,11 +223,17 @@ pub fn parse_claude_value(v: &Value) -> Vec<Event> {
     let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
     let sub_agent = v.get("parent_tool_use_id").is_some_and(|p| !p.is_null());
     match kind {
-        "system" if v.get("subtype").and_then(Value::as_str) == Some("init") => vec![Event::Ready {
-            session: str_of(v, "session_id"),
-            model: str_of(v, "model"),
-            commands: v.get("slash_commands").and_then(Value::as_array).map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect()).unwrap_or_default(),
-        }],
+        "system" if v.get("subtype").and_then(Value::as_str) == Some("init") => {
+            let mut events = vec![Event::Ready {
+                session: str_of(v, "session_id"),
+                model: str_of(v, "model"),
+                commands: v.get("slash_commands").and_then(Value::as_array).map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect()).unwrap_or_default(),
+            }];
+            if let Some(a) = v.get("terminal_slash_commands").and_then(Value::as_array) {
+                events.push(Event::TerminalCommands(a.iter().filter_map(|c| c.as_str().map(String::from)).collect()));
+            }
+            events
+        }
         "stream_event" if !sub_agent => {
             let delta = &v["event"]["delta"];
             if v["event"]["type"] != "content_block_delta" {
@@ -270,6 +301,8 @@ pub enum Asked {
     Usage,
     /// The settings in force: what the effort level is now.
     Settings,
+    /// The start-up handshake: the commands it offers.
+    Initialize,
 }
 
 /// The events in Claude Code's answer to one of our control requests.
@@ -292,6 +325,16 @@ pub fn parse_claude_answer(asked: Asked, v: &Value) -> Vec<Event> {
             vec![Event::Models(models)]
         }
         Asked::Settings => vec![Event::Effort(body["applied"]["effort"].as_str().map(String::from))],
+        Asked::Initialize => {
+            let commands: Vec<SlashCommand> = body["commands"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| SlashCommand { name: str_of(c, "name"), description: str_of(c, "description"), hint: str_of(c, "argumentHint") })
+                .filter(|c| !c.name.is_empty())
+                .collect();
+            if commands.is_empty() { Vec::new() } else { vec![Event::Commands(commands)] }
+        }
         Asked::Usage => {
             // Here a limit is a percentage, and its reset time is a date.
             let limits = body["rate_limits"]
@@ -346,9 +389,19 @@ fn result_text(content: &Value) -> String {
 
 /// A message from the user, as one line.
 pub fn claude_user_message(text: &str) -> String {
+    claude_user_message_with(text, &[])
+}
+
+/// The same with pictures: each is an image block before the text.
+pub fn claude_user_message_with(text: &str, pictures: &[Picture]) -> String {
+    let mut content: Vec<Value> = pictures
+        .iter()
+        .map(|p| json!({ "type": "image", "source": { "type": "base64", "media_type": p.mime, "data": p.base64() } }))
+        .collect();
+    content.push(json!({ "type": "text", "text": text }));
     json!({
         "type": "user",
-        "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
+        "message": { "role": "user", "content": content },
         "parent_tool_use_id": null,
     })
     .to_string()
@@ -513,7 +566,10 @@ impl ClaudeSession {
             }
             on_event(Event::Exited);
         })?;
-        Ok(ClaudeSession { stdin: Mutex::new(stdin), child, asked, pending, requests: AtomicU64::new(0) })
+        let session = ClaudeSession { stdin: Mutex::new(stdin), child, asked, pending, requests: AtomicU64::new(0) };
+        // As the SDK does first: the commands it offers come back before any message.
+        let _ = session.control("initialize", json!({}), Some(Asked::Initialize));
+        Ok(session)
     }
 
     fn write_line(&self, line: &str) -> io::Result<()> {
@@ -526,6 +582,11 @@ impl ClaudeSession {
     /// Say something to Claude Code.
     pub fn send(&self, text: &str) -> io::Result<()> {
         self.write_line(&claude_user_message(text))
+    }
+
+    /// Say something with pictures attached.
+    pub fn send_with_pictures(&self, text: &str, pictures: &[Picture]) -> io::Result<()> {
+        self.write_line(&claude_user_message_with(text, pictures))
     }
 
     /// Answer a [`Permission`] it asked.
@@ -588,6 +649,12 @@ impl ClaudeSession {
 impl AgentSession for ClaudeSession {
     fn send(&self, text: &str) -> io::Result<()> {
         ClaudeSession::send(self, text)
+    }
+    fn send_with_pictures(&self, text: &str, pictures: &[Picture]) -> io::Result<()> {
+        ClaudeSession::send_with_pictures(self, text, pictures)
+    }
+    fn reads_pictures(&self) -> bool {
+        true
     }
     fn answer(&self, id: &str, decision: &Decision) -> io::Result<()> {
         ClaudeSession::answer(self, id, decision)
@@ -676,6 +743,36 @@ mod tests {
         assert_eq!(parse_claude_answer(Asked::Settings, &v), vec![Event::Effort(Some("high".into()))]);
         let none: Value = serde_json::from_str(r#"{"type":"control_response","response":{"subtype":"success","request_id":"m-1","response":{"applied":{"effort":null}}}}"#).unwrap();
         assert_eq!(parse_claude_answer(Asked::Settings, &none), vec![Event::Effort(None)]);
+    }
+
+    #[test]
+    fn the_handshake_lists_the_commands_with_what_they_do() {
+        let v: Value = serde_json::from_str(r#"{"type":"control_response","response":{"subtype":"success","request_id":"m-1","response":{"commands":[
+            {"name":"effort","description":"Set effort level","argumentHint":"<low|high>"},{"name":"context","description":"Show usage","argumentHint":""},{"name":"","description":"x"}]}}}"#).unwrap();
+        assert_eq!(
+            parse_claude_answer(Asked::Initialize, &v),
+            vec![Event::Commands(vec![
+                SlashCommand { name: "effort".into(), description: "Set effort level".into(), hint: "<low|high>".into() },
+                SlashCommand { name: "context".into(), description: "Show usage".into(), hint: String::new() },
+            ])]
+        );
+    }
+
+    #[test]
+    fn init_names_the_commands_that_only_work_in_a_terminal() {
+        let events = parse_claude_line(r#"{"type":"system","subtype":"init","session_id":"s","model":"m","slash_commands":["doctor","effort"],"terminal_slash_commands":["doctor","color"]}"#);
+        assert_eq!(events[1], Event::TerminalCommands(vec!["doctor".into(), "color".into()]));
+    }
+
+    #[test]
+    fn pictures_go_before_the_text_as_image_blocks() {
+        let pic = Picture { mime: "image/png", bytes: vec![1, 2, 3], width: 1, height: 1 };
+        let v: Value = serde_json::from_str(&claude_user_message_with("what is this?", &[pic])).unwrap();
+        let content = &v["message"]["content"];
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["source"], json!({ "type": "base64", "media_type": "image/png", "data": "AQID" }));
+        assert_eq!(content[1], json!({ "type": "text", "text": "what is this?" }));
+        assert_eq!(claude_user_message("hi"), claude_user_message_with("hi", &[]));
     }
 
     #[test]
@@ -802,6 +899,9 @@ while IFS= read -r line; do
       echo '{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"fake-1","total_cost_usd":0.01}' ;;
     *'"interrupt"'*)
       echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"interrupted","session_id":"fake-1"}' ;;
+    *'"initialize"'*)
+      id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"commands":[{"name":"compact","description":"Free up context","argumentHint":"<how>"}]}}}' ;;
     *'"list_models"'*)
       id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
       echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"models":[{"value":"sonnet","displayName":"Sonnet","description":"Efficient","supportedEffortLevels":["low","high"]}]}}}' ;;
@@ -832,6 +932,8 @@ done
         .unwrap();
 
         assert_eq!(next(&rx), Event::Ready { session: "fake-1".into(), model: "fake-model".into(), commands: vec!["compact".into()] });
+        // The handshake it was sent first: what the commands do.
+        assert_eq!(next(&rx), Event::Commands(vec![SlashCommand { name: "compact".into(), description: "Free up context".into(), hint: "<how>".into() }]));
         let args = std::fs::read_to_string(dir.join("args.txt")).unwrap();
         assert!(args.contains("--continue") && args.contains("--permission-mode\nplan"), "{args}");
 

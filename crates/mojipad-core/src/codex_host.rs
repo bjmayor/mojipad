@@ -16,10 +16,12 @@ use std::io::{self, BufRead as _, BufReader, Read as _, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use crate::ai::image::Picture;
 use crate::agent_host::{AgentSession, Conversation, Decision, Event, Limit, ModelInfo, PERMISSION_FULL_ACCESS, Past, Permission, Resume, Usage};
 
 /// How many conversations the list holds.
@@ -451,9 +453,33 @@ pub fn codex_args(o: &CodexOptions) -> Vec<String> {
     args
 }
 
+/// What a turn is started with: each picture file, then the text.
+fn user_input(text: &str, files: &[PathBuf]) -> Value {
+    let mut input: Vec<Value> = files.iter().map(|f| json!({ "type": "localImage", "path": f })).collect();
+    input.push(json!({ "type": "text", "text": text, "text_elements": [] }));
+    Value::Array(input)
+}
+
+/// Write pictures into the temporary folder, one file each, and give their paths.
+fn write_pictures(pictures: &[Picture]) -> io::Result<Vec<PathBuf>> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!("mojipad-pictures-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    pictures
+        .iter()
+        .map(|p| {
+            let file = dir.join(format!("{}.{}", NEXT.fetch_add(1, Ordering::Relaxed), if p.mime == "image/png" { "png" } else { "jpg" }));
+            std::fs::write(&file, &p.bytes)?;
+            Ok(file)
+        })
+        .collect()
+}
+
 /// A call the chat made.
 enum Cmd {
     Send(String),
+    /// A message with pictures, already written to files.
+    SendPictures(String, Vec<PathBuf>),
     Answer(String, Decision),
     Interrupt,
     Models,
@@ -562,6 +588,12 @@ impl CodexSession {
         self.call(Cmd::Send(text.to_string()))
     }
 
+    /// Say something with pictures: they are written to files first, which is how Codex takes them.
+    pub fn send_with_pictures(&self, text: &str, pictures: &[Picture]) -> io::Result<()> {
+        let files = write_pictures(pictures)?;
+        self.call(Cmd::SendPictures(text.to_string(), files))
+    }
+
     /// Answer a [`Permission`] it asked.
     pub fn answer(&self, id: &str, decision: &Decision) -> io::Result<()> {
         self.call(Cmd::Answer(id.to_string(), decision.clone()))
@@ -609,6 +641,12 @@ impl CodexSession {
 impl AgentSession for CodexSession {
     fn send(&self, text: &str) -> io::Result<()> {
         CodexSession::send(self, text)
+    }
+    fn send_with_pictures(&self, text: &str, pictures: &[Picture]) -> io::Result<()> {
+        CodexSession::send_with_pictures(self, text, pictures)
+    }
+    fn reads_pictures(&self) -> bool {
+        true
     }
     fn answer(&self, id: &str, decision: &Decision) -> io::Result<()> {
         CodexSession::answer(self, id, decision)
@@ -673,7 +711,8 @@ struct Engine<W, F> {
     /// Calls that need more than there is yet.
     waiting: Vec<Cmd>,
     /// Messages that wait for the turn before them.
-    queue: VecDeque<String>,
+    /// Messages waiting for the turn that runs: the text and the picture files that go with it.
+    queue: VecDeque<(String, Vec<PathBuf>)>,
     /// A turn was asked for, or runs.
     busy: bool,
     /// The running turn's id, once known.
@@ -857,7 +896,11 @@ impl<W: Write, F: Fn(Event)> Engine<W, F> {
             Cmd::Usage => self.call("account/rateLimits/read", json!({}), Call::Limits),
             Cmd::Conversations => self.call("thread/list", json!({ "cwd": self.cwd, "limit": LIST_MAX, "sortKey": "updated_at", "sortDirection": "desc" }), Call::Conversations),
             Cmd::Send(text) => {
-                self.queue.push_back(text);
+                self.queue.push_back((text, Vec::new()));
+                self.pump();
+            }
+            Cmd::SendPictures(text, files) => {
+                self.queue.push_back((text, files));
                 self.pump();
             }
         }
@@ -875,7 +918,7 @@ impl<W: Write, F: Fn(Event)> Engine<W, F> {
         if !self.ready || self.busy {
             return;
         }
-        let (Some(text), Some(thread)) = (self.queue.pop_front(), self.thread.clone()) else { return };
+        let (Some((text, files)), Some(thread)) = (self.queue.pop_front(), self.thread.clone()) else { return };
         self.busy = true;
         self.turn = None;
         self.stop_asked = false;
@@ -884,7 +927,7 @@ impl<W: Write, F: Fn(Event)> Engine<W, F> {
         let m = self.mode_wire();
         let mut params = json!({
             "threadId": thread,
-            "input": [{ "type": "text", "text": text, "text_elements": [] }],
+            "input": user_input(&text, &files),
             "approvalPolicy": m.approval,
             "sandboxPolicy": { "type": m.policy },
         });
@@ -909,7 +952,7 @@ impl<W: Write, F: Fn(Event)> Engine<W, F> {
     /// Stop the turn, and what was waiting to follow it.
     fn stop(&mut self) {
         self.queue.clear();
-        self.waiting.retain(|c| !matches!(c, Cmd::Send(_)));
+        self.waiting.retain(|c| !matches!(c, Cmd::Send(_) | Cmd::SendPictures(..)));
         if !self.busy {
             return;
         }
@@ -2159,6 +2202,33 @@ while IFS= read -r line; do
   esac
 done
 "#;
+
+    #[cfg(unix)]
+    #[test]
+    fn pictures_go_to_codex_as_files_before_the_text() {
+        let dir = temp("pictures");
+        let opts = CodexOptions { program: fake_codex(&dir, FAKE), cwd: dir.clone(), ..Default::default() };
+        let (session, rx) = start(&opts);
+        assert_eq!(next(&rx), Event::Ready { session: "th-1".into(), model: "fake-model".into(), commands: vec![] });
+        let pic = Picture { mime: "image/png", bytes: vec![137, 80, 78, 71], width: 1, height: 1 };
+        session.send_with_pictures("say hello", &[pic]).unwrap();
+        // The turn ran: hello came back.
+        loop {
+            if matches!(next(&rx), Event::TurnDone { .. }) {
+                break;
+            }
+        }
+        let log = std::fs::read_to_string(dir.join("received.log")).unwrap();
+        let turn: Value = serde_json::from_str(log.lines().rfind(|l| l.contains("turn/start")).unwrap()).unwrap();
+        let input = &turn["params"]["input"];
+        assert_eq!(input[0]["type"], "localImage");
+        let path = input[0]["path"].as_str().unwrap();
+        assert!(path.ends_with(".png") && std::fs::read(path).unwrap() == vec![137, 80, 78, 71], "{path}");
+        assert_eq!(input[1], json!({ "type": "text", "text": "say hello", "text_elements": [] }));
+        assert!(session.reads_pictures());
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[cfg(unix)]
     #[test]

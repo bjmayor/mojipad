@@ -1644,10 +1644,13 @@ async fn ai_panel_forgets_an_agent_that_exited(cx: &mut TestAppContext) {
 #[cfg(unix)]
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 printf '%s\n' "$@" > args.txt
-echo '{"type":"system","subtype":"init","session_id":"s1","model":"claude-fake","slash_commands":["compact","review"]}'
+echo '{"type":"system","subtype":"init","session_id":"s1","model":"claude-fake","slash_commands":["compact","review"],"terminal_slash_commands":["doctor"]}'
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$line" in *'"type":"user"'*) printf '%s\n' "$line" >> messages.log ;; esac
   case "$line" in
+    *'"initialize"'*)
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"commands":[{"name":"compact","description":"Free up context","argumentHint":"<how>"},{"name":"context","description":"Show context usage","argumentHint":""},{"name":"model","description":"Set the model","argumentHint":"<model>"},{"name":"effort","description":"Set the effort","argumentHint":"<level>"},{"name":"doctor","description":"Check health","argumentHint":""},{"name":"review","description":"Review code","argumentHint":""}]}}}' ;;
     *'"list_models"'*)
       echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"models":[{"value":"sonnet","displayName":"Sonnet","description":"Efficient","supportedEffortLevels":["low","high"]},{"value":"haiku","displayName":"Haiku","description":"Fast"}]}}}' ;;
     *'"get_usage"'*)
@@ -1677,6 +1680,8 @@ while IFS= read -r line; do
       echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls","description":"List files"}}}' ;;
     *'ask me'*)
       echo '{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which color?","header":"Color","multiSelect":false,"options":[{"label":"Red","description":"warm"},{"label":"Blue","description":"cool"}]}]}}}' ;;
+    *'ask myself'*)
+      echo '{"type":"control_request","request_id":"q3","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which name?","header":"Name","multiSelect":false,"options":[{"label":"A","description":"","preview":"sample A"},{"label":"B","description":""}]}]}}}' ;;
     *'ask two'*)
       echo '{"type":"control_request","request_id":"q2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which size?","header":"Size","multiSelect":false,"options":[{"label":"S","description":""},{"label":"L","description":""}]},{"question":"Which extras?","header":"Extras","multiSelect":true,"options":[{"label":"Tax","description":""},{"label":"Gift","description":""},{"label":"Rush","description":""}]}]}}}' ;;
     *'make a plan'*)
@@ -2032,6 +2037,14 @@ async fn native_claude_chat_answers_questions_and_plans(cx: &mut TestAppContext)
     assert!(wait_for(cx, |_| responses().contains(r#""Which extras?":"Tax, Rush""#) && responses().contains(r#""Which size?":"S""#)), "{}", responses());
     assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).native_busy())));
 
+    // "Answer myself": the question is set aside, and the agent is told to wait for the box.
+    say(cx, "ask myself");
+    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "ask: AskUserQuestion None")), "{:?}", entries(cx));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_reply_in_chat_for_test(window, cx))).unwrap();
+    assert!(wait_for(cx, |_| responses().contains(r#""request_id":"q3""#) && responses().lines().any(|l| l.contains(r#""request_id":"q3""#) && l.contains(r#""behavior":"deny""#))), "{}", responses());
+    assert_eq!(entries(cx).iter().filter(|e| *e == "ask: AskUserQuestion Some(false)").count(), 1);
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).native_busy())));
+
     // A plan: approved, and the chat goes on in the mode chosen with it.
     say(cx, "make a plan");
     assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "ask: ExitPlanMode None")), "{:?}", entries(cx));
@@ -2047,6 +2060,107 @@ async fn native_claude_chat_answers_questions_and_plans(cx: &mut TestAppContext)
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_answer_for_test(false, window, cx))).unwrap();
     assert!(wait_for(cx, |_| responses().contains("keep refining the plan") || responses().contains("继续完善")), "{}", responses());
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// What typing in the box does: `/` lists the commands with what they do, `@` the
+/// project's files, commands with a screen in a terminal get a list here, and a
+/// pasted picture goes with the message.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn native_claude_chat_box_menus_commands_and_pictures(cx: &mut TestAppContext) {
+    let dir = scratch("native-claude-box");
+    let project = dir.join("shop");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(project.join("README.md"), "# shop\n").unwrap();
+    let (h, view, project) = open_native_project_in(cx, dir.clone(), project).await;
+    let entries = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).native_entries());
+    let value = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).native_input_value(cx));
+    let menu = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).native_menu(cx));
+    let messages = || std::fs::read_to_string(project.join("messages.log")).unwrap_or_default();
+    let key = |cx: &mut TestAppContext, k: &str| cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_menu_key_for_test(k, window, cx))).unwrap();
+    let draft = |cx: &mut TestAppContext, t: &str| cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft(t, window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("claude", window, cx))).unwrap();
+
+    // The commands come with what they do before anything is said; typing / lists them.
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_slash_names()).contains(&"context".to_string())));
+    draft(cx, "/co");
+    assert_eq!(menu(cx)[..2], ["/compact <how>", "/context"], "the ones that start with it come first");
+    assert!(key(cx, "down") && key(cx, "tab"), "the menu takes the arrow and Tab");
+    assert_eq!(value(cx), "/context ", "Tab took the row the arrow chose");
+    // A command typed out in full is sent, not completed again.
+    draft(cx, "/context");
+    assert!(!key(cx, "enter"));
+    draft(cx, "/mod");
+    assert!(key(cx, "enter"));
+    assert_eq!(value(cx), "/model ");
+    draft(cx, "plain words");
+    assert!(menu(cx).is_empty() && !key(cx, "down"), "no menu, so the keys are left alone");
+    draft(cx, "/co");
+    assert!(key(cx, "escape"));
+    assert!(menu(cx).is_empty(), "Esc closes it");
+
+    // Files after @: found by fuzzy match, taken with Tab, and they go with the message.
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_files()) == 2));
+    draft(cx, "explain @mai");
+    assert_eq!(menu(cx), ["src/main.rs"]);
+    assert!(key(cx, "tab"));
+    assert_eq!(value(cx), "explain @src/main.rs ");
+    // A file open in the editor is told to the agent before a message, but never before a command.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.open_path(project.join("README.md"), window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.focus_native_input_for_test(window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |_| messages().contains("@src/main.rs") && messages().contains("[The user has README.md open.]")), "{}", messages());
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).native_busy())));
+    draft(cx, "/context");
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |_| messages().lines().any(|l| l.contains(r#""text":"/context""#))), "{}", messages());
+
+    // /model, /effort and /resume have no screen here: a list opens in the chat.
+    draft(cx, "/model");
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert_eq!(entries(cx).last().unwrap(), "choose: Model false");
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_model_names()) == ["Sonnet", "Haiku"]));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_choose_for_test("haiku", window, cx))).unwrap();
+    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("settings.log")).is_ok_and(|l| l.contains(r#""model":"haiku""#))));
+    assert_eq!(entries(cx).last().unwrap(), "choose: Model true");
+    draft(cx, "/effort");
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert_eq!(entries(cx).last().unwrap(), "choose: Effort false");
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_choose_for_test("low", window, cx))).unwrap();
+    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("settings.log")).is_ok_and(|l| l.contains(r#""effortLevel":"low""#))));
+    // With a value it is the same as the list's choice.
+    draft(cx, "/model sonnet");
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("settings.log")).is_ok_and(|l| l.contains(r#""model":"sonnet""#))));
+
+    // A command that opens a screen in a terminal, and one that does not exist: said here, not sent.
+    let sent = messages().lines().count();
+    draft(cx, "/doctor");
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(entries(cx).last().unwrap().starts_with("note: /doctor"), "{:?}", entries(cx));
+    draft(cx, "/nonsense");
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(entries(cx).last().unwrap().starts_with("note: ") && entries(cx).last().unwrap().contains("nonsense"), "{:?}", entries(cx));
+    assert_eq!(messages().lines().count(), sent, "neither was sent");
+
+    // A picture pasted into the box goes with the next message.
+    const PNG: [u8; 68] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 96, 0, 0, 0, 6, 0, 2, 48, 129, 208, 47, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec())));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.focus_native_input_for_test(window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("secondary-v", cx)).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_pictures()) == 1), "pasted");
+    draft(cx, "what is this?");
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |_| messages().lines().any(|l| l.contains(r#""type":"image""#) && l.contains(r#""media_type":"image/png""#) && l.contains("what is this?"))), "{}", messages());
+    assert!(entries(cx).iter().any(|e| e == "pictures: 1"));
+    assert_eq!(cx.update(|cx| view.read(cx).native_pictures()), 0, "they were sent");
+
+    // /clear is New.
+    draft(cx, "/clear");
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| entries(cx).is_empty()), "{:?}", entries(cx));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// No `claude` to run: say so in the conversation instead of hanging.
