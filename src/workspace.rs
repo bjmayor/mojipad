@@ -630,6 +630,8 @@ impl Workspace {
         this.watch_themes(cx);
         this.restore_session(window, cx);
         crate::trace::mark("window: session restored");
+        // A project from last time is a project opened, as far as the AI panel goes.
+        this.ai_panel_on_project(window, cx);
         this.start_index(cx);
         this.novel_load(cx);
         for p in initial {

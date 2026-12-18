@@ -1523,6 +1523,27 @@ async fn ai_panel_opens_by_itself_in_a_project(cx: &mut TestAppContext) {
     });
 }
 
+/// The way most people get to a project is the app starting with it already
+/// open from last time, not choosing the folder: the panel opens then too.
+#[gpui_kit::test]
+async fn ai_panel_opens_when_the_last_project_comes_back(cx: &mut TestAppContext) {
+    let dir = scratch("ai-panel-relaunch");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"language_servers": false, "ai_panel_default_open": true, "ai_mode": "chat"}"#).unwrap();
+    let project = dir.join("shop");
+    std::fs::create_dir_all(&project).unwrap();
+    let (_h, view) = open(cx, &data, vec![project.clone()]).await;
+    cx.update(|cx| view.update(cx, |w, cx| w.persist_now(cx)));
+
+    // "Restart": a fresh workspace on the same data directory, nothing asked for.
+    let (_h, restored) = open(cx, &data, vec![]).await;
+    cx.update(|cx| {
+        assert_eq!(restored.read(cx).folder(), Some(mojipad_core::file::canonical(&project)));
+        assert!(restored.read(cx).ai_panel_open(), "the project came back with the AI panel");
+    });
+}
+
 /// Double-clicking a text file must not bring up an AI panel (or an agent):
 /// Mojipad stays a light editor.
 #[gpui_kit::test]
@@ -1687,6 +1708,7 @@ async fn native_claude_chat_converses_asks_and_obeys(cx: &mut TestAppContext) {
     assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).claude_model_names()) == ["Sonnet", "Haiku"]), "the models are listed");
     let args = std::fs::read_to_string(project.join("args.txt")).unwrap();
     assert!(args.contains("--continue") && args.contains("--permission-prompt-tool=stdio"), "{args}");
+    assert!(args.contains("--allow-dangerously-skip-permissions") && !args.lines().any(|l| l == "--dangerously-skip-permissions"), "Full Access is allowed, not on: {args}");
     assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).claude_limits()) == [("seven_day".to_string(), 98)]));
     assert_eq!(cx.update(|cx| view.read(cx).claude_warning()).as_deref(), Some("seven_day"), "98% of the weekly limit is a warning");
 
@@ -1711,6 +1733,18 @@ async fn native_claude_chat_converses_asks_and_obeys(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.claude_set_mode_for_test("acceptEdits", window, cx))).unwrap();
     assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("settings.log")).is_ok_and(|l| l.contains(r#""model":"haiku""#) && l.contains(r#""mode":"acceptEdits""#))));
     assert_eq!(cx.update(|cx| view.read(cx).claude_model_label()), "Haiku");
+
+    // Full Access is in the menu but asks first: choosing it changes nothing until confirmed.
+    use gpui_kit::component::WindowExt as _;
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.claude_choose_mode_for_test("bypassPermissions", window, cx))).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).claude_mode()), "acceptEdits");
+    assert!(cx.update_window(h, |_, window, cx| window.has_active_dialog(cx)).unwrap(), "the confirmation is showing");
+    cx.update_window(h, |_, window, cx| window.close_dialog(cx)).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).claude_mode()), "acceptEdits", "cancelled");
+    // Confirmed: Claude Code is told, with no restart.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.claude_set_mode_for_test("bypassPermissions", window, cx))).unwrap();
+    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("settings.log")).is_ok_and(|l| l.contains(r#""mode":"bypassPermissions""#))));
+    assert_eq!(cx.update(|cx| view.read(cx).claude_mode()), "bypassPermissions");
 
     // Stopping a turn that does not end by itself.
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.claude_draft("wait forever", window, cx))).unwrap();
@@ -1740,6 +1774,45 @@ async fn native_claude_chat_says_when_claude_code_cannot_start(cx: &mut TestAppC
     let (h, view) = open(cx, &dir.join("data"), vec![project]).await;
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("claude", window, cx))).unwrap();
     assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).claude_entries()).iter().any(|e| e.starts_with("error:"))), "{:?}", cx.update(|cx| view.read(cx).claude_entries()));
+}
+
+/// The app starting twice at once (a Dock click or `open` while the first
+/// start is still bringing the windows back) must not add windows: the second
+/// start just asks to show a window, and there is none yet only because the
+/// first is still opening its own.
+#[gpui_kit::test]
+async fn a_second_start_while_windows_come_back_adds_no_window(cx: &mut TestAppContext) {
+    use mojipad::windows;
+    let dir = scratch("windows-twice");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"ai_panel_default_open": false, "ai_native": false, "language_servers": false}"#).unwrap();
+    let a = dir.join("proj-a");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::write(a.join("x.txt"), "in a").unwrap();
+    let a = mojipad_core::file::canonical(&a);
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        mojipad::actions::init(cx);
+    });
+    let launch = cx.update(|cx| windows::launch(data.clone(), vec![a.clone()], cx));
+    launch.await;
+    cx.run_until_parked();
+    cx.update(windows::persist_all);
+    for w in cx.update(|cx| windows::workspaces(cx)) {
+        let h = cx.update(|cx| windows::window_of(&w, cx)).unwrap();
+        cx.update_window(h, |_, window, _| window.remove_window()).unwrap();
+    }
+    cx.run_until_parked();
+
+    // Start again; before its window is up, a second start asks to show a window.
+    let launch = cx.update(|cx| windows::launch(data.clone(), vec![], cx));
+    cx.update(|cx| windows::route(vec![], cx));
+    launch.await;
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| windows::count(cx)), 1, "one window came back, none was added");
+    let folders: Vec<Option<PathBuf>> = cx.update(|cx| windows::workspaces(cx).iter().map(|w| w.read(cx).folder()).collect());
+    assert_eq!(folders, vec![Some(a.clone())], "and it still has its project");
 }
 
 #[gpui_kit::test]

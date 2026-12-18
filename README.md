@@ -251,7 +251,9 @@ the reply, the thinking time, and each tool as a card (Bash input and output,
 a file's name and a preview of what is written, edits as red and green lines),
 asks before it changes anything (Allow / Deny), and continues the project's
 last conversation (its older messages are not shown). The toolbar switches the
-model and the permission mode (Ask, Accept edits, Plan), shows how much of the
+model and the permission mode (Ask, Accept edits, Plan, and Full Access, which
+asks you to confirm and then never asks again for that conversation; New
+returns to asking), shows how much of the
 5-hour and weekly limits you have used, and a banner appears when you are close
 to a limit. Type while it works and the message is sent when the turn ends; ⎋
 or Stop interrupts. Type `/` for Claude Code's own commands. **Terminal** in the

@@ -107,6 +107,13 @@ struct Windows {
     data_dir: PathBuf,
     entries: Vec<Entry>,
     clock: u64,
+    /// Slots whose window is being created: not in `entries` yet, but not free either.
+    opening: Vec<String>,
+    /// Start-up is still bringing the last run's windows back.
+    restoring: bool,
+    /// Files and folders that arrived meanwhile (a second launch, the Finder),
+    /// opened once the windows are back.
+    queued: Vec<Vec<PathBuf>>,
 }
 
 impl Global for Windows {}
@@ -242,7 +249,7 @@ pub fn touched(handle: AnyWindowHandle, cx: &mut App) {
 /// Start up: bring back the windows of the last run, then open `initial`.
 pub fn launch(data_dir: PathBuf, initial: Vec<PathBuf>, cx: &mut App) -> Task<()> {
     let saved = load_list(&data_dir);
-    cx.set_global(Windows { data_dir, entries: Vec::new(), clock: 0 });
+    cx.set_global(Windows { data_dir, entries: Vec::new(), clock: 0, opening: Vec::new(), restoring: true, queued: Vec::new() });
     cx.on_app_quit(|cx| {
         persist_all(cx);
         crate::ide::stop(cx);
@@ -256,11 +263,18 @@ pub fn launch(data_dir: PathBuf, initial: Vec<PathBuf>, cx: &mut App) -> Task<()
             task.await;
         }
         cx.update(|cx| {
+            let queued = reg(cx).map(|w| {
+                w.restoring = false;
+                std::mem::take(&mut w.queued)
+            });
             if count(cx) == 0 {
                 open_new(Vec::new(), cx).detach();
             }
             if !initial.is_empty() {
                 route(initial, cx);
+            }
+            for paths in queued.unwrap_or_default() {
+                route(paths, cx);
             }
         });
     })
@@ -268,7 +282,7 @@ pub fn launch(data_dir: PathBuf, initial: Vec<PathBuf>, cx: &mut App) -> Task<()
 
 fn next_slot(cx: &App) -> String {
     let w = cx.global::<Windows>();
-    let taken = |s: &str| w.entries.iter().any(|e| e.slot == s && e.view.upgrade().is_some());
+    let taken = |s: &str| w.opening.iter().any(|o| o == s) || w.entries.iter().any(|e| e.slot == s && e.view.upgrade().is_some());
     if !taken(FIRST_SLOT) {
         return FIRST_SLOT.into();
     }
@@ -297,6 +311,7 @@ fn cascade(cx: &mut App) -> Bounds<Pixels> {
 
 fn open_slot(slot: String, bounds: Option<Bounds<Pixels>>, paths: Vec<PathBuf>, cx: &mut App) -> Task<Option<Entity<Workspace>>> {
     let data_dir = cx.global::<Windows>().data_dir.clone();
+    cx.global_mut::<Windows>().opening.push(slot.clone());
     let mut bounds = bounds.unwrap_or_else(|| cascade(cx));
     // MOJIPAD_OFFSCREEN (with the `shots` feature): nobody sees the window.
     if cfg!(feature = "shots") && std::env::var_os("MOJIPAD_OFFSCREEN").is_some() {
@@ -317,9 +332,21 @@ fn open_slot(slot: String, bounds: Option<Bounds<Pixels>>, paths: Vec<PathBuf>, 
         view
     });
     cx.spawn(async move |cx| {
-        let (handle, view) = task.await.ok()?;
+        let opened = task.await.ok();
+        let (handle, view) = match opened {
+            Some(opened) => opened,
+            None => {
+                cx.update(|cx| {
+                    if let Some(w) = reg(cx) {
+                        w.opening.retain(|s| s != &slot);
+                    }
+                });
+                return None;
+            }
+        };
         cx.update(|cx| {
             let w = cx.global_mut::<Windows>();
+            w.opening.retain(|s| s != &slot);
             w.clock += 1;
             let t = w.clock;
             w.entries.push(Entry { slot, handle, view: view.downgrade(), active_at: t, bounds: Some(bounds) });
@@ -409,6 +436,12 @@ fn is_within(path: &Path, root: &Path) -> bool {
 /// gets its own window; a file goes to the window whose folder holds it,
 /// or the front window.
 pub fn route(paths: Vec<PathBuf>, cx: &mut App) {
+    // The windows of the last run are still opening: there is no window to
+    // show or to match yet, and adding one now would be a duplicate.
+    if let Some(w) = reg(cx).filter(|w| w.restoring) {
+        w.queued.push(paths);
+        return;
+    }
     let wins = workspaces(cx);
     let handle_of = |v: &Entity<Workspace>, cx: &App| {
         let id = v.entity_id();

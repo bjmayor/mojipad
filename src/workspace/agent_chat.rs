@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use futures::StreamExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _,
+    ActiveTheme as _, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Textarea, TextareaState},
@@ -53,11 +53,16 @@ pub(super) enum Entry {
 }
 
 /// The permission modes the chat offers, with what each is called.
-const MODES: [(&str, &str, &str); 3] = [
+const MODES: [(&str, &str, &str); 4] = [
     ("default", "询问", "Ask first"),
     ("acceptEdits", "自动接受修改", "Accept edits"),
     ("plan", "只做计划", "Plan only"),
+    (FULL_ACCESS, "完全访问", "Full Access"),
 ];
+
+/// Claude Code's mode that never asks. The session is started allowed to switch
+/// to it, so choosing it needs no restart; it is only ever entered after a confirmation.
+const FULL_ACCESS: &str = "bypassPermissions";
 
 /// A conversation with Claude Code in one project.
 pub(super) struct AgentChat {
@@ -234,6 +239,13 @@ impl Workspace {
         let program = self.settings.claude_command.clone().filter(|c| !c.trim().is_empty());
         let full_access = self.agent_full_access();
         let chat = self.claude_chat_mut(window, cx);
+        // Full Access lasts for the conversation it was confirmed in, unless the
+        // project is set to always use it.
+        if full_access {
+            chat.mode = FULL_ACCESS;
+        } else if fresh && chat.mode == FULL_ACCESS {
+            chat.mode = "default";
+        }
         if fresh {
             chat.session = None;
             chat.entries.clear();
@@ -255,10 +267,8 @@ impl Workspace {
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Event>();
         let start = cx.background_executor().spawn(async move {
             let program = program.map(PathBuf::from).or_else(|| mojipad_core::servers::which("claude")).ok_or_else(|| tr("没有找到 Claude Code。先安装它（claude 命令），再回到这里。", "Claude Code isn't installed. Install it (the claude command), then come back.").to_string())?;
-            let mut extra_args = Vec::new();
-            if full_access {
-                extra_args.push("--dangerously-skip-permissions".to_string());
-            }
+            // Lets the mode menu switch to Full Access without restarting; it is not on by itself.
+            let extra_args = vec!["--allow-dangerously-skip-permissions".to_string()];
             let opts = ClaudeOptions {
                 program,
                 cwd,
@@ -455,6 +465,35 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The mode menu: Full Access asks first, the others switch at once.
+    pub(super) fn claude_choose_mode(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if mode != FULL_ACCESS || self.claude_chat().is_some_and(|c| c.mode == FULL_ACCESS) {
+            self.claude_set_mode(mode, window, cx);
+            return;
+        }
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            dialog
+                .title(tr("这个对话使用 Full Access？", "Use Full Access in this conversation?"))
+                .child(v_flex().gap_2()
+                    .child(tr(
+                        "Claude Code 将不再询问，直接执行命令、读写或删除文件，也包括项目以外的文件。",
+                        "Claude Code will stop asking and run commands, read, modify and delete files, including outside this project.",
+                    ))
+                    .child(tr(
+                        "只对这个对话有效：点「新对话」或重启后恢复询问。请仅在可信的环境中使用。",
+                        "Only for this conversation: New or a restart goes back to asking. Use it only in a trusted environment.",
+                    )))
+                .footer(h_flex().w_full().gap_2().justify_end()
+                    .child(Button::new("claude-access-cancel").label(tr("取消", "Cancel")).on_click(|_, w, cx| w.close_dialog(cx)))
+                    .child(Button::new("claude-access-enable").danger().label(tr("开启", "Enable")).on_click(move |_, w, cx| {
+                        w.close_dialog(cx);
+                        view.update(cx, |this, cx| this.claude_set_mode(FULL_ACCESS, w, cx));
+                    })))
+        });
+    }
+
     pub(super) fn claude_set_mode(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let chat = self.claude_chat_mut(window, cx);
         chat.mode = mode;
@@ -581,9 +620,12 @@ impl Workspace {
         let mode_label = MODES.iter().find(|m| m.0 == chat.mode).map_or("", |m| tr(m.1, m.2));
         let mode_button = {
             let view = view.clone();
-            Button::new("claude-mode").ghost().xsmall().label(format!("{mode_label} ▾")).dropdown_menu(move |mut menu: PopupMenu, w, _| {
+            let full = chat.mode == FULL_ACCESS;
+            let button = Button::new("claude-mode").xsmall();
+            let button = if full { button.danger() } else { button.ghost() };
+            button.label(format!("{}{mode_label} ▾", if full { "⚠ " } else { "" })).dropdown_menu(move |mut menu: PopupMenu, w, _| {
                 for (value, zh, en) in MODES {
-                    menu = menu.item(PopupMenuItem::new(tr(zh, en)).on_click(w.listener_for(&view, move |this, _, window, cx| this.claude_set_mode(value, window, cx))));
+                    menu = menu.item(PopupMenuItem::new(tr(zh, en)).on_click(w.listener_for(&view, move |this, _, window, cx| this.claude_choose_mode(value, window, cx))));
                 }
                 menu
             })
@@ -867,6 +909,17 @@ impl Workspace {
         if let Some(m) = MODES.iter().find(|m| m.0 == mode) {
             self.claude_set_mode(m.0, window, cx);
         }
+    }
+
+    /// The mode menu's choice, as clicked (Full Access opens its confirmation).
+    pub fn claude_choose_mode_for_test(&mut self, mode: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(m) = MODES.iter().find(|m| m.0 == mode) {
+            self.claude_choose_mode(m.0, window, cx);
+        }
+    }
+
+    pub fn claude_mode(&self) -> String {
+        self.claude_chat().map(|c| c.mode.to_string()).unwrap_or_default()
     }
 
     pub fn claude_stop_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
