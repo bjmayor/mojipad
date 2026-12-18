@@ -1,3 +1,4 @@
+pub mod acp_host;
 pub mod agent_host;
 pub mod claude_history;
 pub mod codex_host;
