@@ -31,12 +31,50 @@ pub enum Event {
     Permission(Permission),
     /// A question that was waiting is no longer needed.
     PermissionCancelled(String),
+    /// The models it can run.
+    Models(Vec<ModelInfo>),
+    /// The account's plan and limits.
+    Usage(Usage),
+    /// Limits that just changed (after a turn, or when one is nearly used up).
+    Limits(Vec<Limit>),
     /// The turn is over. `error` is set when it ended badly.
     TurnDone { error: Option<String>, cost_usd: Option<f64>, session: Option<String> },
     /// Something went wrong outside a turn: the program could not start or died.
     Failed(String),
     /// The program exited.
     Exited,
+}
+
+/// A model an agent can run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelInfo {
+    /// What to pass to select it.
+    pub value: String,
+    pub name: String,
+    pub description: String,
+    /// The effort levels it supports, low to high; empty when it has none.
+    pub efforts: Vec<String>,
+}
+
+/// How much of a usage limit is spent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Limit {
+    /// `five_hour`, `seven_day`, `seven_day_opus` …
+    pub window: String,
+    /// 0 to 1 (1 and over: used up).
+    pub used: f64,
+    /// When it resets, in Unix seconds.
+    pub resets_at: Option<i64>,
+    /// `allowed`, `allowed_warning` or `rejected`, when the agent says.
+    pub status: Option<String>,
+}
+
+/// The account's plan and limits, and what this session has cost.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Usage {
+    pub plan: Option<String>,
+    pub limits: Vec<Limit>,
+    pub session_cost_usd: Option<f64>,
 }
 
 /// A tool call waiting for the user.
@@ -70,7 +108,11 @@ pub enum Decision {
 /// own conversation) are left out: the chat shows the tool call that started
 /// them.
 pub fn parse_claude_line(line: &str) -> Vec<Event> {
-    let Ok(v) = serde_json::from_str::<Value>(line) else { return Vec::new() };
+    serde_json::from_str::<Value>(line).map(|v| parse_claude_value(&v)).unwrap_or_default()
+}
+
+/// [`parse_claude_line`] for a line that is already JSON.
+pub fn parse_claude_value(v: &Value) -> Vec<Event> {
     let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
     let sub_agent = v.get("parent_tool_use_id").is_some_and(|p| !p.is_null());
     match kind {
@@ -117,8 +159,83 @@ pub fn parse_claude_line(line: &str) -> Vec<Event> {
             })]
         }
         "control_cancel_request" => vec![Event::PermissionCancelled(str_of(&v, "request_id"))],
+        "rate_limit_event" => {
+            let limits = limits_of_event(&v["rate_limit_info"]);
+            if limits.is_empty() { Vec::new() } else { vec![Event::Limits(limits)] }
+        }
         _ => Vec::new(),
     }
+}
+
+/// The limits in a `rate_limit_event`: one per window it lists, else the one it is about.
+fn limits_of_event(info: &Value) -> Vec<Limit> {
+    let one = |window: &str, v: &Value| {
+        v["utilization"].as_f64().map(|used| Limit { window: window.into(), used, resets_at: v["resetsAt"].as_i64(), status: v["status"].as_str().map(String::from) })
+    };
+    if let Some(windows) = info["unifiedWindows"].as_object() {
+        let limits: Vec<Limit> = windows.iter().filter_map(|(name, v)| one(name, v)).collect();
+        if !limits.is_empty() {
+            return limits;
+        }
+    }
+    one(info["rateLimitType"].as_str().unwrap_or("limit"), info).into_iter().collect()
+}
+
+/// What a control request of ours was for, to read its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Models,
+    Usage,
+}
+
+/// The events in Claude Code's answer to one of our control requests.
+pub fn parse_claude_answer(asked: Asked, v: &Value) -> Vec<Event> {
+    let body = &v["response"]["response"];
+    match asked {
+        Asked::Models => {
+            let models: Vec<ModelInfo> = body["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|m| ModelInfo {
+                    value: str_of(m, "value"),
+                    name: m["displayName"].as_str().or(m["value"].as_str()).unwrap_or("").into(),
+                    description: str_of(m, "description"),
+                    efforts: m["supportedEffortLevels"].as_array().map(|a| a.iter().filter_map(|e| e.as_str().map(String::from)).collect()).unwrap_or_default(),
+                })
+                .filter(|m| !m.value.is_empty())
+                .collect();
+            vec![Event::Models(models)]
+        }
+        Asked::Usage => {
+            // Here a limit is a percentage, and its reset time is a date.
+            let limits = body["rate_limits"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, l)| {
+                    l["utilization"].as_f64().map(|pct| Limit { window: name.clone(), used: pct / 100.0, resets_at: l["resets_at"].as_str().and_then(parse_utc), status: None })
+                })
+                .collect();
+            vec![Event::Usage(Usage { plan: body["subscription_type"].as_str().map(String::from), limits, session_cost_usd: body["session"]["total_cost_usd"].as_f64() })]
+        }
+    }
+}
+
+/// `2026-12-20T07:00:00.000Z` as Unix seconds.
+pub fn parse_utc(s: &str) -> Option<i64> {
+    let (date, time) = s.trim_end_matches('Z').split_once('T')?;
+    let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let mut t = time.split(['.', '+']).next()?.split(':').map(|p| p.parse::<i64>().ok());
+    let (h, min, sec) = (t.next()??, t.next()??, t.next()??);
+    // Days since 1970-01-01 (Howard Hinnant's civil-date algorithm).
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146_097 + doe - 719_468) * 86_400 + h * 3600 + min * 60 + sec)
 }
 
 fn str_of(v: &Value, key: &str) -> String {
@@ -160,6 +277,15 @@ pub fn claude_permission_reply(id: &str, decision: &Decision, asked: &Value) -> 
         Decision::Deny(message) => json!({ "behavior": "deny", "message": message }),
     };
     json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id, "response": response } }).to_string()
+}
+
+/// A control request with no more than a kind: `list_models`, `get_usage` …
+pub fn claude_control(request_id: &str, subtype: &str, extra: Value) -> String {
+    let mut request = json!({ "subtype": subtype });
+    if let (Some(o), Some(e)) = (request.as_object_mut(), extra.as_object()) {
+        o.extend(e.clone());
+    }
+    json!({ "type": "control_request", "request_id": request_id, "request": request }).to_string()
 }
 
 /// Ask Claude Code to stop what it is doing.
@@ -229,6 +355,8 @@ pub struct ClaudeSession {
     child: Arc<Mutex<Option<Child>>>,
     /// The input of each tool call that waits for an answer.
     asked: Arc<Mutex<HashMap<String, Value>>>,
+    /// Our control requests that wait for an answer, by id.
+    pending: Arc<Mutex<HashMap<String, Asked>>>,
     requests: AtomicU64,
 }
 
@@ -270,11 +398,20 @@ impl ClaudeSession {
                 }
             }
         })?;
-        let (reader_child, reader_asked) = (child.clone(), asked.clone());
+        let pending: Arc<Mutex<HashMap<String, Asked>>> = Arc::default();
+        let (reader_child, reader_asked, reader_pending) = (child.clone(), asked.clone(), pending.clone());
         std::thread::Builder::new().name("claude-events".into()).spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
-                for event in parse_claude_line(&line) {
+                let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+                let events = if value["type"] == "control_response" {
+                    let id = value["response"]["request_id"].as_str().unwrap_or("");
+                    let asked = reader_pending.lock().ok().and_then(|mut p| p.remove(id));
+                    asked.map(|a| parse_claude_answer(a, &value)).unwrap_or_default()
+                } else {
+                    parse_claude_value(&value)
+                };
+                for event in events {
                     if let Event::Permission(p) = &event
                         && let Ok(mut a) = reader_asked.lock()
                     {
@@ -291,7 +428,7 @@ impl ClaudeSession {
             }
             on_event(Event::Exited);
         })?;
-        Ok(ClaudeSession { stdin: Mutex::new(stdin), child, asked, requests: AtomicU64::new(0) })
+        Ok(ClaudeSession { stdin: Mutex::new(stdin), child, asked, pending, requests: AtomicU64::new(0) })
     }
 
     fn write_line(&self, line: &str) -> io::Result<()> {
@@ -312,10 +449,41 @@ impl ClaudeSession {
         self.write_line(&claude_permission_reply(id, decision, &asked))
     }
 
+    fn next_id(&self) -> String {
+        format!("mojipad-{}", self.requests.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
     /// Stop what it is doing; the turn ends with an error result.
     pub fn interrupt(&self) -> io::Result<()> {
-        let n = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
-        self.write_line(&claude_interrupt(&format!("mojipad-{n}")))
+        self.write_line(&claude_interrupt(&self.next_id()))
+    }
+
+    fn control(&self, subtype: &str, extra: Value, asked: Option<Asked>) -> io::Result<()> {
+        let id = self.next_id();
+        if let (Some(a), Ok(mut p)) = (asked, self.pending.lock()) {
+            p.insert(id.clone(), a);
+        }
+        self.write_line(&claude_control(&id, subtype, extra))
+    }
+
+    /// Ask for the models it can run: answered as [`Event::Models`].
+    pub fn request_models(&self) -> io::Result<()> {
+        self.control("list_models", json!({}), Some(Asked::Models))
+    }
+
+    /// Ask for the plan and limits: answered as [`Event::Usage`].
+    pub fn request_usage(&self) -> io::Result<()> {
+        self.control("get_usage", json!({}), Some(Asked::Usage))
+    }
+
+    /// Switch the model from the next message on (`None`: the default).
+    pub fn set_model(&self, model: Option<&str>) -> io::Result<()> {
+        self.control("set_model", json!({ "model": model }), None)
+    }
+
+    /// `default`, `acceptEdits`, `plan` or `bypassPermissions`.
+    pub fn set_permission_mode(&self, mode: &str) -> io::Result<()> {
+        self.control("set_permission_mode", json!({ "mode": mode }), None)
     }
 }
 
@@ -488,6 +656,14 @@ while IFS= read -r line; do
       echo '{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"fake-1","total_cost_usd":0.01}' ;;
     *'"interrupt"'*)
       echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"interrupted","session_id":"fake-1"}' ;;
+    *'"list_models"'*)
+      id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"models":[{"value":"sonnet","displayName":"Sonnet","description":"Efficient","supportedEffortLevels":["low","high"]}]}}}' ;;
+    *'"get_usage"'*)
+      id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"subscription_type":"pro","session":{"total_cost_usd":0.25},"rate_limits":{"five_hour":{"utilization":42,"resets_at":"1970-01-01T01:00:00Z"}}}}}' ;;
+    *'"set_model"'*|*'"set_permission_mode"'*)
+      printf '%s\n' "$line" >> settings.log ;;
     *'run ls'*)
       echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}' ;;
     *'wait forever'*) ;;
@@ -528,6 +704,23 @@ done
         let sent: Value = serde_json::from_str(std::fs::read_to_string(dir.join("answer.json")).unwrap().trim()).unwrap();
         assert_eq!(sent["response"]["request_id"], "r1");
         assert_eq!(sent["response"]["response"], json!({ "behavior": "allow", "updatedInput": { "command": "ls" } }));
+
+        // Models, limits and the settings we can change.
+        session.request_models().unwrap();
+        assert_eq!(next(&rx), Event::Models(vec![ModelInfo { value: "sonnet".into(), name: "Sonnet".into(), description: "Efficient".into(), efforts: vec!["low".into(), "high".into()] }]));
+        session.request_usage().unwrap();
+        assert_eq!(
+            next(&rx),
+            Event::Usage(Usage { plan: Some("pro".into()), limits: vec![Limit { window: "five_hour".into(), used: 0.42, resets_at: Some(3600), status: None }], session_cost_usd: Some(0.25) })
+        );
+        session.set_model(Some("haiku")).unwrap();
+        session.set_permission_mode("acceptEdits").unwrap();
+        session.send("hi again").unwrap();
+        assert_eq!(next(&rx), Event::Text("hello".into()), "the program is still talking after the settings");
+        assert!(matches!(next(&rx), Event::TurnDone { error: None, .. }));
+        let log = std::fs::read_to_string(dir.join("settings.log")).unwrap();
+        assert!(log.contains(r#""subtype":"set_model""#) && log.contains(r#""model":"haiku""#), "{log}");
+        assert!(log.contains(r#""subtype":"set_permission_mode""#) && log.contains(r#""mode":"acceptEdits""#), "{log}");
 
         // Stopping a turn that does not end by itself.
         session.send("wait forever").unwrap();
@@ -619,6 +812,66 @@ done
         assert!(!dir.join("refused-dir").exists(), "a refused command did not run");
         drop(session);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn a_rate_limit_event_gives_each_window_as_a_fraction() {
+        let one_window = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1797750000,"rateLimitType":"seven_day","utilization":0.98,"surpassedThreshold":0.75,"unifiedWindows":{"seven_day":{"utilization":0.98,"resetsAt":1797750000,"status":"allowed_warning"}}}}"#;
+        assert_eq!(one(one_window), Event::Limits(vec![Limit { window: "seven_day".into(), used: 0.98, resets_at: Some(1_797_750_000), status: Some("allowed_warning".into()) }]));
+        // Without a list of windows, the one the event is about.
+        let plain = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","utilization":0.4,"resetsAt":5}}"#;
+        assert_eq!(one(plain), Event::Limits(vec![Limit { window: "five_hour".into(), used: 0.4, resets_at: Some(5), status: Some("allowed".into()) }]));
+        // Nothing to show when it carries no number.
+        assert!(parse_claude_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#).is_empty());
+    }
+
+    #[test]
+    fn the_models_it_lists_keep_their_names_and_efforts() {
+        let answer: Value = serde_json::from_str(r#"{"type":"control_response","response":{"subtype":"success","request_id":"x","response":{"models":[
+            {"value":"default","displayName":"Default (recommended)","description":"Opus · everyday","supportedEffortLevels":["low","high","max"]},
+            {"value":"haiku","description":"Fast"},
+            {"displayName":"no value"}]}}}"#).unwrap();
+        assert_eq!(
+            parse_claude_answer(Asked::Models, &answer),
+            vec![Event::Models(vec![
+                ModelInfo { value: "default".into(), name: "Default (recommended)".into(), description: "Opus · everyday".into(), efforts: vec!["low".into(), "high".into(), "max".into()] },
+                ModelInfo { value: "haiku".into(), name: "haiku".into(), description: "Fast".into(), efforts: vec![] },
+            ])]
+        );
+    }
+
+    #[test]
+    fn usage_comes_in_percent_and_dates_and_is_kept_as_fractions_and_seconds() {
+        let answer: Value = serde_json::from_str(r#"{"type":"control_response","response":{"subtype":"success","request_id":"y","response":{
+            "session":{"total_cost_usd":0.5},"subscription_type":"max","rate_limits_available":true,
+            "rate_limits":{"seven_day":{"utilization":98,"resets_at":"2026-12-20T07:00:00.000Z"},"five_hour":{"utilization":null,"resets_at":null}}}}}"#).unwrap();
+        let Event::Usage(u) = parse_claude_answer(Asked::Usage, &answer).remove(0) else { panic!("usage") };
+        assert_eq!(u.plan.as_deref(), Some("max"));
+        assert_eq!(u.session_cost_usd, Some(0.5));
+        // A window with no number is left out; the date is 2026-12-20 07:00 UTC.
+        assert_eq!(u.limits, vec![Limit { window: "seven_day".into(), used: 0.98, resets_at: Some(1_797_750_000), status: None }]);
+        // Before any request was made the limits are null.
+        let early: Value = serde_json::from_str(r#"{"response":{"response":{"subscription_type":"max","rate_limits":null}}}"#).unwrap();
+        let Event::Usage(u) = parse_claude_answer(Asked::Usage, &early).remove(0) else { panic!("usage") };
+        assert!(u.limits.is_empty() && u.plan.as_deref() == Some("max"));
+    }
+
+    #[test]
+    fn dates_become_unix_seconds() {
+        assert_eq!(parse_utc("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_utc("2026-12-20T07:00:00.000Z"), Some(1_797_750_000));
+        assert_eq!(parse_utc("2024-02-29T12:30:15Z"), Some(1_709_209_815));
+        assert_eq!(parse_utc("not a date"), None);
+        assert_eq!(parse_utc("2026-13"), None);
+    }
+
+    #[test]
+    fn the_control_requests_have_the_shapes_claude_code_expects() {
+        let m: Value = serde_json::from_str(&claude_control("a", "set_model", json!({ "model": "haiku" }))).unwrap();
+        assert_eq!(m, json!({ "type": "control_request", "request_id": "a", "request": { "subtype": "set_model", "model": "haiku" } }));
+        let none: Value = serde_json::from_str(&claude_control("b", "list_models", json!({}))).unwrap();
+        assert_eq!(none["request"], json!({ "subtype": "list_models" }));
     }
 
     #[test]
