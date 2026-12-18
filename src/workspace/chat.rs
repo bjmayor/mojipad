@@ -611,6 +611,9 @@ impl Workspace {
         if !self.chat.open {
             return None;
         }
+        if self.native_kind() == Some(super::agent_chat::Kind::DeepSeek) {
+            return Some(self.render_native_chat(cx));
+        }
         if let Some(agent) = self.ai_mode().agent() {
             return Some(self.render_ai_agent(agent, cx));
         }

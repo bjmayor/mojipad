@@ -271,7 +271,15 @@ make that the default; `"claude_command"` names a `claude` that is not on your
 PATH). **Codex is the same chat**: it runs `codex app-server`, so you get its replies, commands
 with their output, file changes as diffs, Allow / Deny before it acts, its models and reasoning
 effort, its weekly limit, and its own history list (`"codex_command"` names a `codex` that is
-not on your PATH). Its permission modes are Ask first, Read only and Full Access. Each project keeps its
+not on your PATH). Its permission modes are Ask first, Read only and Full Access.
+**DeepSeek** is the third agent in the switch: it runs DeepSeek Harness (`dsh --profile acp`, installed with
+the DeepSeek Harness app; `"deepseek_command"` names a `dsh` elsewhere) through the Agent Client Protocol,
+with the same chat. Its replies, commands, file changes as diffs, Allow / Deny, models and reasoning effort
+work as above; it reports how full its context is instead of a limit. Full Access restarts it on the same
+conversation. Pictures go with the message only when Harness says its model reads them (it decides from the
+model in its own settings, so a text-only default such as a local Ollama model turns them off). Harness's
+modes (Standard, Chat, PTC, Minimal, Creative) are chosen by its own app and cannot be chosen over this
+protocol yet. DeepSeek has no terminal version, and Harness keeps no titles or history for the list. Each project keeps its
 own sessions, and switching never ends one. New starts a fresh conversation.
 The panel remembers your last choice; the first time it picks the first agent
 it finds installed. To stop it opening by itself, set

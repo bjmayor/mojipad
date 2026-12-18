@@ -2163,6 +2163,176 @@ async fn native_claude_chat_box_menus_commands_and_pictures(cx: &mut TestAppCont
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A DeepSeek Harness `--profile acp` that answers like the real one (canned replies;
+/// it records what it is sent in `log.txt` and its permission mode in `mode.txt`).
+#[cfg(unix)]
+const FAKE_ACP: &str = r#"printf '%s' "${DSH_PERMISSION_MODE:-}" > mode.txt
+printf '%s\n' "$@" > args.txt
+printf '\377\376 not text\nWarning: noise on stdout\n\n'
+OPTIONS='[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m1","options":[{"group":"Group","name":"Group","options":[{"value":"m1","name":"Model One"},{"value":"m2","name":"Model Two","description":"Bigger"}]}]},{"id":"reasoning_effort","name":"Effort","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]'
+ONLY_M2='[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m2","options":[{"value":"m2","name":"Model Two"}]},{"id":"reasoning_effort","name":"Effort","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]'
+LOW='[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m2","options":[{"value":"m2","name":"Model Two"}]},{"id":"reasoning_effort","name":"Effort","category":"thought_level","type":"select","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]'
+SESSIONS='{"sessions":[]}'
+SID=s-1
+pid=0
+tool=none
+upd() { printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'"$SID"'","update":'"$1"'}}'; }
+finish() { printf '%s\n' '{"jsonrpc":"2.0","id":'"$1"',"result":{"stopReason":"'"$2"'"}}'; }
+ask() { printf '%s\n' '{"jsonrpc":"2.0","id":100,"method":"session/request_permission","params":{"sessionId":"'"$SID"'","toolCall":'"$1"',"options":[{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"yes","name":"Yes","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]}}'; }
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> log.txt
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"result":{"outcome"'*)
+      printf '%s\n' "$line" >> answers.log
+      case "$line" in
+        *'"optionId":"yes"'*)
+          upd '{"sessionUpdate":"tool_call_update","toolCallId":"'"$tool"'","status":"completed","content":[{"type":"content","content":{"type":"text","text":"files"}}]}'
+          finish "$pid" end_turn ;;
+        *'"optionId":"no"'*)
+          upd '{"sessionUpdate":"tool_call_update","toolCallId":"'"$tool"'","status":"failed","content":[{"type":"content","content":{"type":"text","text":"rejected"}}]}'
+          finish "$pid" end_turn ;;
+      esac ;;
+    *'"method":"session/cancel"'*)
+      if [ "$tool" != none ]; then
+        upd '{"sessionUpdate":"tool_call_update","toolCallId":"'"$tool"'","status":"failed","content":[{"type":"content","content":{"type":"text","text":"Error: tool call aborted"}}]}'
+      fi
+      finish "$pid" cancelled ;;
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":1,"agentInfo":{"name":"fake-acp"},"agentCapabilities":{"promptCapabilities":{"image":true},"sessionCapabilities":{"list":{},"resume":{}}},"authMethods":[]}}' ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"s-1","configOptions":'"$OPTIONS"'}}'
+      upd '{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Shrink","input":{"hint":"<how>"}}]}' ;;
+    *'"method":"session/resume"'*|*'"method":"session/load"'*)
+      SID=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if [ "$SID" = gone ]; then
+        printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32602,"message":"Invalid params: session is not resumable: gone"}}'
+      else
+        case "$line" in
+          *'"method":"session/load"'*)
+            upd '{"sessionUpdate":"user_message_chunk","messageId":"u1","content":{"type":"text","text":"Earlier question"}}'
+            upd '{"sessionUpdate":"agent_thought_chunk","messageId":"a1","content":{"type":"text","text":"hm"}}'
+            upd '{"sessionUpdate":"tool_call","toolCallId":"p1","title":"bash","kind":"other","rawInput":{"command":"echo hi"}}'
+            upd '{"sessionUpdate":"tool_call_update","toolCallId":"p1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"hi"}}]}'
+            upd '{"sessionUpdate":"agent_message_chunk","messageId":"a2","content":{"type":"text","text":"Earlier "}}'
+            upd '{"sessionUpdate":"agent_message_chunk","messageId":"a2","content":{"type":"text","text":"answer"}}'
+            printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"configOptions":'"$OPTIONS"'}}' ;;
+          *) printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"configOptions":'"$OPTIONS"'}}' ;;
+        esac
+      fi ;;
+    *'"method":"session/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":'"$SESSIONS"'}' ;;
+    *'"method":"session/set_config_option"'*)
+      case "$line" in
+        *'"configId":"reasoning_effort"'*'"value":"low"'*) answer="$LOW" ;;
+        *) answer="$ONLY_M2" ;;
+      esac
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"configOptions":'"$answer"'}}' ;;
+    *'"method":"session/prompt"'*)
+      pid=$id
+      case "$line" in
+        *'say hello'*)
+          upd '{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hmm"}}'
+          upd '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hel"}}'
+          upd '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"lo"}}'
+          upd '{"sessionUpdate":"usage_update","used":250,"size":1000}'
+          finish "$id" end_turn ;;
+        *'run ls'*)
+          tool=t1
+          upd '{"sessionUpdate":"tool_call","toolCallId":"t1","title":"ls","kind":"execute","status":"pending","rawInput":{"command":"ls"}}'
+          ask '{"toolCallId":"t1"}' ;;
+        *'run rm'*)
+          tool=t2
+          upd '{"sessionUpdate":"tool_call","toolCallId":"t2","title":"rm","kind":"execute","status":"pending","rawInput":{"command":"rm -rf build"}}'
+          ask '{"toolCallId":"t2"}' ;;
+        *'edit it'*)
+          upd '{"sessionUpdate":"tool_call","toolCallId":"e1","title":"Edit a.txt","kind":"edit","status":"pending","content":[{"type":"diff","path":"/p/a.txt","oldText":"one\ntwo\nthree\n","newText":"one\n2\nthree\n"}]}'
+          upd '{"sessionUpdate":"tool_call_update","toolCallId":"e1","status":"completed"}'
+          finish "$id" end_turn ;;
+        *'ask edit'*)
+          tool=e2
+          ask '{"toolCallId":"e2","title":"Write b.txt","kind":"edit","content":[{"type":"diff","path":"/p/b.txt","oldText":null,"newText":"new\n"}]}' ;;
+        *'ask forever'*)
+          tool=t3
+          upd '{"sessionUpdate":"tool_call","toolCallId":"t3","title":"ls","kind":"execute","status":"pending","rawInput":{"command":"ls"}}'
+          ask '{"toolCallId":"t3"}' ;;
+        *'wait forever'*) ;;
+        *'refuse'*) finish "$id" refusal ;;
+        *'fail'*)
+          printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32603,"message":"Internal error: no API key"}}' ;;
+        *) finish "$id" end_turn ;;
+      esac ;;
+  esac
+done
+"#;
+
+/// DeepSeek Harness in the panel through the same chat: replies, a command that asks,
+/// the context filling up, a picture, and Full Access as a way of starting it.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn native_deepseek_chat_converses_asks_and_restarts_for_full_access(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    cx.executor().allow_parking();
+    let dir = scratch("native-deepseek");
+    let project = dir.join("shop");
+    std::fs::create_dir_all(&project).unwrap();
+    let dsh = dir.join("fake-dsh");
+    std::fs::write(&dsh, format!("#!/bin/sh\n{FAKE_ACP}")).unwrap();
+    std::fs::set_permissions(&dsh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(dir.join("data/settings.json"), format!(r#"{{"language_servers": false, "ai_panel_default_open": false, "deepseek_command": "{}"}}"#, dsh.display())).unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![project.clone()]).await;
+    let entries = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).native_entries());
+    let idle = |cx: &mut TestAppContext| !cx.update(|cx| view.read(cx).native_busy());
+    let say = |cx: &mut TestAppContext, text: &str| {
+        cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_draft(text, window, cx))).unwrap();
+        cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    };
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("deepseek", window, cx))).unwrap();
+
+    // It starts in the project, in `--profile acp`; its models and the effort levels come in.
+    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("args.txt")).is_ok_and(|a| a.contains("--profile") && a.contains("acp"))));
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).native_model_names()).is_empty()), "the models are listed");
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).native_efforts()).is_empty()));
+    assert_eq!(cx.update(|cx| view.read(cx).native_mode()), "default");
+
+    // An ordinary turn; the context filling up is the one "limit" it has.
+    say(cx, "say hello");
+    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "agent: hello") && idle(cx)), "{:?}", entries(cx));
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_limits()) == [("context".to_string(), 25)]));
+
+    // A command that asks.
+    say(cx, "run ls");
+    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "ask: Bash None")), "{:?}", entries(cx));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_answer_for_test(true, window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| entries(cx).contains(&"tool: Bash Done".to_string()) && idle(cx)), "{:?}", entries(cx));
+
+    // A picture goes with the message, as an image block, when the agent says it reads them.
+    const PNG: [u8; 68] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 96, 0, 0, 0, 6, 0, 2, 48, 129, 208, 47, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec())));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.focus_native_input_for_test(window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("secondary-v", cx)).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).native_pictures()) == 1), "pasted");
+    say(cx, "what is this?");
+    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("log.txt")).is_ok_and(|l| l.contains(r#""type":"image""#) && l.contains("what is this?"))));
+    assert!(wait_for(cx, |cx| idle(cx)));
+
+    // Full Access is a way of starting dsh: it asks first, then starts it again on the same
+    // conversation, with what was said left on screen.
+    use gpui_kit::component::WindowExt as _;
+    let before = entries(cx);
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_choose_mode_for_test("full-access", window, cx))).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).native_mode()), "default");
+    assert!(cx.update_window(h, |_, window, cx| window.has_active_dialog(cx)).unwrap());
+    cx.update_window(h, |_, window, cx| window.close_dialog(cx)).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.native_set_mode_for_test("full-access", window, cx))).unwrap();
+    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("mode.txt")).is_ok_and(|m| m == "danger-full-access")), "started with it");
+    assert_eq!(entries(cx), before, "the conversation on screen stays");
+    assert_eq!(cx.update(|cx| view.read(cx).native_mode()), "full-access");
+    // The terminal is not offered for it: there is none.
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// No `claude` to run: say so in the conversation instead of hanging.
 #[cfg(unix)]
 #[gpui_kit::test]

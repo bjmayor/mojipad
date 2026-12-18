@@ -30,19 +30,21 @@ pub(super) struct HostedAgent {
 pub(super) enum AiMode {
     Claude,
     Codex,
+    DeepSeek,
     /// Mojipad's own chat.
     Chat,
 }
 
 impl AiMode {
     /// The order of the header's switch.
-    pub(super) const ALL: [AiMode; 3] = [AiMode::Claude, AiMode::Codex, AiMode::Chat];
+    pub(super) const ALL: [AiMode; 4] = [AiMode::Claude, AiMode::Codex, AiMode::DeepSeek, AiMode::Chat];
 
     /// The name kept in `settings.json`.
     pub(super) fn id(self) -> &'static str {
         match self {
             AiMode::Claude => "claude",
             AiMode::Codex => "codex",
+            AiMode::DeepSeek => "deepseek",
             AiMode::Chat => "chat",
         }
     }
@@ -56,7 +58,8 @@ impl AiMode {
         match self {
             AiMode::Claude => Some(Agent::Claude),
             AiMode::Codex => Some(Agent::Codex),
-            AiMode::Chat => None,
+            // No terminal version: DeepSeek Harness is only drawn as a chat here.
+            AiMode::DeepSeek | AiMode::Chat => None,
         }
     }
 }
@@ -78,6 +81,7 @@ impl AiMode {
         match self {
             AiMode::Claude => "Claude Code",
             AiMode::Codex => "Codex",
+            AiMode::DeepSeek => "DeepSeek",
             AiMode::Chat => "Mojipad AI",
         }
     }
@@ -95,6 +99,7 @@ impl Workspace {
         match self.ai_mode() {
             AiMode::Claude if self.settings.ai_native => Some(Kind::Claude),
             AiMode::Codex if self.settings.ai_native => Some(Kind::Codex),
+            AiMode::DeepSeek => Some(Kind::DeepSeek),
             _ => None,
         }
     }
@@ -130,6 +135,8 @@ impl Workspace {
         self.chat.open = true;
         if let Some(agent) = mode.agent() {
             self.ensure_ai_agent(agent, false, window, cx);
+        } else if mode == AiMode::DeepSeek {
+            self.ensure_native(false, window, cx);
         }
         cx.notify();
     }

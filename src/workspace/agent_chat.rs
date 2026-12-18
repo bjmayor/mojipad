@@ -28,6 +28,7 @@ use mojipad_core::agent_host::{self, AgentSession, ClaudeOptions, ClaudeSession,
 use mojipad_core::ai::image::{self as picture, Picture};
 use mojipad_core::fuzzy;
 use mojipad_core::claude_history;
+use mojipad_core::acp_host::{self, AcpSession};
 use mojipad_core::codex_host::{CodexOptions, CodexSession};
 use serde_json::Value;
 
@@ -81,6 +82,9 @@ const CLAUDE_MODES: [Mode; 4] = [
     (FULL_ACCESS, "完全访问", "Full Access"),
 ];
 
+/// DeepSeek Harness asks when a command needs more than the project folder; it has no other modes here.
+const DEEPSEEK_MODES: [Mode; 2] = [("default", "按需询问", "Ask when needed"), (FULL_ACCESS, "完全访问", "Full Access")];
+
 const CODEX_MODES: [Mode; 3] = [("default", "询问", "Ask first"), ("read-only", "只读", "Read only"), (FULL_ACCESS, "完全访问", "Full Access")];
 
 /// The mode that never asks, the same id for every agent. The session is
@@ -111,7 +115,7 @@ impl Kind {
         match self {
             Kind::Claude => &CLAUDE_MODES,
             Kind::Codex => &CODEX_MODES,
-            Kind::DeepSeek => &[],
+            Kind::DeepSeek => &DEEPSEEK_MODES,
         }
     }
 }
@@ -403,6 +407,35 @@ fn start_codex(launch: Launch, start: Start, events: futures::channel::mpsc::Unb
     Ok((Box::new(session), current))
 }
 
+/// Start DeepSeek Harness (`dsh --profile acp`). It cannot change how much it may do
+/// in a running session, so Full Access is a way of starting it.
+fn start_deepseek(launch: Launch, start: Start, events: futures::channel::mpsc::UnboundedSender<Event>) -> Result<(Box<dyn AgentSession>, Option<String>), String> {
+    let mut opts = acp_host::dsh_options(&launch.cwd);
+    match launch.program {
+        Some(program) => opts.program = PathBuf::from(program),
+        None if acp_host::dsh_program().is_none() => {
+            return Err(tr("没有找到 DeepSeek Harness（dsh 命令）。先安装它（deepseek.com/harness），再回到这里。", "DeepSeek Harness (the dsh command) isn't installed. Install it (deepseek.com/harness), then come back.").to_string());
+        }
+        None => {}
+    }
+    let current = match &start {
+        Start::Conversation(id) => Some(id.clone()),
+        _ => None,
+    };
+    opts.resume = match start {
+        Start::Fresh => Resume::Fresh,
+        Start::Last => Resume::Continue,
+        Start::Conversation(id) => Resume::Session(id),
+    };
+    opts.model = launch.model;
+    opts.effort = launch.effort;
+    if launch.mode == FULL_ACCESS {
+        opts = acp_host::dsh_full_access(opts);
+    }
+    let session = AcpSession::start(&opts, move |e| drop(events.unbounded_send(e))).map_err(|e| format!("{}{e}", tr("无法启动 DeepSeek Harness：", "Can't start DeepSeek Harness: ")))?;
+    Ok((Box::new(session), current))
+}
+
 /// "3 小时前".
 fn ago(unix: i64) -> String {
     let secs = (now_secs() - unix).max(0);
@@ -438,6 +471,7 @@ fn window_name(window: &str) -> String {
         "seven_day" => tr("每周", "weekly").into(),
         "seven_day_opus" => tr("每周 Opus", "weekly Opus").into(),
         "seven_day_sonnet" => tr("每周 Sonnet", "weekly Sonnet").into(),
+        "context" => tr("上下文", "context").into(),
         other => other.replace('_', " "),
     }
 }
@@ -541,6 +575,7 @@ impl Workspace {
         let cwd = self.default_root().or_else(dirs::home_dir).unwrap_or_default();
         let program = match self.native_kind() {
             Some(Kind::Codex) => self.settings.codex_command.clone(),
+            Some(Kind::DeepSeek) => self.settings.deepseek_command.clone(),
             _ => self.settings.claude_command.clone(),
         }
         .filter(|c| !c.trim().is_empty());
@@ -581,7 +616,7 @@ impl Workspace {
             match kind {
                 Kind::Claude => start_claude(Launch { program, cwd, config, mode, model, effort }, start, tx),
                 Kind::Codex => start_codex(Launch { program, cwd, config, mode, model, effort }, start, tx),
-                other => Err(format!("{} {}", other.name(), tr("还不能在这里使用。", "is not available here yet."))),
+                Kind::DeepSeek => start_deepseek(Launch { program, cwd, config, mode, model, effort }, start, tx),
             }
         });
         let pump_root = root.clone();
@@ -732,9 +767,12 @@ impl Workspace {
                 chat.busy = false;
                 let stopped = std::mem::take(&mut chat.stopping);
                 match error {
-                    Some(_) if stopped => chat.entries.push(Entry::Note(tr("已停止。", "Stopped.").into())),
-                    Some(e) => chat.entries.push(Entry::Error(e)),
+                    Some(_) => {}
+                    None if stopped => chat.entries.push(Entry::Note(tr("已停止。", "Stopped.").into())),
                     None => {}
+                }
+                if let Some(e) = error {
+                    chat.entries.push(if stopped { Entry::Note(tr("已停止。", "Stopped.").into()) } else { Entry::Error(e) });
                 }
                 // The limits are known only once a request was made; a new
                 // conversation joins the history list.
@@ -1108,6 +1146,17 @@ impl Workspace {
     pub(super) fn native_set_mode(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let chat = self.native_chat_mut(window, cx);
         chat.mode = mode;
+        // DeepSeek Harness takes it only when it starts: start it again on the same
+        // conversation, with what is on screen left as it is.
+        if chat.kind == Kind::DeepSeek && chat.session.is_some() {
+            let again = chat.current.clone().map_or(Start::Fresh, Start::Conversation);
+            chat.session = None;
+            chat._pump = None;
+            chat.starting = false;
+            chat.busy = false;
+            self.start_native(again, false, window, cx);
+            return;
+        }
         if let Some(s) = &chat.session {
             let _ = s.set_mode(mode);
         }
@@ -1130,14 +1179,14 @@ impl Workspace {
             .border_color(theme.border)
             .child(div().flex_1().child(self.render_ai_switch(cx)))
             .children(self.render_history_menu(cx))
-            .child(
+            .children((self.native_kind() != Some(Kind::DeepSeek)).then(|| {
                 Button::new("claude-terminal")
                     .ghost()
                     .xsmall()
                     .label(tr("终端", "Terminal"))
                     .tooltip(format!("{} {}", tr("改用终端里的", "Use in a terminal:"), self.native_kind().map_or("", Kind::name)))
-                    .on_click(cx.listener(|this, _, window, cx| this.set_ai_native(false, window, cx))),
-            )
+                    .on_click(cx.listener(|this, _, window, cx| this.set_ai_native(false, window, cx)))
+            }))
             .child(
                 Button::new("claude-new")
                     .ghost()
@@ -1180,8 +1229,13 @@ impl Workspace {
 
         // The usage banner: a limit nearly used up.
         let banner = chat.warning().filter(|_| !chat.banner_closed).map(|l| {
-            let mut text = format!("{} {}% {}", tr("已用", "You've used"), (l.used * 100.0).round() as i64, window_name(&l.window));
-            text.push_str(tr("额度", " limit"));
+            let pct = (l.used * 100.0).round() as i64;
+            // The context window fills up and is started over; the others are limits that reset.
+            let mut text = if l.window == "context" {
+                format!("{} {pct}% · {}", tr("上下文已用", "Context used"), tr("快满了时，输入 /compact 压缩，或点「新对话」", "when it is nearly full, /compact it or start a new conversation"))
+            } else {
+                format!("{} {pct}% {}{}", tr("已用", "You've used"), window_name(&l.window), tr("额度", " limit"))
+            };
             if let Some(at) = l.resets_at {
                 text.push_str(&format!(" · {} {}", reset_in(at), tr("后重置", "until it resets")));
             }
@@ -1349,7 +1403,13 @@ impl Workspace {
             .conversations
             .iter()
             .map(|c| {
-                let title: String = if c.title.chars().count() > 34 { c.title.chars().take(34).collect::<String>() + "…" } else { c.title.clone() };
+                let title: String = if c.title.trim().is_empty() {
+                    tr("（还没有内容）", "(nothing in it yet)").to_string()
+                } else if c.title.chars().count() > 34 {
+                    c.title.chars().take(34).collect::<String>() + "…"
+                } else {
+                    c.title.clone()
+                };
                 let mark = if chat.current.as_deref() == Some(c.id.as_str()) { "✓ " } else { "" };
                 (c.id.clone(), format!("{mark}{title}  ·  {}", c.updated.map(ago).unwrap_or_default()))
             })
