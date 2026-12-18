@@ -197,7 +197,7 @@ impl Workspace {
     }
 
     /// The open file and the selection, for the model.
-    fn chat_context(&self, cx: &App) -> String {
+    pub(super) fn chat_context(&self, cx: &App) -> String {
         let Some(d) = self.docs.get(self.active).filter(|d| d.panel.is_none() && d.compare.is_none()) else { return String::new() };
         let Some(path) = d.path.as_ref() else { return String::new() };
         let rel = self.sidebar.root.as_ref().and_then(|r| path.strip_prefix(r).ok()).unwrap_or(path).display().to_string();
@@ -216,7 +216,22 @@ impl Workspace {
     /// Enter in the chat box sends (⇧Enter: a new line).
     pub(super) fn chat_intercept(&mut self, ev: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let k = &ev.keystroke;
-        if !self.chat.open || k.key != "enter" || k.modifiers.shift || k.modifiers.alt || !self.chat.input.focus_handle(cx).is_focused(window) {
+        // Esc stops a running Claude Code turn, as it does in its own terminal.
+        if self.chat.open && k.key == "escape" && self.claude_busy() && self.claude_input_focused(window, cx) {
+            cx.stop_propagation();
+            self.claude_stop(window, cx);
+            return true;
+        }
+        if !self.chat.open || k.key != "enter" || k.modifiers.shift || k.modifiers.alt {
+            return false;
+        }
+        // The native Claude Code box, or the built-in chat's.
+        if self.claude_input_focused(window, cx) {
+            cx.stop_propagation();
+            self.claude_send(window, cx);
+            return true;
+        }
+        if !self.chat.input.focus_handle(cx).is_focused(window) {
             return false;
         }
         cx.stop_propagation();

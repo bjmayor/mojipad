@@ -98,6 +98,10 @@ impl Workspace {
     /// Make sure `agent` runs in this project: reuse its session, or start one
     /// (`fresh`: replace it, and don't resume the last conversation).
     pub(super) fn ensure_ai_agent(&mut self, agent: Agent, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if agent == Agent::Claude && self.settings.ai_native {
+            self.ensure_native_claude(fresh, window, cx);
+            return;
+        }
         if !fresh && self.ai_agent_view(agent).is_some() {
             return;
         }
@@ -127,6 +131,14 @@ impl Workspace {
         self.focus_ai(window, cx);
     }
 
+    /// Draw Claude Code's conversation in the panel, or run it in a terminal.
+    pub(super) fn set_ai_native(&mut self, native: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.ai_native = native;
+        self.ensure_ai_agent(Agent::Claude, false, window, cx);
+        self.focus_ai(window, cx);
+        cx.notify();
+    }
+
     /// End the agent's session and start a new one that doesn't resume.
     pub(super) fn restart_ai_agent(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_ai_agent(agent, true, window, cx);
@@ -135,6 +147,9 @@ impl Workspace {
 
     /// Focus what the panel shows: the agent's terminal, or the chat's input.
     pub(super) fn focus_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_mode().agent() == Some(Agent::Claude) && self.settings.ai_native {
+            return self.focus_claude_input(window, cx);
+        }
         let handle = match self.ai_mode().agent() {
             Some(agent) => self.ai_agent_view(agent).map(|v| v.focus_handle(cx)),
             None => Some(self.chat.input.focus_handle(cx)),
@@ -146,6 +161,9 @@ impl Workspace {
 
     /// Whether the panel has the keyboard.
     pub(super) fn ai_focused(&self, window: &Window, cx: &App) -> bool {
+        if self.ai_mode().agent() == Some(Agent::Claude) && self.settings.ai_native {
+            return self.claude_input_focused(window, cx);
+        }
         match self.ai_mode().agent() {
             Some(agent) => self.ai_agent_view(agent).is_some_and(|v| v.focus_handle(cx).is_focused(window)),
             None => self.chat.input.focus_handle(cx).is_focused(window),
@@ -193,6 +211,9 @@ impl Workspace {
 
     /// The panel while an agent is selected: the switch, and the agent's terminal.
     pub(super) fn render_ai_agent(&self, agent: Agent, cx: &mut Context<Self>) -> AnyElement {
+        if agent == Agent::Claude && self.settings.ai_native {
+            return self.render_claude_chat(cx);
+        }
         let theme = cx.theme().clone();
         let header = h_flex()
             .h(px(34.))

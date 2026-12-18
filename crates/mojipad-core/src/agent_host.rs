@@ -98,6 +98,20 @@ pub enum Decision {
 }
 
 // ---------------------------------------------------------------------
+// Times
+
+/// `16:22`: a Unix time on this computer's clock.
+pub fn clock_label(unix: i64) -> String {
+    jiff::Timestamp::from_second(unix).map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime("%H:%M").to_string()).unwrap_or_default()
+}
+
+/// How long until `resets_at`: (days, hours, minutes), all zero once it has passed.
+pub fn time_until(resets_at: i64, now: i64) -> (i64, i64, i64) {
+    let left = (resets_at - now).max(0);
+    (left / 86_400, left % 86_400 / 3600, left % 3600 / 60)
+}
+
+// ---------------------------------------------------------------------
 // Claude Code: what it prints
 
 /// What one line of Claude Code's output means for the chat. A line we don't
@@ -117,8 +131,8 @@ pub fn parse_claude_value(v: &Value) -> Vec<Event> {
     let sub_agent = v.get("parent_tool_use_id").is_some_and(|p| !p.is_null());
     match kind {
         "system" if v.get("subtype").and_then(Value::as_str) == Some("init") => vec![Event::Ready {
-            session: str_of(&v, "session_id"),
-            model: str_of(&v, "model"),
+            session: str_of(v, "session_id"),
+            model: str_of(v, "model"),
             commands: v.get("slash_commands").and_then(Value::as_array).map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect()).unwrap_or_default(),
         }],
         "stream_event" if !sub_agent => {
@@ -142,9 +156,9 @@ pub fn parse_claude_value(v: &Value) -> Vec<Event> {
             .collect(),
         "result" => {
             let failed = v["is_error"].as_bool().unwrap_or(false);
-            let text = str_of(&v, "result");
+            let text = str_of(v, "result");
             vec![Event::TurnDone {
-                error: failed.then(|| if text.is_empty() { str_of(&v, "subtype") } else { text }),
+                error: failed.then(|| if text.is_empty() { str_of(v, "subtype") } else { text }),
                 cost_usd: v["total_cost_usd"].as_f64(),
                 session: v.get("session_id").and_then(Value::as_str).map(String::from),
             }]
@@ -152,13 +166,13 @@ pub fn parse_claude_value(v: &Value) -> Vec<Event> {
         "control_request" if v["request"]["subtype"] == "can_use_tool" => {
             let r = &v["request"];
             vec![Event::Permission(Permission {
-                id: str_of(&v, "request_id"),
+                id: str_of(v, "request_id"),
                 tool: str_of(r, "tool_name"),
                 input: r["input"].clone(),
                 reason: r.get("decision_reason").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from),
             })]
         }
-        "control_cancel_request" => vec![Event::PermissionCancelled(str_of(&v, "request_id"))],
+        "control_cancel_request" => vec![Event::PermissionCancelled(str_of(v, "request_id"))],
         "rate_limit_event" => {
             let limits = limits_of_event(&v["rate_limit_info"]);
             if limits.is_empty() { Vec::new() } else { vec![Event::Limits(limits)] }
@@ -855,6 +869,14 @@ done
         let early: Value = serde_json::from_str(r#"{"response":{"response":{"subscription_type":"max","rate_limits":null}}}"#).unwrap();
         let Event::Usage(u) = parse_claude_answer(Asked::Usage, &early).remove(0) else { panic!("usage") };
         assert!(u.limits.is_empty() && u.plan.as_deref() == Some("max"));
+    }
+
+    #[test]
+    fn the_time_until_a_reset_is_split_into_days_hours_minutes() {
+        assert_eq!(time_until(1_000_000 + 86_400 + 2 * 3600 + 5 * 60 + 59, 1_000_000), (1, 2, 5));
+        assert_eq!(time_until(1_000_030, 1_000_000), (0, 0, 0));
+        assert_eq!(time_until(5, 1_000_000), (0, 0, 0), "already past");
+        assert_eq!(clock_label(0).len(), 5, "HH:MM");
     }
 
     #[test]

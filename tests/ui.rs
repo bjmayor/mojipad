@@ -21,7 +21,7 @@ async fn open(cx: &mut TestAppContext, data: &Path, files: Vec<PathBuf>) -> (Any
     let settings = data.join("settings.json");
     if !settings.exists() {
         std::fs::create_dir_all(data).unwrap();
-        std::fs::write(&settings, r#"{"ai_panel_default_open": false, "language_servers": false}"#).unwrap();
+        std::fs::write(&settings, r#"{"ai_panel_default_open": false, "ai_native": false, "language_servers": false}"#).unwrap();
     }
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -1492,6 +1492,9 @@ async fn open_ai_project(cx: &mut TestAppContext, name: &str) -> (AnyWindowHandl
     let project = dir.join("shop");
     std::fs::create_dir_all(&project).unwrap();
     let shell = recording_shell(&dir);
+    // Claude Code in a terminal here (the native chat has its own tests).
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(dir.join("data/settings.json"), r#"{"language_servers": false, "ai_panel_default_open": false, "ai_native": false}"#).unwrap();
     let (h, view) = open(cx, &dir.join("data"), vec![project.clone()]).await;
     cx.update(|cx| view.update(cx, |w, _| w.set_terminal_shell(Some(shell.to_string_lossy().into_owned()))));
     (h, view, project)
@@ -1605,6 +1608,8 @@ async fn ai_panel_forgets_an_agent_that_exited(cx: &mut TestAppContext) {
     let shell = dir.join("one-line");
     std::fs::write(&shell, "#!/bin/sh\nread -r line\nprintf '%s\\n' \"$line\" >> panel.log\n").unwrap();
     std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(dir.join("data/settings.json"), r#"{"language_servers": false, "ai_panel_default_open": false, "ai_native": false}"#).unwrap();
     let (h, view) = open(cx, &dir.join("data"), vec![project.clone()]).await;
     cx.update(|cx| view.update(cx, |w, _| w.set_terminal_shell(Some(shell.to_string_lossy().into_owned()))));
     cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("codex", window, cx))).unwrap();
@@ -1613,13 +1618,137 @@ async fn ai_panel_forgets_an_agent_that_exited(cx: &mut TestAppContext) {
     cx.update(|cx| assert!(view.read(cx).ai_panel_open(), "the panel stays, offering to start again"));
 }
 
+/// A `claude` that speaks stream-json: it answers the requests Mojipad makes
+/// and records what it is told to change.
+#[cfg(unix)]
+const FAKE_CLAUDE: &str = r#"#!/bin/sh
+printf '%s\n' "$@" > args.txt
+echo '{"type":"system","subtype":"init","session_id":"s1","model":"claude-fake","slash_commands":["compact","review"]}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"list_models"'*)
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"models":[{"value":"sonnet","displayName":"Sonnet","description":"Efficient"},{"value":"haiku","displayName":"Haiku","description":"Fast"}]}}}' ;;
+    *'"get_usage"'*)
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"subscription_type":"max","rate_limits":{"seven_day":{"utilization":98,"resets_at":"2099-01-01T00:00:00Z"}}}}}' ;;
+    *'"set_model"'*|*'"set_permission_mode"'*)
+      printf '%s\n' "$line" >> settings.log ;;
+    *'"interrupt"'*)
+      echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"","session_id":"s1"}' ;;
+    *'"control_response"'*)
+      echo '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"a.txt"}]}}'
+      echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"It lists a.txt."}}}'
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1"}' ;;
+    *'run ls'*)
+      echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hm"}}}'
+      echo '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls","description":"List files"}}]}}'
+      echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls","description":"List files"}}}' ;;
+    *'wait forever'*) ;;
+    *'"type":"user"'*)
+      echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello back"}}}'
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1"}' ;;
+  esac
+done
+"#;
+
+/// A project window whose Claude Code is `FAKE_CLAUDE`, panel closed until asked.
+#[cfg(unix)]
+async fn open_native_project(cx: &mut TestAppContext, name: &str) -> (AnyWindowHandle, Entity<Workspace>, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    // A real program on its own threads wakes the chat: not the deterministic
+    // kind of test the scheduler checks for by default.
+    cx.executor().allow_parking();
+    let dir = scratch(name);
+    let project = dir.join("shop");
+    std::fs::create_dir_all(&project).unwrap();
+    let claude = dir.join("fake-claude");
+    std::fs::write(&claude, FAKE_CLAUDE).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(
+        dir.join("data/settings.json"),
+        format!(r#"{{"language_servers": false, "ai_panel_default_open": false, "ai_native": true, "claude_command": "{}"}}"#, claude.display()),
+    )
+    .unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![project.clone()]).await;
+    (h, view, project)
+}
+
+/// Claude Code in the panel as a conversation: replies, tools and their cards,
+/// permission questions, stop, the models and the limits.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn native_claude_chat_converses_asks_and_obeys(cx: &mut TestAppContext) {
+    let (h, view, project) = open_native_project(cx, "native-claude").await;
+    let entries = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).claude_entries());
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("claude", window, cx))).unwrap();
+
+    // It starts in the project and continues its last conversation; the models and the limits come in.
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).claude_model_names()) == ["Sonnet", "Haiku"]), "the models are listed");
+    let args = std::fs::read_to_string(project.join("args.txt")).unwrap();
+    assert!(args.contains("--continue") && args.contains("--permission-prompt-tool=stdio"), "{args}");
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).claude_limits()) == [("seven_day".to_string(), 98)]));
+    assert_eq!(cx.update(|cx| view.read(cx).claude_warning()).as_deref(), Some("seven_day"), "98% of the weekly limit is a warning");
+
+    // An ordinary turn. Enter in the box sends it.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.claude_draft("hello", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| entries(cx) == ["resumed", "you: hello", "claude: hello back"] && !cx.update(|cx| view.read(cx).claude_busy())), "{:?}", entries(cx));
+
+    // A tool that needs permission: it thinks, uses the tool, and waits for yes or no.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.claude_draft("please run ls", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "ask: Bash None")), "{:?}", entries(cx));
+    let now = entries(cx);
+    assert_eq!(&now[3..], ["you: please run ls", "thought: true", "tool: Bash Running", "ask: Bash None"]);
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.claude_answer_for_test(true, window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| entries(cx).last().is_some_and(|e| e == "claude: It lists a.txt.")), "{:?}", entries(cx));
+    let now = entries(cx);
+    assert!(now.contains(&"ask: Bash Some(true)".to_string()) && now.contains(&"tool: Bash Done".to_string()), "{now:?}");
+
+    // The model and the permission mode change in the running session.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.claude_set_model_for_test("haiku", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.claude_set_mode_for_test("acceptEdits", window, cx))).unwrap();
+    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("settings.log")).is_ok_and(|l| l.contains(r#""model":"haiku""#) && l.contains(r#""mode":"acceptEdits""#))));
+    assert_eq!(cx.update(|cx| view.read(cx).claude_model_label()), "Haiku");
+
+    // Stopping a turn that does not end by itself.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.claude_draft("wait forever", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).claude_busy())));
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.claude_stop_for_test(window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).claude_busy())), "the turn ended");
+    assert!(entries(cx).last().is_some_and(|e| e.starts_with("note:")), "a stop is a note, not an error: {:?}", entries(cx));
+    // Esc in the box stops it too.
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.claude_draft("wait forever", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| window.press("enter", cx)).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).claude_busy())));
+    cx.update_window(h, |_, window, cx| window.press("escape", cx)).unwrap();
+    assert!(wait_for(cx, |cx| !cx.update(|cx| view.read(cx).claude_busy())), "Esc ended the turn");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// No `claude` to run: say so in the conversation instead of hanging.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn native_claude_chat_says_when_claude_code_cannot_start(cx: &mut TestAppContext) {
+    let dir = scratch("native-claude-missing");
+    let project = dir.join("shop");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(dir.join("data/settings.json"), r#"{"language_servers": false, "ai_panel_default_open": false, "ai_native": true, "claude_command": "/nonexistent/claude"}"#).unwrap();
+    let (h, view) = open(cx, &dir.join("data"), vec![project]).await;
+    cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.set_ai_panel_mode("claude", window, cx))).unwrap();
+    assert!(wait_for(cx, |cx| cx.update(|cx| view.read(cx).claude_entries()).iter().any(|e| e.starts_with("error:"))), "{:?}", cx.update(|cx| view.read(cx).claude_entries()));
+}
+
 #[gpui_kit::test]
 async fn several_windows_one_project_each(cx: &mut TestAppContext) {
     use mojipad::windows;
     let dir = scratch("windows");
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("settings.json"), r#"{"ai_panel_default_open": false, "language_servers": false}"#).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"ai_panel_default_open": false, "ai_native": false, "language_servers": false}"#).unwrap();
     let (a, b) = (dir.join("proj-a"), dir.join("proj-b"));
     std::fs::create_dir_all(&a).unwrap();
     std::fs::create_dir_all(&b).unwrap();

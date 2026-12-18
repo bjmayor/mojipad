@@ -45,6 +45,7 @@ mod novel;
 mod pr;
 mod projects;
 mod remote;
+mod agent_chat;
 mod ai_panel;
 mod chat;
 mod code;
@@ -110,6 +111,10 @@ struct Settings {
     ai_panel_default_open: bool,
     /// What the AI panel showed last: "claude", "codex" or "chat" (empty: not chosen yet).
     ai_mode: String,
+    /// Draw Claude Code's conversation in the panel (off: run it in a terminal).
+    ai_native: bool,
+    /// The `claude` program, when it is not on the usual path.
+    claude_command: Option<String>,
     /// Underline AI tells in prose (View → Mark AI Tells).
     tells: bool,
     /// Remove AI Tells sends passages of the book's own chapters as style
@@ -138,6 +143,8 @@ impl Default for Settings {
             terminal_auto_resume: true,
             ai_panel_default_open: true,
             ai_mode: String::new(),
+            ai_native: true,
+            claude_command: None,
             tells: false,
             style_samples: None,
             sensitive: false,
@@ -398,6 +405,8 @@ pub struct Workspace {
     terms: terminal::Terminals,
     /// Claude Code and Codex sessions shown in the AI panel, not in the bottom terminal list.
     ai_agents: Vec<ai_panel::HostedAgent>,
+    /// The native Claude Code conversations, one per project.
+    agent_chats: Vec<agent_chat::AgentChat>,
     studio: studio::Studio,
     chat: chat::Chat,
     /// In-window project switches keep conversations and drafts separate.
@@ -598,6 +607,7 @@ impl Workspace {
             archify_busy: false,
             terms: Default::default(),
             ai_agents: Vec::new(),
+            agent_chats: Vec::new(),
             studio: Default::default(),
             chat,
             project_chats: Default::default(),
