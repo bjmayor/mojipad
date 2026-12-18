@@ -21,7 +21,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::*;
-use mojipad_core::agent_host::{self, ClaudeOptions, ClaudeSession, Decision, Event, Limit, ModelInfo, Resume, Usage};
+use mojipad_core::agent_host::{self, AgentSession, ClaudeOptions, ClaudeSession, Conversation, Decision, Event, Limit, ModelInfo, Past, Resume, Usage};
+use mojipad_core::claude_history;
 use serde_json::Value;
 
 use super::Workspace;
@@ -43,33 +44,88 @@ pub(super) enum Entry {
     Assistant { text: String, at: String },
     /// It is thinking, or thought for this many seconds.
     Thought { secs: Option<u64> },
+    /// It thought here, in an earlier part of the conversation (how long is not kept).
+    Reasoned,
     Tool { id: String, name: String, input: Value, output: Option<String>, mark: Mark },
     /// A tool waits for yes or no.
     Ask { id: String, tool: String, input: Value, reason: Option<String>, answer: Option<bool> },
     Note(String),
-    /// The session continues the project's last conversation, which is not shown here.
-    Resumed,
     Error(String),
 }
 
 /// The permission modes the chat offers, with what each is called.
-const MODES: [(&str, &str, &str); 4] = [
+type Mode = (&'static str, &'static str, &'static str);
+
+const CLAUDE_MODES: [Mode; 4] = [
     ("default", "询问", "Ask first"),
     ("acceptEdits", "自动接受修改", "Accept edits"),
     ("plan", "只做计划", "Plan only"),
     (FULL_ACCESS, "完全访问", "Full Access"),
 ];
 
-/// Claude Code's mode that never asks. The session is started allowed to switch
-/// to it, so choosing it needs no restart; it is only ever entered after a confirmation.
-const FULL_ACCESS: &str = "bypassPermissions";
+const CODEX_MODES: [Mode; 3] = [("default", "询问", "Ask first"), ("read-only", "只读", "Read only"), (FULL_ACCESS, "完全访问", "Full Access")];
 
-/// A conversation with Claude Code in one project.
+/// The mode that never asks, the same id for every agent. The session is
+/// started allowed to switch to it, so choosing it needs no restart; it is only
+/// ever entered after a confirmation.
+const FULL_ACCESS: &str = agent_host::PERMISSION_FULL_ACCESS;
+
+/// Which agent a chat talks to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Claude,
+    // Not started from the panel yet: their sessions are being written.
+    #[allow(dead_code)]
+    Codex,
+    #[allow(dead_code)]
+    DeepSeek,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Claude => "Claude Code",
+            Kind::Codex => "Codex",
+            Kind::DeepSeek => "DeepSeek",
+        }
+    }
+
+    /// The permission modes its menu offers (none: the agent has no such choice).
+    fn modes(self) -> &'static [Mode] {
+        match self {
+            Kind::Claude => &CLAUDE_MODES,
+            Kind::Codex => &CODEX_MODES,
+            Kind::DeepSeek => &[],
+        }
+    }
+}
+
+/// Where a session starts from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Start {
+    /// A new conversation.
+    Fresh,
+    /// The project's latest one, when it has one.
+    Last,
+    /// This one (a history entry).
+    Conversation(String),
+}
+
+/// A conversation with one agent in one project.
 pub(super) struct AgentChat {
     pub root: Option<PathBuf>,
+    pub kind: Kind,
     pub entries: Vec<Entry>,
     pub input: Entity<TextareaState>,
-    session: Option<ClaudeSession>,
+    session: Option<Box<dyn AgentSession>>,
+    /// The project's earlier conversations, newest first, for the history menu.
+    conversations: Vec<Conversation>,
+    /// The one on screen, once known.
+    current: Option<String>,
+    /// The folder the agent runs in.
+    cwd: PathBuf,
+    /// Claude Code's config folder when the setting names one.
+    config: Option<PathBuf>,
     starting: bool,
     /// Said while no session was up: sent once it is.
     waiting: Vec<String>,
@@ -92,15 +148,20 @@ pub(super) struct AgentChat {
 }
 
 impl AgentChat {
-    fn new(root: Option<PathBuf>, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+    fn new(root: Option<PathBuf>, kind: Kind, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx).auto_grow(2, 8).placeholder(tr("问点什么…（回车发送，⇧回车换行）", "Ask anything… (Enter sends, Shift+Enter for a new line)"))
         });
         AgentChat {
             root,
+            kind,
             entries: Vec::new(),
             input,
             session: None,
+            conversations: Vec::new(),
+            current: None,
+            cwd: PathBuf::new(),
+            config: None,
             starting: false,
             waiting: Vec::new(),
             busy: false,
@@ -145,6 +206,82 @@ impl AgentChat {
     }
 }
 
+/// Claude Code's name for a mode id of ours.
+fn claude_mode(mode: &str) -> &str {
+    if mode == FULL_ACCESS { "bypassPermissions" } else { mode }
+}
+
+/// Start Claude Code: which earlier conversation it continues is settled here,
+/// from its transcripts, and what was said in it goes to the chat first.
+/// Returns the session and the id of the conversation it continues.
+fn start_claude(
+    program: Option<String>,
+    cwd: PathBuf,
+    config: Option<PathBuf>,
+    start: Start,
+    mode: &str,
+    model: Option<String>,
+    events: futures::channel::mpsc::UnboundedSender<Event>,
+) -> Result<(Box<dyn AgentSession>, Option<String>), String> {
+    let program = program
+        .map(PathBuf::from)
+        .or_else(|| mojipad_core::servers::which("claude"))
+        .ok_or_else(|| tr("没有找到 Claude Code。先安装它（claude 命令），再回到这里。", "Claude Code isn't installed. Install it (the claude command), then come back.").to_string())?;
+    // Where it keeps its files: the setting, else what Claude Code itself would use.
+    let env: Vec<(String, String)> = config.iter().map(|c| ("CLAUDE_CONFIG_DIR".to_string(), c.to_string_lossy().into_owned())).collect();
+    let config = config.or_else(claude_history::config_dir);
+    let list = config.as_deref().map(|c| claude_history::conversations(c, &cwd)).unwrap_or_default();
+    let id = match &start {
+        Start::Fresh => None,
+        Start::Last => list.first().map(|c| c.id.clone()),
+        Start::Conversation(id) => Some(id.clone()),
+    };
+    let past = match (&id, config.as_deref()) {
+        (Some(id), Some(c)) => claude_history::history(c, &cwd, id),
+        _ => Vec::new(),
+    };
+    let _ = events.unbounded_send(Event::Conversations(list));
+    if !past.is_empty() {
+        let _ = events.unbounded_send(Event::Past(past));
+    }
+    let opts = ClaudeOptions {
+        program,
+        cwd,
+        resume: id.clone().map_or(Resume::Fresh, Resume::Session),
+        permission_mode: Some(claude_mode(mode).to_string()),
+        model,
+        env,
+        // Lets the mode menu switch to Full Access without restarting; it is not on by itself.
+        extra_args: vec!["--allow-dangerously-skip-permissions".to_string()],
+    };
+    let session = ClaudeSession::start(&opts, move |e| drop(events.unbounded_send(e))).map_err(|e| format!("{}{e}", tr("无法启动 Claude Code：", "Can't start Claude Code: ")))?;
+    Ok((Box::new(session), id))
+}
+
+/// "3 小时前".
+fn ago(unix: i64) -> String {
+    let secs = (now_secs() - unix).max(0);
+    match secs {
+        0..=59 => tr("刚刚", "just now").to_string(),
+        60..=3599 => format!("{} {}", secs / 60, tr("分钟前", "min ago")),
+        3600..=86_399 => format!("{} {}", secs / 3600, tr("小时前", "h ago")),
+        _ => format!("{} {}", secs / 86_400, tr("天前", "d ago")),
+    }
+}
+
+/// What was said earlier, as the chat shows it.
+fn entry_of(past: Past) -> Entry {
+    match past {
+        Past::User(t) => Entry::User(t),
+        Past::Assistant(text) => Entry::Assistant { text, at: String::new() },
+        Past::Thought => Entry::Reasoned,
+        Past::Tool { id, name, input, output, error } => {
+            let mark = if error { Mark::Failed } else { Mark::Done };
+            Entry::Tool { id, name, input, output, mark }
+        }
+    }
+}
+
 fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
@@ -182,6 +319,10 @@ fn tool_subject(name: &str, input: &Value, root: Option<&std::path::Path>) -> St
             if d.is_empty() { s("command").lines().next().unwrap_or("").to_string() } else { d }
         }
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => rel(s("file_path")),
+        "Patch" => {
+            let paths: Vec<String> = input["changes"].as_array().map(|a| a.iter().filter_map(|c| c["path"].as_str()).map(|p| rel(p.to_string())).collect()).unwrap_or_default();
+            paths.join(", ")
+        }
         "Grep" | "Glob" => s("pattern"),
         "WebFetch" => s("url"),
         "WebSearch" => s("query"),
@@ -200,19 +341,20 @@ impl Workspace {
     // -----------------------------------------------------------------
     // State
 
-    fn claude_ix(&self) -> Option<usize> {
-        self.agent_chats.iter().position(|c| c.root == self.sidebar.root)
+    fn native_ix(&self) -> Option<usize> {
+        let kind = self.native_kind()?;
+        self.agent_chats.iter().position(|c| c.root == self.sidebar.root && c.kind == kind)
     }
 
-    pub(super) fn claude_chat(&self) -> Option<&AgentChat> {
-        self.claude_ix().map(|i| &self.agent_chats[i])
+    pub(super) fn native_chat(&self) -> Option<&AgentChat> {
+        self.native_ix().map(|i| &self.agent_chats[i])
     }
 
-    fn claude_chat_mut(&mut self, window: &mut Window, cx: &mut Context<Self>) -> &mut AgentChat {
-        let i = match self.claude_ix() {
+    fn native_chat_mut(&mut self, window: &mut Window, cx: &mut Context<Self>) -> &mut AgentChat {
+        let i = match self.native_ix() {
             Some(i) => i,
             None => {
-                let chat = AgentChat::new(self.sidebar.root.clone(), window, cx);
+                let chat = AgentChat::new(self.sidebar.root.clone(), self.native_kind().unwrap_or(Kind::Claude), window, cx);
                 self.agent_chats.push(chat);
                 self.agent_chats.len() - 1
             }
@@ -220,75 +362,86 @@ impl Workspace {
         &mut self.agent_chats[i]
     }
 
-    pub(super) fn claude_input_focused(&self, window: &Window, cx: &App) -> bool {
-        self.claude_chat().is_some_and(|c| c.input.focus_handle(cx).is_focused(window))
+    /// The chat of `kind` in the project at `root`, which an agent's events belong to.
+    fn chat_of(&mut self, root: &Option<PathBuf>, kind: Kind) -> Option<&mut AgentChat> {
+        self.agent_chats.iter_mut().find(|c| &c.root == root && c.kind == kind)
     }
 
-    pub(super) fn focus_claude_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let handle = self.claude_chat_mut(window, cx).input.focus_handle(cx);
+    pub(super) fn native_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.native_chat().is_some_and(|c| c.input.focus_handle(cx).is_focused(window))
+    }
+
+    pub(super) fn focus_native_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.native_chat_mut(window, cx).input.focus_handle(cx);
         window.focus(&handle, cx);
     }
 
     // -----------------------------------------------------------------
     // The program
 
-    /// Make sure Claude Code runs for this project (`fresh`: a new conversation).
-    pub(super) fn ensure_native_claude(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let resume_last = self.resume_agent() && !fresh;
+    /// Make sure the agent runs for this project (`fresh`: a new conversation).
+    pub(super) fn ensure_native(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let start = if fresh || !self.resume_agent() { Start::Fresh } else { Start::Last };
+        self.start_native(start, fresh, window, cx);
+    }
+
+    /// An earlier conversation, chosen in the history menu.
+    pub(super) fn native_open_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_native(Start::Conversation(id.to_string()), true, window, cx);
+    }
+
+    /// Start the agent (`reset`: drop what is on screen and the running session first).
+    fn start_native(&mut self, start: Start, reset: bool, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.default_root().or_else(dirs::home_dir).unwrap_or_default();
         let program = self.settings.claude_command.clone().filter(|c| !c.trim().is_empty());
+        let config = self.settings.claude_config_dir.clone().filter(|d| !d.trim().is_empty()).map(PathBuf::from);
         let full_access = self.agent_full_access();
-        let chat = self.claude_chat_mut(window, cx);
+        let chat = self.native_chat_mut(window, cx);
+        let kind = chat.kind;
         // Full Access lasts for the conversation it was confirmed in, unless the
         // project is set to always use it.
         if full_access {
             chat.mode = FULL_ACCESS;
-        } else if fresh && chat.mode == FULL_ACCESS {
+        } else if reset && chat.mode == FULL_ACCESS {
             chat.mode = "default";
         }
-        if fresh {
+        if reset {
             chat.session = None;
+            chat._pump = None;
+            chat.starting = false;
             chat.entries.clear();
             chat.busy = false;
             chat.stopping = false;
             chat.thinking_since = None;
             chat.expanded.clear();
+            chat.current = None;
         }
         if chat.session.is_some() || chat.starting {
             return;
         }
         chat.starting = true;
-        if resume_last && !matches!(chat.entries.last(), Some(Entry::Resumed)) {
-            chat.entries.push(Entry::Resumed);
-        }
+        chat.cwd = cwd.clone();
+        chat.config = config.clone();
         let root = chat.root.clone();
         let mode = chat.mode.to_string();
         let model = chat.model.clone();
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Event>();
-        let start = cx.background_executor().spawn(async move {
-            let program = program.map(PathBuf::from).or_else(|| mojipad_core::servers::which("claude")).ok_or_else(|| tr("没有找到 Claude Code。先安装它（claude 命令），再回到这里。", "Claude Code isn't installed. Install it (the claude command), then come back.").to_string())?;
-            // Lets the mode menu switch to Full Access without restarting; it is not on by itself.
-            let extra_args = vec!["--allow-dangerously-skip-permissions".to_string()];
-            let opts = ClaudeOptions {
-                program,
-                cwd,
-                resume: if resume_last { Resume::Continue } else { Resume::Fresh },
-                permission_mode: Some(mode),
-                model,
-                extra_args,
-                ..Default::default()
-            };
-            ClaudeSession::start(&opts, move |e| drop(tx.unbounded_send(e))).map_err(|e| format!("{}{e}", tr("无法启动 Claude Code：", "Can't start Claude Code: ")))
+        let begin = cx.background_executor().spawn(async move {
+            match kind {
+                Kind::Claude => start_claude(program, cwd, config, start, &mode, model, tx),
+                other => Err(format!("{} {}", other.name(), tr("还不能在这里使用。", "is not available here yet."))),
+            }
         });
         let pump_root = root.clone();
+        let chat = self.native_chat_mut(window, cx);
         chat._pump = Some(cx.spawn_in(window, async move |this, cx| {
-            match start.await {
-                Ok(session) => {
-                    let _ = this.update(cx, |w, cx| w.claude_started(&pump_root, session, cx));
+            match begin.await {
+                Ok((session, id)) => {
+                    let _ = this.update(cx, |w, cx| w.native_started(&pump_root, kind, session, id, cx));
                 }
                 Err(e) => {
                     let _ = this.update(cx, |w, cx| {
-                        if let Some(c) = w.agent_chats.iter_mut().find(|c| c.root == pump_root) {
+                        if let Some(c) = w.chat_of(&pump_root, kind) {
                             c.starting = false;
                             c.entries.push(Entry::Error(e));
                             cx.notify();
@@ -298,18 +451,22 @@ impl Workspace {
                 }
             }
             while let Some(ev) = rx.next().await {
-                if this.update(cx, |w, cx| w.claude_event(&pump_root, ev, cx)).is_err() {
+                if this.update(cx, |w, cx| w.native_event(&pump_root, kind, ev, cx)).is_err() {
                     return;
                 }
             }
         }));
     }
 
-    fn claude_started(&mut self, root: &Option<PathBuf>, session: ClaudeSession, cx: &mut Context<Self>) {
-        let Some(chat) = self.agent_chats.iter_mut().find(|c| &c.root == root) else { return };
+    fn native_started(&mut self, root: &Option<PathBuf>, kind: Kind, session: Box<dyn AgentSession>, id: Option<String>, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat_of(root, kind) else { return };
         chat.starting = false;
+        if id.is_some() {
+            chat.current = id;
+        }
         let _ = session.request_models();
         let _ = session.request_usage();
+        let _ = session.request_conversations();
         for text in std::mem::take(&mut chat.waiting) {
             let _ = session.send(&text);
             chat.busy = true;
@@ -318,16 +475,23 @@ impl Workspace {
         cx.notify();
     }
 
-    /// What Claude Code reported.
-    pub(super) fn claude_event(&mut self, root: &Option<PathBuf>, ev: Event, cx: &mut Context<Self>) {
-        let Some(chat) = self.agent_chats.iter_mut().find(|c| &c.root == root) else { return };
+    /// What the agent reported.
+    fn native_event(&mut self, root: &Option<PathBuf>, kind: Kind, ev: Event, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat_of(root, kind) else { return };
         match ev {
-            // Shown by the history menu, below.
-            Event::Conversations(_) | Event::Past(_) => {}
+            Event::Conversations(list) => chat.conversations = list,
+            // What was said before this session: it goes above whatever was typed since.
+            Event::Past(items) => {
+                let shown: Vec<Entry> = items.into_iter().map(entry_of).collect();
+                chat.entries.splice(0..0, shown);
+            }
             // Sent again at the start of every turn.
-            Event::Ready { model, commands, .. } => {
+            Event::Ready { session, model, commands } => {
                 chat.running_model = model;
                 chat.commands = commands;
+                if chat.current.is_none() {
+                    chat.current = Some(session);
+                }
             }
             Event::Text(t) => {
                 chat.finish_thought();
@@ -385,9 +549,27 @@ impl Workspace {
                     Some(e) => chat.entries.push(Entry::Error(e)),
                     None => {}
                 }
-                // The limits are known only once a request was made.
+                // The limits are known only once a request was made; a new
+                // conversation joins the history list.
                 if let Some(s) = &chat.session {
                     let _ = s.request_usage();
+                    let _ = s.request_conversations();
+                }
+                if kind == Kind::Claude
+                    && let Some(config) = chat.config.clone().or_else(claude_history::config_dir)
+                {
+                    let cwd = chat.cwd.clone();
+                    let root = root.clone();
+                    cx.spawn(async move |this, cx| {
+                        let list = cx.background_executor().spawn(async move { claude_history::conversations(&config, &cwd) }).await;
+                        let _ = this.update(cx, |w, cx| {
+                            if let Some(c) = w.chat_of(&root, Kind::Claude) {
+                                c.conversations = list;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
             Event::Failed(msg) => {
@@ -410,13 +592,13 @@ impl Workspace {
     // What the user does
 
     /// Enter in the box: say it, even while Claude Code is still working (it queues).
-    pub fn claude_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.claude_chat_mut(window, cx).input.read(cx).value().trim().to_string();
+    pub fn native_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.native_chat_mut(window, cx).input.read(cx).value().trim().to_string();
         if text.is_empty() {
             return;
         }
         let full = format!("{}{text}", self.chat_context(cx));
-        let chat = self.claude_chat_mut(window, cx);
+        let chat = self.native_chat_mut(window, cx);
         chat.input.update(cx, |i, cx| i.set_value("", window, cx));
         chat.entries.push(Entry::User(text));
         chat.banner_closed = chat.banner_closed && chat.warning().is_none();
@@ -430,15 +612,15 @@ impl Workspace {
             // Not up yet: it goes out as soon as it is.
             None => chat.waiting.push(full),
         }
-        if self.claude_chat().is_some_and(|c| c.session.is_none() && !c.starting) {
-            self.ensure_native_claude(false, window, cx);
+        if self.native_chat().is_some_and(|c| c.session.is_none() && !c.starting) {
+            self.ensure_native(false, window, cx);
         }
-        self.claude_chat_mut(window, cx).scroll.scroll_to_bottom();
+        self.native_chat_mut(window, cx).scroll.scroll_to_bottom();
         cx.notify();
     }
 
-    pub(super) fn claude_stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let chat = self.claude_chat_mut(window, cx);
+    pub(super) fn native_stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = self.native_chat_mut(window, cx);
         if let Some(s) = &chat.session {
             chat.stopping = true;
             let _ = s.interrupt();
@@ -446,8 +628,8 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn claude_answer(&mut self, id: &str, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let chat = self.claude_chat_mut(window, cx);
+    pub(super) fn native_answer(&mut self, id: &str, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = self.native_chat_mut(window, cx);
         if let Some(Entry::Ask { answer, .. }) = chat.entries.iter_mut().rev().find(|e| matches!(e, Entry::Ask { id: i, .. } if i == id)) {
             *answer = Some(allow);
         }
@@ -458,8 +640,8 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn claude_set_model(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let chat = self.claude_chat_mut(window, cx);
+    pub(super) fn native_set_model(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = self.native_chat_mut(window, cx);
         chat.model = Some(value.to_string());
         if let Some(s) = &chat.session {
             let _ = s.set_model(Some(value));
@@ -468,9 +650,9 @@ impl Workspace {
     }
 
     /// The mode menu: Full Access asks first, the others switch at once.
-    pub(super) fn claude_choose_mode(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        if mode != FULL_ACCESS || self.claude_chat().is_some_and(|c| c.mode == FULL_ACCESS) {
-            self.claude_set_mode(mode, window, cx);
+    pub(super) fn native_choose_mode(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if mode != FULL_ACCESS || self.native_chat().is_some_and(|c| c.mode == FULL_ACCESS) {
+            self.native_set_mode(mode, window, cx);
             return;
         }
         let view = cx.entity();
@@ -491,16 +673,16 @@ impl Workspace {
                     .child(Button::new("claude-access-cancel").label(tr("取消", "Cancel")).on_click(|_, w, cx| w.close_dialog(cx)))
                     .child(Button::new("claude-access-enable").danger().label(tr("开启", "Enable")).on_click(move |_, w, cx| {
                         w.close_dialog(cx);
-                        view.update(cx, |this, cx| this.claude_set_mode(FULL_ACCESS, w, cx));
+                        view.update(cx, |this, cx| this.native_set_mode(FULL_ACCESS, w, cx));
                     })))
         });
     }
 
-    pub(super) fn claude_set_mode(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        let chat = self.claude_chat_mut(window, cx);
+    pub(super) fn native_set_mode(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = self.native_chat_mut(window, cx);
         chat.mode = mode;
         if let Some(s) = &chat.session {
-            let _ = s.set_permission_mode(mode);
+            let _ = s.set_mode(mode);
         }
         cx.notify();
     }
@@ -509,7 +691,7 @@ impl Workspace {
     // Drawing
 
     /// The panel while Claude Code is selected: the switch, the conversation, the box.
-    pub(super) fn render_claude_chat(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_native_chat(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let view = cx.entity();
         let header = h_flex()
@@ -520,6 +702,7 @@ impl Workspace {
             .border_b_1()
             .border_color(theme.border)
             .child(div().flex_1().child(self.render_ai_switch(cx)))
+            .children(self.render_history_menu(cx))
             .child(
                 Button::new("claude-terminal")
                     .ghost()
@@ -533,15 +716,18 @@ impl Workspace {
                     .ghost()
                     .xsmall()
                     .label(tr("新对话", "New"))
-                    .tooltip(tr("结束这个会话，开一个新的（不续聊）", "End this session and start a new one (without resuming)"))
-                    .on_click(cx.listener(|this, _, window, cx| this.restart_ai_agent(super::terminal::Agent::Claude, window, cx))),
+                    .tooltip(tr("开一个新的对话（不接上之前的）", "Start a new conversation (not continuing the earlier one)"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.ensure_native(true, window, cx);
+                        this.focus_ai(window, cx);
+                    })),
             )
             .child(Button::new("claude-close").ghost().xsmall().icon(IconName::Close).on_click(cx.listener(|this, _, _, cx| {
                 this.chat.open = false;
                 cx.notify();
             })));
 
-        let Some(chat) = self.claude_chat() else {
+        let Some(chat) = self.native_chat() else {
             return v_flex().size_full().bg(theme.sidebar).border_l_1().border_color(theme.border).child(header).into_any_element();
         };
         let root = chat.root.as_deref();
@@ -551,7 +737,7 @@ impl Workspace {
         list = list.child(div().absolute().left(px(17.)).top_0().bottom_0().w(px(1.)).bg(theme.border));
         if chat.entries.is_empty() {
             let hint = if chat.starting {
-                tr("正在启动 Claude Code…", "Starting Claude Code…")
+                tr("正在启动…", "Starting…")
             } else {
                 tr("问任何关于这个项目的问题，或者让它改代码。", "Ask anything about this project, or ask for changes.")
             };
@@ -583,7 +769,7 @@ impl Workspace {
                 .items_center()
                 .child(div().flex_1().child(text))
                 .child(Button::new("claude-banner-close").ghost().xsmall().icon(IconName::Close).on_click(cx.listener(|this, _, window, cx| {
-                    this.claude_chat_mut(window, cx).banner_closed = true;
+                    this.native_chat_mut(window, cx).banner_closed = true;
                     cx.notify();
                 })))
         });
@@ -601,9 +787,9 @@ impl Workspace {
                 let name = c.clone();
                 Button::new(("claude-cmd", i)).ghost().xsmall().label(format!("/{c}")).on_click(cx.listener(move |this, _, window, cx| {
                     let text = format!("/{name} ");
-                    let chat = this.claude_chat_mut(window, cx);
+                    let chat = this.native_chat_mut(window, cx);
                     chat.input.update(cx, |input, cx| input.set_value(text.clone(), window, cx));
-                    this.focus_claude_input(window, cx);
+                    this.focus_native_input(window, cx);
                 }))
             }))
         });
@@ -614,24 +800,25 @@ impl Workspace {
             let view = view.clone();
             Button::new("claude-model").ghost().xsmall().label(format!("{} ▾", chat.model_name())).dropdown_menu(move |mut menu: PopupMenu, w, _| {
                 for (value, name) in models.clone() {
-                    menu = menu.item(PopupMenuItem::new(name).on_click(w.listener_for(&view, move |this, _, window, cx| this.claude_set_model(&value, window, cx))));
+                    menu = menu.item(PopupMenuItem::new(name).on_click(w.listener_for(&view, move |this, _, window, cx| this.native_set_model(&value, window, cx))));
                 }
                 menu
             })
         };
-        let mode_label = MODES.iter().find(|m| m.0 == chat.mode).map_or("", |m| tr(m.1, m.2));
-        let mode_button = {
+        let modes = chat.kind.modes();
+        let mode_label = modes.iter().find(|m| m.0 == chat.mode).map_or("", |m| tr(m.1, m.2));
+        let mode_button = (!modes.is_empty()).then(|| {
             let view = view.clone();
             let full = chat.mode == FULL_ACCESS;
             let button = Button::new("claude-mode").xsmall();
             let button = if full { button.danger() } else { button.ghost() };
             button.label(format!("{}{mode_label} ▾", if full { "⚠ " } else { "" })).dropdown_menu(move |mut menu: PopupMenu, w, _| {
-                for (value, zh, en) in MODES {
-                    menu = menu.item(PopupMenuItem::new(tr(zh, en)).on_click(w.listener_for(&view, move |this, _, window, cx| this.claude_choose_mode(value, window, cx))));
+                for (value, zh, en) in modes {
+                    menu = menu.item(PopupMenuItem::new(tr(zh, en)).on_click(w.listener_for(&view, move |this, _, window, cx| this.native_choose_mode(value, window, cx))));
                 }
                 menu
             })
-        };
+        });
         let selected_lines = self.selected_line_count(cx);
         let limit_chip = chat.limits.iter().max_by(|a, b| a.used.total_cmp(&b.used)).map(|l| {
             let color = if l.used >= 0.9 { theme.danger } else if l.used >= 0.75 { theme.warning } else { theme.muted_foreground };
@@ -649,21 +836,21 @@ impl Workspace {
                 .text_color(color)
                 .tooltip(tip)
                 .on_click(cx.listener(|this, _, window, cx| {
-                    if let Some(s) = &this.claude_chat_mut(window, cx).session {
+                    if let Some(s) = &this.native_chat_mut(window, cx).session {
                         let _ = s.request_usage();
                     }
                 }))
         });
         let action = if chat.busy {
-            Button::new("claude-stop").small().label(tr("停止", "Stop")).on_click(cx.listener(|this, _, window, cx| this.claude_stop(window, cx)))
+            Button::new("claude-stop").small().label(tr("停止", "Stop")).on_click(cx.listener(|this, _, window, cx| this.native_stop(window, cx)))
         } else {
-            Button::new("claude-send").small().primary().label(tr("发送", "Send")).on_click(cx.listener(|this, _, window, cx| this.claude_send(window, cx)))
+            Button::new("claude-send").small().primary().label(tr("发送", "Send")).on_click(cx.listener(|this, _, window, cx| this.native_send(window, cx)))
         };
         let toolbar = h_flex()
             .gap_1()
             .items_center()
             .child(model_button)
-            .child(mode_button)
+            .children(mode_button)
             .children((selected_lines > 0).then(|| div().text_xs().text_color(theme.muted_foreground).child(format!("{selected_lines} {}", tr("行已选中", "lines selected")))))
             .children(limit_chip)
             .child(div().flex_1())
@@ -688,6 +875,30 @@ impl Workspace {
             .children(menu)
             .child(footer)
             .into_any_element()
+    }
+
+    /// The history menu: this project's earlier conversations, newest first.
+    fn render_history_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let chat = self.native_chat()?;
+        let list: Vec<(String, String)> = chat
+            .conversations
+            .iter()
+            .map(|c| {
+                let title: String = if c.title.chars().count() > 34 { c.title.chars().take(34).collect::<String>() + "…" } else { c.title.clone() };
+                let mark = if chat.current.as_deref() == Some(c.id.as_str()) { "✓ " } else { "" };
+                (c.id.clone(), format!("{mark}{title}  ·  {}", c.updated.map(ago).unwrap_or_default()))
+            })
+            .collect();
+        let view = cx.entity();
+        Some(Button::new("claude-history").ghost().xsmall().label(format!("{} ▾", tr("历史", "History"))).dropdown_menu(move |mut menu: PopupMenu, w, _| {
+            if list.is_empty() {
+                return menu.item(PopupMenuItem::new(tr("这个项目还没有对话", "No conversations in this project yet")));
+            }
+            for (id, label) in list.clone() {
+                menu = menu.item(PopupMenuItem::new(label).on_click(w.listener_for(&view, move |this, _, window, cx| this.native_open_conversation(&id, window, cx))));
+            }
+            menu
+        }).into_any_element())
     }
 
     /// How many lines the open file has selected.
@@ -719,13 +930,18 @@ impl Workspace {
                     None => tr("思考中…", "Thinking…").to_string(),
                 }))
                 .into_any_element(),
+            Entry::Reasoned => row().child(dot(theme.muted_foreground)).child(div().text_sm().text_color(theme.muted_foreground).child(tr("思考过", "Thought"))).into_any_element(),
             Entry::Tool { name, input, output, mark, .. } => {
                 let color = match mark {
                     Mark::Running => theme.warning,
                     Mark::Done => theme.success,
                     Mark::Failed => theme.danger,
                 };
-                let about = if matches!(name.as_str(), "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+                let patch_files: Vec<String> = if name == "Patch" { input["changes"].as_array().map(|a| a.iter().map(|c| c["path"].as_str().unwrap_or("").to_string()).collect()).unwrap_or_default() } else { Vec::new() };
+                let title = if name == "Patch" { tr("修改文件", "Edit files").to_string() } else { name.clone() };
+                let about = if name == "Patch" {
+                    v_flex().children(patch_files.iter().enumerate().map(|(k, p)| self.file_link(i * 1000 + k, p, String::new(), cx))).into_any_element()
+                } else if matches!(name.as_str(), "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
                     let note = if name == "Write" { format!("{} {}", input["content"].as_str().unwrap_or("").lines().count(), tr("行", "lines")) } else { String::new() };
                     self.file_link(i, input["file_path"].as_str().unwrap_or(""), note, cx)
                 } else {
@@ -736,7 +952,7 @@ impl Workspace {
                     .child(
                         v_flex()
                             .gap_1()
-                            .child(h_flex().gap_2().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name.clone())).child(about))
+                            .child(h_flex().gap_2().items_start().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title)).child(about))
                             .children(self.render_tool_card(i, name, input, output.as_deref(), chat, cx)),
                     )
                     .into_any_element()
@@ -760,8 +976,8 @@ impl Workspace {
                     None => card.child(
                         h_flex()
                             .gap_1()
-                            .child(Button::new(("claude-allow", i)).xsmall().primary().label(tr("允许", "Allow")).on_click(cx.listener(move |this, _, window, cx| this.claude_answer(&aid, true, window, cx))))
-                            .child(Button::new(("claude-deny", i)).xsmall().ghost().label(tr("拒绝", "Deny")).on_click(cx.listener(move |this, _, window, cx| this.claude_answer(&did, false, window, cx)))),
+                            .child(Button::new(("claude-allow", i)).xsmall().primary().label(tr("允许", "Allow")).on_click(cx.listener(move |this, _, window, cx| this.native_answer(&aid, true, window, cx))))
+                            .child(Button::new(("claude-deny", i)).xsmall().ghost().label(tr("拒绝", "Deny")).on_click(cx.listener(move |this, _, window, cx| this.native_answer(&did, false, window, cx)))),
                     ),
                     Some(true) => card.child(div().text_xs().text_color(theme.success).child(tr("已允许", "Allowed"))),
                     Some(false) => card.child(div().text_xs().text_color(theme.muted_foreground).child(tr("已拒绝", "Denied"))),
@@ -769,13 +985,6 @@ impl Workspace {
                 row().child(dot(theme.warning)).child(card).into_any_element()
             }
             Entry::Note(t) => row().child(div().text_xs().text_color(theme.muted_foreground).child(t.clone())).into_any_element(),
-            Entry::Resumed => row()
-                .child(dot(theme.muted_foreground))
-                .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
-                    "接着这个项目上一次的对话继续（之前的内容这里不显示）。点「新对话」重新开始。",
-                    "Continuing this project's last conversation (its history isn't shown here). Choose New to start over.",
-                )))
-                .into_any_element(),
             Entry::Error(t) => row().child(dot(theme.danger)).child(div().text_sm().text_color(theme.danger).child(t.clone())).into_any_element(),
         }
     }
@@ -798,7 +1007,7 @@ impl Workspace {
                 }
                 if more || open {
                     c = c.child(Button::new(("claude-more", i)).ghost().xsmall().label(if open { tr("收起", "Less") } else { tr("显示全部", "Show all") }).on_click(cx.listener(move |this, _, window, cx| {
-                        let chat = this.claude_chat_mut(window, cx);
+                        let chat = this.native_chat_mut(window, cx);
                         if !chat.expanded.remove(&i) {
                             chat.expanded.insert(i);
                         }
@@ -811,6 +1020,38 @@ impl Workspace {
                 let content = s("content");
                 let (preview, more) = head(&content, 8);
                 Some(card().child(mono(if more { format!("{preview}\n…") } else { preview }, theme.foreground)).into_any_element())
+            }
+            "Patch" => {
+                let open = chat.expanded.contains(&i);
+                let limit = if open { 400 } else { 14 };
+                let mut c = card();
+                let mut more = false;
+                for change in input["changes"].as_array().into_iter().flatten() {
+                    let (shown, cut) = head(change["diff"].as_str().unwrap_or(""), limit);
+                    more |= cut;
+                    for line in shown.lines() {
+                        let color = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+                            theme.muted_foreground
+                        } else if line.starts_with('+') {
+                            theme.success
+                        } else if line.starts_with('-') {
+                            theme.danger
+                        } else {
+                            theme.foreground
+                        };
+                        c = c.child(mono(line.to_string(), color));
+                    }
+                }
+                if more || open {
+                    c = c.child(Button::new(("claude-more", i)).ghost().xsmall().label(if open { tr("收起", "Less") } else { tr("显示全部", "Show all") }).on_click(cx.listener(move |this, _, window, cx| {
+                        let chat = this.native_chat_mut(window, cx);
+                        if !chat.expanded.remove(&i) {
+                            chat.expanded.insert(i);
+                        }
+                        cx.notify();
+                    })));
+                }
+                Some(c.into_any_element())
             }
             "Edit" | "MultiEdit" => {
                 let (old, _) = head(&s("old_string"), 5);
@@ -851,8 +1092,8 @@ impl Workspace {
     // -----------------------------------------------------------------
     // Test helpers
 
-    pub fn claude_entries(&self) -> Vec<String> {
-        self.claude_chat()
+    pub fn native_entries(&self) -> Vec<String> {
+        self.native_chat()
             .map(|c| {
                 c.entries
                     .iter()
@@ -860,10 +1101,10 @@ impl Workspace {
                         Entry::User(t) => format!("you: {t}"),
                         Entry::Assistant { text, .. } => format!("claude: {text}"),
                         Entry::Thought { secs } => format!("thought: {}", secs.is_some()),
+                        Entry::Reasoned => "reasoned".to_string(),
                         Entry::Tool { name, mark, .. } => format!("tool: {name} {mark:?}"),
                         Entry::Ask { tool, answer, .. } => format!("ask: {tool} {answer:?}"),
                         Entry::Note(t) => format!("note: {t}"),
-                        Entry::Resumed => "resumed".to_string(),
                         Entry::Error(t) => format!("error: {t}"),
                     })
                     .collect()
@@ -871,60 +1112,80 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    pub fn claude_busy(&self) -> bool {
-        self.claude_chat().is_some_and(|c| c.busy)
+    /// (id, title) of each conversation in the history menu.
+    pub fn native_conversations(&self) -> Vec<(String, String)> {
+        self.native_chat().map(|c| c.conversations.iter().map(|c| (c.id.clone(), c.title.clone())).collect()).unwrap_or_default()
     }
 
-    pub fn claude_model_names(&self) -> Vec<String> {
-        self.claude_chat().map(|c| c.models.iter().map(|m| m.name.clone()).collect()).unwrap_or_default()
+    /// The conversation on screen.
+    pub fn native_current(&self) -> Option<String> {
+        self.native_chat().and_then(|c| c.current.clone())
     }
 
-    pub fn claude_model_label(&self) -> String {
-        self.claude_chat().map(AgentChat::model_name).unwrap_or_default()
+    pub fn ensure_native_for_test(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_native(fresh, window, cx);
+    }
+
+    pub fn native_open_conversation_for_test(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.native_open_conversation(id, window, cx);
+    }
+
+    pub fn native_busy(&self) -> bool {
+        self.native_chat().is_some_and(|c| c.busy)
+    }
+
+    pub fn native_model_names(&self) -> Vec<String> {
+        self.native_chat().map(|c| c.models.iter().map(|m| m.name.clone()).collect()).unwrap_or_default()
+    }
+
+    pub fn native_model_label(&self) -> String {
+        self.native_chat().map(AgentChat::model_name).unwrap_or_default()
     }
 
     /// (window, whole percent) of each limit.
-    pub fn claude_limits(&self) -> Vec<(String, i64)> {
-        self.claude_chat().map(|c| c.limits.iter().map(|l| (l.window.clone(), (l.used * 100.0).round() as i64)).collect()).unwrap_or_default()
+    pub fn native_limits(&self) -> Vec<(String, i64)> {
+        self.native_chat().map(|c| c.limits.iter().map(|l| (l.window.clone(), (l.used * 100.0).round() as i64)).collect()).unwrap_or_default()
     }
 
-    pub fn claude_warning(&self) -> Option<String> {
-        self.claude_chat().and_then(|c| c.warning().filter(|_| !c.banner_closed).map(|l| l.window.clone()))
+    pub fn native_warning(&self) -> Option<String> {
+        self.native_chat().and_then(|c| c.warning().filter(|_| !c.banner_closed).map(|l| l.window.clone()))
     }
 
-    pub fn claude_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.claude_chat_mut(window, cx).input.update(cx, |i, cx| i.set_value(text.to_string(), window, cx));
+    pub fn native_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.native_chat_mut(window, cx).input.update(cx, |i, cx| i.set_value(text.to_string(), window, cx));
     }
 
-    pub fn claude_answer_for_test(&mut self, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.claude_chat().and_then(|c| c.entries.iter().rev().find_map(|e| if let Entry::Ask { id, answer: None, .. } = e { Some(id.clone()) } else { None }));
+    pub fn native_answer_for_test(&mut self, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.native_chat().and_then(|c| c.entries.iter().rev().find_map(|e| if let Entry::Ask { id, answer: None, .. } = e { Some(id.clone()) } else { None }));
         if let Some(id) = id {
-            self.claude_answer(&id, allow, window, cx);
+            self.native_answer(&id, allow, window, cx);
         }
     }
 
-    pub fn claude_set_model_for_test(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.claude_set_model(value, window, cx);
+    pub fn native_set_model_for_test(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.native_set_model(value, window, cx);
     }
 
-    pub fn claude_set_mode_for_test(&mut self, mode: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(m) = MODES.iter().find(|m| m.0 == mode) {
-            self.claude_set_mode(m.0, window, cx);
+    pub fn native_set_mode_for_test(&mut self, mode: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(m) = self.native_chat().and_then(|c| c.kind.modes().iter().find(|m| m.0 == mode)) {
+            let id = m.0;
+            self.native_set_mode(id, window, cx);
         }
     }
 
     /// The mode menu's choice, as clicked (Full Access opens its confirmation).
-    pub fn claude_choose_mode_for_test(&mut self, mode: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(m) = MODES.iter().find(|m| m.0 == mode) {
-            self.claude_choose_mode(m.0, window, cx);
+    pub fn native_choose_mode_for_test(&mut self, mode: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(m) = self.native_chat().and_then(|c| c.kind.modes().iter().find(|m| m.0 == mode)) {
+            let id = m.0;
+            self.native_choose_mode(id, window, cx);
         }
     }
 
-    pub fn claude_mode(&self) -> String {
-        self.claude_chat().map(|c| c.mode.to_string()).unwrap_or_default()
+    pub fn native_mode(&self) -> String {
+        self.native_chat().map(|c| c.mode.to_string()).unwrap_or_default()
     }
 
-    pub fn claude_stop_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.claude_stop(window, cx);
+    pub fn native_stop_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.native_stop(window, cx);
     }
 }

@@ -250,7 +250,10 @@ installed `claude` in the project's folder over its stream-json protocol, shows
 the reply, the thinking time, and each tool as a card (Bash input and output,
 a file's name and a preview of what is written, edits as red and green lines),
 asks before it changes anything (Allow / Deny), and continues the project's
-last conversation (its older messages are not shown). The toolbar switches the
+last conversation, with what was said in it on screen. **History** in the header
+lists this project's earlier conversations (only this project's, read from Claude
+Code's own transcripts, so those started in a terminal or VS Code in the same
+folder are there too) and opens one; New starts a fresh one. The toolbar switches the
 model and the permission mode (Ask, Accept edits, Plan, and Full Access, which
 asks you to confirm and then never asks again for that conversation; New
 returns to asking), shows how much of the

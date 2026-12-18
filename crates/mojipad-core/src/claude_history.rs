@@ -1,6 +1,7 @@
 //! Claude Code's earlier conversations in a project, read from the transcripts
-//! it keeps (`~/.claude/projects/<folder>/<session>.jsonl`): the list for the
-//! history menu, and what was said in one, to show when it is continued.
+//! it keeps (`<config>/projects/<folder>/<session>.jsonl`, the config folder
+//! being `~/.claude` unless `CLAUDE_CONFIG_DIR` says otherwise): the list for
+//! the history menu, and what was said in one, to show when it is continued.
 //!
 //! The files belong to Claude Code and their format is not a promise, so
 //! everything here skips what it does not understand.
@@ -27,15 +28,29 @@ pub fn encode_folder(cwd: &Path) -> String {
     cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-/// Where a project's transcripts are, under `home` (the user's home folder).
-pub fn project_dir(home: &Path, cwd: &Path) -> PathBuf {
-    home.join(".claude").join("projects").join(encode_folder(cwd))
+/// Claude Code's config folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+pub fn config_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    Some(PathBuf::from(home).join(".claude"))
+}
+
+/// Where a project's transcripts are, under Claude Code's config folder.
+/// Claude Code names the folder after the real path of the project, so a
+/// symbolic link in the way is resolved first.
+pub fn project_dir(config: &Path, cwd: &Path) -> PathBuf {
+    let real = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    // Windows' `\\?\C:\…` form is not what Claude Code names it after.
+    let real = real.to_string_lossy().strip_prefix("\\\\?\\").map_or(real.clone(), PathBuf::from);
+    config.join("projects").join(encode_folder(&real))
 }
 
 /// The project's conversations, newest first. Empty ones (nothing was ever
 /// asked) and Claude Code's helper sessions are left out.
-pub fn conversations(home: &Path, cwd: &Path) -> Vec<Conversation> {
-    let Ok(dir) = std::fs::read_dir(project_dir(home, cwd)) else { return Vec::new() };
+pub fn conversations(config: &Path, cwd: &Path) -> Vec<Conversation> {
+    let Ok(dir) = std::fs::read_dir(project_dir(config, cwd)) else { return Vec::new() };
     let mut files: Vec<(i64, PathBuf)> = dir
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -58,12 +73,12 @@ pub fn conversations(home: &Path, cwd: &Path) -> Vec<Conversation> {
 /// What was said in one conversation, oldest first: your questions, its
 /// answers, where it thought, and the tools it used with what they gave back.
 /// Only the latest [`PAST_MAX`] things are kept.
-pub fn history(home: &Path, cwd: &Path, id: &str) -> Vec<Past> {
+pub fn history(config: &Path, cwd: &Path, id: &str) -> Vec<Past> {
     // The id becomes part of a path: keep it to a file name.
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Vec::new();
     }
-    let Ok(file) = File::open(project_dir(home, cwd).join(format!("{id}.jsonl"))) else { return Vec::new() };
+    let Ok(file) = File::open(project_dir(config, cwd).join(format!("{id}.jsonl"))) else { return Vec::new() };
     let mut out: Vec<Past> = Vec::new();
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
@@ -288,6 +303,30 @@ mod tests {
         assert!(history(&h, &cwd, "../../etc/passwd").is_empty());
         assert!(history(&h, &cwd, "missing").is_empty());
         let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// Against the transcripts of this very repository on the developer's machine
+    /// (the real format, not ours): only counts are printed.
+    #[test]
+    #[ignore = "reads the real ~/.claude of whoever runs it"]
+    fn real_transcripts_read_without_trouble() {
+        let (Some(config), Ok(cwd)) = (config_dir(), std::env::current_dir()) else { return };
+        let cwd = cwd.ancestors().find(|p| p.join("Cargo.lock").exists()).unwrap_or(&cwd).to_path_buf();
+        let list = conversations(&config, &cwd);
+        println!("{} conversations", list.len());
+        for c in list.iter().take(3) {
+            let past = history(&config, &cwd, &c.id);
+            let kinds = |f: fn(&Past) -> bool| past.iter().filter(|p| f(p)).count();
+            println!(
+                "{}: {} things ({} questions, {} answers, {} tools), title {} chars",
+                &c.id[..8.min(c.id.len())],
+                past.len(),
+                kinds(|p| matches!(p, Past::User(_))),
+                kinds(|p| matches!(p, Past::Assistant(_))),
+                kinds(|p| matches!(p, Past::Tool { .. })),
+                c.title.chars().count()
+            );
+        }
     }
 
     #[test]

@@ -217,18 +217,18 @@ impl Workspace {
     pub(super) fn chat_intercept(&mut self, ev: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let k = &ev.keystroke;
         // Esc stops a running Claude Code turn, as it does in its own terminal.
-        if self.chat.open && k.key == "escape" && self.claude_busy() && self.claude_input_focused(window, cx) {
+        if self.chat.open && k.key == "escape" && self.native_busy() && self.native_input_focused(window, cx) {
             cx.stop_propagation();
-            self.claude_stop(window, cx);
+            self.native_stop(window, cx);
             return true;
         }
         if !self.chat.open || k.key != "enter" || k.modifiers.shift || k.modifiers.alt {
             return false;
         }
         // The native Claude Code box, or the built-in chat's.
-        if self.claude_input_focused(window, cx) {
+        if self.native_input_focused(window, cx) {
             cx.stop_propagation();
-            self.claude_send(window, cx);
+            self.native_send(window, cx);
             return true;
         }
         if !self.chat.input.focus_handle(cx).is_focused(window) {
