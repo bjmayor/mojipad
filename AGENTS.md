@@ -3,10 +3,14 @@
 Mojipad is a GPUI text editor (UI toolkit: gpui-kit) for macOS, Windows and Linux. Its first job is to open any text file in the right encoding. `README.md` says what it does. `docs/plan.md` is the dated plan and progress log (Chinese).
 
 - `src/`: the app. `src/workspace/` has one module per feature (terminal, sidebar, find …). `src/actions.rs` holds the actions, menus and key bindings.
-- `crates/mojipad-core/`: logic without a UI: encoding detection, the terminal session (alacritty_terminal), task runners, source control.
+- `crates/mojipad-core/`: logic without a UI: encoding detection, the terminal session (alacritty_terminal), task runners, source control, and the agent backends (`agent_host.rs`: the `AgentSession` trait and `Event`s every agent speaks, plus Claude Code over stream-json; `claude_history.rs`: a project's earlier conversations from Claude Code's transcripts).
 - `tests/ui.rs`: UI tests that drive the real `Workspace` in a headless GPUI window.
 - `integrations/raycast/`: the Raycast extension (TypeScript, Node 22). In that folder: `npm install`, then `npm test`, `npm run typecheck`, `npm run lint`, `npm run build`. CI does not run them yet. See its README.
 - `scripts/package-macos.sh`, `.github/workflows/`: packaging, CI and release.
+
+## The AI panel's native chat
+
+`src/workspace/agent_chat.rs` draws one conversation per agent and project from `Event`s; it knows nothing about a particular program. A backend implements `AgentSession` and turns its program's protocol into `Event`s (tool calls use the names the chat renders: `Bash` with `command`, `Patch` with `changes[{path, kind, diff}]`, `Read`/`Write`/`Edit` with `file_path`). Test a backend against a fake program script (canned JSON lines, `printf '%s\n'` not `echo`), and keep any test that talks to the real agent `#[ignore]`d and tiny: every real turn spends the user's quota. Tests that need Claude Code's files point `claude_config_dir` at a scratch folder instead of the real `~/.claude`.
 
 ## Rules
 

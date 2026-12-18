@@ -134,6 +134,8 @@ pub(super) struct AgentChat {
     stopping: bool,
     /// The model the user picked, else what Claude Code runs.
     model: Option<String>,
+    /// The effort level the user picked, else the agent's default.
+    effort: Option<String>,
     running_model: String,
     models: Vec<ModelInfo>,
     mode: &'static str,
@@ -167,6 +169,7 @@ impl AgentChat {
             busy: false,
             stopping: false,
             model: None,
+            effort: None,
             running_model: String::new(),
             models: Vec::new(),
             mode: "default",
@@ -195,6 +198,12 @@ impl AgentChat {
         self.limits.iter().filter(|l| l.used >= 0.75 || l.status.as_deref().is_some_and(|s| s != "allowed")).max_by(|a, b| a.used.total_cmp(&b.used))
     }
 
+    /// The effort levels of the model in use (the first listed model's until one is chosen).
+    fn efforts(&self) -> Vec<String> {
+        let chosen = self.model.as_deref().and_then(|v| self.models.iter().find(|m| m.value == v));
+        chosen.or_else(|| self.models.first()).map(|m| m.efforts.clone()).unwrap_or_default()
+    }
+
     fn model_name(&self) -> String {
         let value = self.model.as_deref().unwrap_or("");
         self.models
@@ -221,6 +230,7 @@ fn start_claude(
     start: Start,
     mode: &str,
     model: Option<String>,
+    effort: Option<String>,
     events: futures::channel::mpsc::UnboundedSender<Event>,
 ) -> Result<(Box<dyn AgentSession>, Option<String>), String> {
     let program = program
@@ -251,8 +261,8 @@ fn start_claude(
         permission_mode: Some(claude_mode(mode).to_string()),
         model,
         env,
-        // Lets the mode menu switch to Full Access without restarting; it is not on by itself.
-        extra_args: vec!["--allow-dangerously-skip-permissions".to_string()],
+        // The first lets the mode menu switch to Full Access without restarting; it is not on by itself.
+        extra_args: ["--allow-dangerously-skip-permissions".to_string()].into_iter().chain(effort.into_iter().flat_map(|e| ["--effort".to_string(), e])).collect(),
     };
     let session = ClaudeSession::start(&opts, move |e| drop(events.unbounded_send(e))).map_err(|e| format!("{}{e}", tr("无法启动 Claude Code：", "Can't start Claude Code: ")))?;
     Ok((Box::new(session), id))
@@ -425,10 +435,11 @@ impl Workspace {
         let root = chat.root.clone();
         let mode = chat.mode.to_string();
         let model = chat.model.clone();
+        let effort = chat.effort.clone();
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Event>();
         let begin = cx.background_executor().spawn(async move {
             match kind {
-                Kind::Claude => start_claude(program, cwd, config, start, &mode, model, tx),
+                Kind::Claude => start_claude(program, cwd, config, start, &mode, model, effort, tx),
                 other => Err(format!("{} {}", other.name(), tr("还不能在这里使用。", "is not available here yet."))),
             }
         });
@@ -649,6 +660,18 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The effort menu. Claude Code takes its level when it starts, so it restarts
+    /// on the same conversation; the others change it for the next message.
+    pub(super) fn native_set_effort(&mut self, level: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = self.native_chat_mut(window, cx);
+        chat.effort = Some(level.to_string());
+        let live = chat.session.as_ref().map(|s| s.set_effort(Some(level)));
+        if matches!(live, Some(Err(_))) && let Some(id) = chat.current.clone() {
+            self.native_open_conversation(&id, window, cx);
+        }
+        cx.notify();
+    }
+
     /// The mode menu: Full Access asks first, the others switch at once.
     pub(super) fn native_choose_mode(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         if mode != FULL_ACCESS || self.native_chat().is_some_and(|c| c.mode == FULL_ACCESS) {
@@ -805,6 +828,18 @@ impl Workspace {
                 menu
             })
         };
+        let efforts = chat.efforts();
+        let effort_button = (!efforts.is_empty()).then(|| {
+            let view = view.clone();
+            let label = chat.effort.clone().unwrap_or_else(|| tr("强度", "Effort").to_string());
+            Button::new("claude-effort").ghost().xsmall().label(format!("{label} ▾")).tooltip(tr("思考强度", "Reasoning effort")).dropdown_menu(move |mut menu: PopupMenu, w, _| {
+                for level in efforts.clone() {
+                    let value = level.clone();
+                    menu = menu.item(PopupMenuItem::new(level).on_click(w.listener_for(&view, move |this, _, window, cx| this.native_set_effort(&value, window, cx))));
+                }
+                menu
+            })
+        });
         let modes = chat.kind.modes();
         let mode_label = modes.iter().find(|m| m.0 == chat.mode).map_or("", |m| tr(m.1, m.2));
         let mode_button = (!modes.is_empty()).then(|| {
@@ -850,6 +885,7 @@ impl Workspace {
             .gap_1()
             .items_center()
             .child(model_button)
+            .children(effort_button)
             .children(mode_button)
             .children((selected_lines > 0).then(|| div().text_xs().text_color(theme.muted_foreground).child(format!("{selected_lines} {}", tr("行已选中", "lines selected")))))
             .children(limit_chip)
@@ -1120,6 +1156,14 @@ impl Workspace {
     /// The conversation on screen.
     pub fn native_current(&self) -> Option<String> {
         self.native_chat().and_then(|c| c.current.clone())
+    }
+
+    pub fn native_efforts(&self) -> Vec<String> {
+        self.native_chat().map(AgentChat::efforts).unwrap_or_default()
+    }
+
+    pub fn native_set_effort_for_test(&mut self, level: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.native_set_effort(level, window, cx);
     }
 
     pub fn ensure_native_for_test(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
