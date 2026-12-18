@@ -1,3 +1,4 @@
+pub mod agent_host;
 pub mod ai;
 pub mod appearance;
 pub mod bigfile;
