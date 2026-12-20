@@ -1273,6 +1273,79 @@ async fn terminal_agents_resume_in_project_only(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A project's versions of Go, Node, Python …: what its files ask for is found among the installed
+/// ones, a choice overrides it, and a new terminal's shell is told to use them after it has
+/// run its own start-up files.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn a_projects_runtime_versions_reach_its_terminals(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("runtimes");
+    let home = dir.join("home");
+    let file = |p: PathBuf| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "x").unwrap();
+    };
+    for v in ["go1.23.12", "go1.25"] {
+        file(home.join(".gvm/gos").join(v).join("bin/go"));
+    }
+    std::fs::create_dir_all(home.join(".gvm/pkgsets/go1.25/global/bin")).unwrap();
+    for v in ["v18.20.7", "v20.11.0"] {
+        file(home.join(".nvm/versions/node").join(v).join("bin/node"));
+    }
+    let project = dir.join("shop");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("go.mod"), "module shop\n\ngo 1.25\n").unwrap();
+    std::fs::write(project.join(".nvmrc"), "18\n").unwrap();
+    // A shell (by its name: zsh) that records the first line it is typed, instead of running anything.
+    let shell = dir.join("zsh");
+    std::fs::write(&shell, "#!/bin/sh\nread -r line\nprintf '%s' \"$line\" > launch.txt\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("settings.json"),
+        format!(r#"{{"language_servers": false, "ai_panel_default_open": false, "ai_native": false, "terminal_shell": "{}", "runtime_home": "{}"}}"#, shell.display(), home.display()),
+    )
+    .unwrap();
+    let (h, view) = open(cx, &data, vec![project.clone()]).await;
+    let label = |cx: &mut TestAppContext, rt: &str| cx.update(|cx| view.read(cx).runtime_label_for_test(rt));
+    let choose = |cx: &mut TestAppContext, rt: &str, choice: &str| cx.update_window(h, |_, window, cx| view.update(cx, |w, cx| w.runtime_choose_for_test(rt, choice, window, cx))).unwrap();
+    let script = |cx: &mut TestAppContext| {
+        let line = cx.update(|cx| view.read(cx).runtime_shell_line_for_test("/bin/zsh"));
+        line.map(|l| std::fs::read_to_string(l.trim_start().trim_start_matches(". ").trim_matches('\'')).unwrap())
+    };
+
+    // What the files ask for: go.mod's `go 1.25` and .nvmrc's 18, found among what is installed.
+    assert_eq!(label(cx, "go"), "Go 1.25");
+    assert_eq!(label(cx, "node"), "Node.js 18.20.7");
+    let sh = script(cx).expect("a script for a project that settled on versions");
+    assert!(sh.contains(&format!("export GOROOT='{}'", home.join(".gvm/gos/go1.25").display())), "{sh}");
+    assert!(sh.contains(&format!("export GOPATH='{}'", home.join(".gvm/pkgsets/go1.25/global").display())), "gvm's package set goes with its Go: {sh}");
+    assert!(sh.contains(&home.join(".nvm/versions/node/v18.20.7/bin").display().to_string()), "{sh}");
+
+    // A choice beats the files, and a new terminal's shell is typed the line that uses it.
+    choose(cx, "go", "1.23.12");
+    assert_eq!(label(cx, "go"), "Go 1.23.12");
+    cx.update_window(h, |_, window, cx| window.press("ctrl-`", cx)).unwrap();
+    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("launch.txt")).is_ok_and(|l| l.starts_with(" . '") && l.contains("/runtimes/"))), "{:?}", std::fs::read_to_string(project.join("launch.txt")));
+    let sh = script(cx).unwrap();
+    assert!(sh.contains(&format!("export GOROOT='{}'", home.join(".gvm/gos/go1.23.12").display())), "{sh}");
+    assert!(sh.contains("*/.gvm/pkgsets/*) export GOPATH=\"$HOME/go\""), "no package set made for it, so a gvm one left in the shell is put back: {sh}");
+
+    // The system's own: nothing is set for it; and with nothing set for any, nothing is typed.
+    choose(cx, "go", "system");
+    assert!(script(cx).is_some_and(|s| !s.contains("GOROOT") && s.contains("v18.20.7")));
+    choose(cx, "node", "system");
+    assert!(script(cx).is_none());
+    assert!(label(cx, "node").starts_with("Node.js · "), "{}", label(cx, "node"));
+    // Back to what the files ask for.
+    choose(cx, "go", "auto");
+    choose(cx, "node", "auto");
+    assert_eq!(label(cx, "go"), "Go 1.25");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[gpui_kit::test]
 async fn terminal_runs_commands_and_reloads_changed_files(cx: &mut TestAppContext) {

@@ -170,7 +170,15 @@ impl Workspace {
             let slot_key = (key, PathBuf::from(format!("ssh:{}", t.place())), root.clone());
             return self.lsp_start_slot(id, slot_key, cx, move || Client::start_remote(lang, &t, &root));
         }
-        let pins = self.lsp.pins.entry(root.clone()).or_insert_with(|| Arc::new(Pins::read(&root))).clone();
+        let pins = match self.lsp.pins.get(&root) {
+            Some(p) => p.clone(),
+            None => {
+                // What the project chose for its runtimes goes over what its files pin.
+                let p = Arc::new(self.apply_runtime_choices(Pins::read(&root), &root));
+                self.lsp.pins.insert(root.clone(), p.clone());
+                p
+            }
+        };
         let want = Want::new(lang, &pins);
         let fkey = (key, want.clone());
         let chosen = self.settings.language_server_paths.get(key).cloned();

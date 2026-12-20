@@ -27,6 +27,29 @@ pub enum Runtime {
     Python,
     Ruby,
     Go,
+    Php,
+    Rust,
+}
+
+impl Runtime {
+    /// The ones a project can choose a version of.
+    pub const ALL: [Runtime; 6] = [Runtime::Go, Runtime::Node, Runtime::Python, Runtime::Php, Runtime::Rust, Runtime::Ruby];
+
+    /// The key a project's settings know it by.
+    pub fn key(self) -> &'static str {
+        match self {
+            Runtime::Node => "node",
+            Runtime::Python => "python",
+            Runtime::Ruby => "ruby",
+            Runtime::Go => "go",
+            Runtime::Php => "php",
+            Runtime::Rust => "rust",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Runtime> {
+        Runtime::ALL.into_iter().find(|r| r.key() == key)
+    }
 }
 
 impl Runtime {
@@ -36,6 +59,8 @@ impl Runtime {
             Runtime::Python => "Python",
             Runtime::Ruby => "Ruby",
             Runtime::Go => "Go",
+            Runtime::Php => "PHP",
+            Runtime::Rust => "Rust",
         }
     }
 
@@ -46,6 +71,8 @@ impl Runtime {
             Runtime::Python => &["python"],
             Runtime::Ruby => &["ruby"],
             Runtime::Go => &["golang", "go"],
+            Runtime::Php => &["php"],
+            Runtime::Rust => &["rust"],
         }
     }
 
@@ -56,6 +83,8 @@ impl Runtime {
             Runtime::Python => &[".python-version"],
             Runtime::Ruby => &[".ruby-version"],
             Runtime::Go => &[".go-version"],
+            Runtime::Php => &[".php-version"],
+            Runtime::Rust => &[],
         }
     }
 }
@@ -100,6 +129,8 @@ pub const FILES: &[&str] = &[
     ".python-version",
     ".ruby-version",
     ".go-version",
+    ".php-version",
+    "go.mod",
     ".tool-versions",
     "mise.toml",
     ".mise.toml",
@@ -139,7 +170,7 @@ impl Pins {
                 self.set_rust(&ch, &file);
             }
         }
-        for rt in [Runtime::Node, Runtime::Python, Runtime::Ruby, Runtime::Go] {
+        for rt in [Runtime::Node, Runtime::Python, Runtime::Ruby, Runtime::Go, Runtime::Php] {
             if self.runtimes.contains_key(&rkey(rt)) {
                 continue;
             }
@@ -162,7 +193,7 @@ impl Pins {
                     }
                     continue;
                 }
-                for rt in [Runtime::Node, Runtime::Python, Runtime::Ruby, Runtime::Go] {
+                for rt in [Runtime::Node, Runtime::Python, Runtime::Ruby, Runtime::Go, Runtime::Php] {
                     if rt.tool_names().contains(&tool) && !self.runtimes.contains_key(&rkey(rt)) {
                         self.set_runtime(rt, v, &file);
                     }
@@ -188,12 +219,19 @@ impl Pins {
                     }
                     continue;
                 }
-                for rt in [Runtime::Node, Runtime::Python, Runtime::Ruby, Runtime::Go] {
+                for rt in [Runtime::Node, Runtime::Python, Runtime::Ruby, Runtime::Go, Runtime::Php] {
                     if rt.tool_names().contains(&tool.as_str()) && !self.runtimes.contains_key(&rkey(rt)) {
                         self.set_runtime(rt, v, &file);
                     }
                 }
             }
+        }
+        // go.mod asks for Go too, though only as a minimum: the weakest of the pins.
+        if !self.runtimes.contains_key(&rkey(Runtime::Go))
+            && let Some((s, file)) = read("go.mod")
+            && let Some(v) = go_mod_version(&s)
+        {
+            self.set_runtime(Runtime::Go, &v, &file);
         }
     }
 
@@ -242,8 +280,50 @@ impl Pins {
     }
 
     pub fn runtime(&self, rt: Runtime) -> Option<&Pinned> {
+        if rt == Runtime::Rust {
+            return self.rust.as_ref();
+        }
         self.runtimes.get(&rkey(rt))
     }
+
+    /// The version the user chose for `rt`, laid over what files pin (`None`: the system's own).
+    pub fn set_chosen(&mut self, rt: Runtime, version: Option<String>) {
+        let pinned = version.map(|version| Pinned { version, file: PathBuf::from("Mojipad") });
+        if rt == Runtime::Rust {
+            self.rust = pinned;
+        } else if let Some(p) = pinned {
+            self.runtimes.insert(rkey(rt), p);
+        } else {
+            self.runtimes.remove(&rkey(rt));
+        }
+    }
+
+    /// Whether what is pinned for `rt` is only the least version that will do (go.mod's `go 1.25`).
+    pub fn is_minimum(&self, rt: Runtime) -> bool {
+        rt == Runtime::Go && self.runtime(rt).is_some_and(|p| p.file.file_name().is_some_and(|n| n == "go.mod"))
+    }
+}
+
+/// The Go version a go.mod asks for: its `toolchain` line, else its `go` line.
+fn go_mod_version(s: &str) -> Option<String> {
+    let mut go = None;
+    for line in s.lines() {
+        let line = line.split("//").next().unwrap_or("").trim();
+        if let Some(v) = line.strip_prefix("toolchain ") {
+            let v = v.trim().trim_start_matches("go");
+            if v.starts_with(|c: char| c.is_ascii_digit()) {
+                return Some(v.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("go ")
+            && go.is_none()
+        {
+            let v = v.trim();
+            if v.starts_with(|c: char| c.is_ascii_digit()) {
+                go = Some(v.to_string());
+            }
+        }
+    }
+    go
 }
 
 /// "1.2.3", "1.10", "v0.16.2", "2024-08-05", "1.0.0-beta.1".
@@ -277,61 +357,10 @@ pub fn matches(version: &str, want: &str) -> bool {
     wp.len() <= vp.len() && wp.iter().zip(&vp).all(|(a, b)| a == b) && w.starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// The `bin` folder of an installed runtime matching `want`, newest first,
-/// from the usual version managers (nvm, fnm, volta, asdf, mise, pyenv,
-/// rbenv, chruby, gvm, Go's own `~/sdk`).
+/// The `bin` folder of an installed runtime matching `want`, newest first, from
+/// the usual version managers (see [`crate::runtimes`]).
 pub fn runtime_bin(rt: Runtime, want: &str) -> Option<PathBuf> {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)?;
-    let mise = std::env::var_os("MISE_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share/mise")).join("installs");
-    let asdf = std::env::var_os("ASDF_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| home.join(".asdf")).join("installs");
-    // (folder of versions, path from a version folder to its bin)
-    let mut places: Vec<(PathBuf, &str)> = match rt {
-        Runtime::Node => vec![
-            (std::env::var_os("NVM_DIR").map(PathBuf::from).unwrap_or_else(|| home.join(".nvm")).join("versions/node"), "bin"),
-            (std::env::var_os("FNM_DIR").map(PathBuf::from).unwrap_or_else(|| home.join("Library/Application Support/fnm")).join("node-versions"), "installation/bin"),
-            (home.join(".local/share/fnm/node-versions"), "installation/bin"),
-            (home.join(".volta/tools/image/node"), "bin"),
-            (asdf.join("nodejs"), "bin"),
-            (mise.join("node"), "bin"),
-        ],
-        Runtime::Python => vec![
-            (std::env::var_os("PYENV_ROOT").map(PathBuf::from).unwrap_or_else(|| home.join(".pyenv")).join("versions"), "bin"),
-            (asdf.join("python"), "bin"),
-            (mise.join("python"), "bin"),
-        ],
-        Runtime::Ruby => vec![
-            (std::env::var_os("RBENV_ROOT").map(PathBuf::from).unwrap_or_else(|| home.join(".rbenv")).join("versions"), "bin"),
-            (home.join(".rubies"), "bin"),
-            (asdf.join("ruby"), "bin"),
-            (mise.join("ruby"), "bin"),
-        ],
-        Runtime::Go => vec![(home.join(".gvm/gos"), "bin"), (home.join("sdk"), "bin"), (asdf.join("golang"), "go/bin"), (mise.join("go"), "bin")],
-    };
-    if rt == Runtime::Node
-        && let Some(appdata) = std::env::var_os("APPDATA")
-    {
-        places.push((PathBuf::from(appdata).join("nvm"), "")); // nvm-windows
-    }
-    let mut best: Option<(Vec<u64>, PathBuf)> = None;
-    for (base, tail) in places {
-        let Ok(rd) = std::fs::read_dir(&base) else { continue };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            let bin = e.path().join(tail);
-            if !bin.is_dir() || !(name == want || matches(&name, want)) {
-                continue;
-            }
-            let key = version_key(&name);
-            if best.as_ref().is_none_or(|(k, _)| key > *k) {
-                best = Some((key, bin));
-            }
-        }
-    }
-    best.map(|(_, b)| b)
-}
-
-fn version_key(s: &str) -> Vec<u64> {
-    s.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).map(|p| p.parse().unwrap_or(0)).collect()
+    crate::runtimes::find(&crate::runtimes::Layout::from_env()?, rt, want).map(|i| i.bin)
 }
 
 #[cfg(test)]
@@ -392,32 +421,32 @@ mod tests {
     }
 
     #[test]
-    fn finds_runtimes() {
-        let d = tmp("rt");
-        for v in ["v18.12.0", "v18.20.7", "v20.11.0"] {
-            std::fs::create_dir_all(d.join(".nvm/versions/node").join(v).join("bin")).unwrap();
-        }
-        std::fs::create_dir_all(d.join(".pyenv/versions/3.11.4/bin")).unwrap();
-        std::fs::create_dir_all(d.join(".pyenv/versions/myenv/bin")).unwrap();
-        // SAFETY: tests in this module don't read these concurrently.
-        let saved = [("NVM_DIR", std::env::var_os("NVM_DIR")), ("PYENV_ROOT", std::env::var_os("PYENV_ROOT"))];
-        unsafe {
-            std::env::set_var("NVM_DIR", d.join(".nvm"));
-            std::env::set_var("PYENV_ROOT", d.join(".pyenv"));
-        }
-        assert_eq!(runtime_bin(Runtime::Node, "18"), Some(d.join(".nvm/versions/node/v18.20.7/bin")));
-        assert_eq!(runtime_bin(Runtime::Node, "v18.12.0"), Some(d.join(".nvm/versions/node/v18.12.0/bin")));
-        assert_eq!(runtime_bin(Runtime::Node, "16"), None);
-        assert_eq!(runtime_bin(Runtime::Python, "myenv"), Some(d.join(".pyenv/versions/myenv/bin")));
-        assert_eq!(runtime_bin(Runtime::Python, "3.11"), Some(d.join(".pyenv/versions/3.11.4/bin")));
-        unsafe {
-            for (k, v) in saved {
-                match v {
-                    Some(v) => std::env::set_var(k, v),
-                    None => std::env::remove_var(k),
-                }
-            }
-        }
+    fn go_mod_and_php_version_are_pins_too_but_go_mod_is_the_weakest() {
+        let d = tmp("gomod");
+        std::fs::write(d.join("go.mod"), "module x
+
+go 1.24
+
+toolchain go1.25.1
+").unwrap();
+        let p = Pins::read(&d);
+        assert_eq!(p.runtime(Runtime::Go).map(|x| x.version.as_str()), Some("1.25.1"), "the toolchain line, else the go line");
+        assert!(p.is_minimum(Runtime::Go));
+        std::fs::write(d.join("go.mod"), "module x
+go 1.24.0 // here
+").unwrap();
+        assert_eq!(Pins::read(&d).runtime(Runtime::Go).map(|x| x.version.as_str()), Some("1.24.0"));
+        // A file that names the version outright beats it.
+        std::fs::write(d.join(".go-version"), "1.22.5\n").unwrap();
+        let p = Pins::read(&d);
+        assert_eq!(p.runtime(Runtime::Go).map(|x| x.version.as_str()), Some("1.22.5"));
+        assert!(!p.is_minimum(Runtime::Go));
+        std::fs::write(d.join(".php-version"), "8.3\n").unwrap();
+        std::fs::write(d.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"stable\"\n").unwrap();
+        let p = Pins::read(&d);
+        assert_eq!(p.runtime(Runtime::Php).map(|x| x.version.as_str()), Some("8.3"));
+        assert_eq!(p.runtime(Runtime::Rust).map(|x| x.version.as_str()), Some("stable"));
+        assert_eq!(Runtime::from_key("php"), Some(Runtime::Php));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

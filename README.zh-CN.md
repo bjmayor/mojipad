@@ -80,7 +80,7 @@
 在标题栏点 **工具**，选择面板后用箭头停靠到左、右或底部。面板内可快速切到运行、AI、调用、结构或问题。「项目偏好」可以交换文件栏与聊天位置、加一个项目运行快捷键，或启用独立外观后再调整字体和主题。外观随前台窗口切换。工具偏好和收藏保存在本机应用数据目录，仓库里的配置不会自动运行脚本。
 
 - **运行与终端**　F5 运行，F6 根据光标上方的测试声明筛选测试，Shift+F5 重跑。按当前文件附近的 Cargo、Go、前端、Flutter、Swift、Python、PHP 或 Godot 配置选择命令。测试筛选依赖框架，Godot 优先执行 tests/run.gd，没有该脚本时执行无界面编辑器检查。任务使用磁盘版本，请先保存。点击报错位置跳转。输入命令可执行或收藏，也能在输入名称后重命名活动终端。◫ 分屏，切换项目会保留各自的终端。
-- **调试**　打开 Python 或 Go 源文件，或填入已编译的 LLDB 目标路径。Go 文件可在调试面板选用本机 GVM 版本，同时用于此项目的运行、测试和调试。启动后等终端显示调试器提示符，再设置当前行断点、继续、单步、看变量或调用栈。
+- **调试**　打开 Python 或 Go 源文件，或填入已编译的 LLDB 目标路径。Go 的版本用项目选的那个（见下面「Go、Node、Python、PHP、Rust 的版本」），同时用于此项目的运行、测试和调试。启动后等终端显示调试器提示符，再设置当前行断点、继续、单步、看变量或调用栈。
 - **AI 任务与审查**　查看各项目内置 AI 状态和 Claude Code、Codex 终端。终端状态根据可见输出估计。Git 项目在任务前点「记录起点」，完成后点「汇总」，查看差异、标记接受或二次确认回滚。记录包括期间的手工编辑和未忽略的新文件。回滚新文件会删除它，已再次修改的文件需重新汇总。记录只在当前窗口会话保留。
 - **阅读与联调**　悬浮预览定义，路径栏固定当前函数，调用树按名称查找上游调用，可存书签和回看导航历史。跨项目搜索先添加相关项目，最多显示 500 项。接口联调从当前行或输入的 URL 查找 Go 路由、处理函数和 HTTP 文件，打开请求后手动发送并查看响应。
 - **工作树与数据库**　工作树中填写新分支和目录创建，填两个分支比较，刷新后切换或清理。清理使用 Git 的普通移除命令。数据库使用已安装的 psql、mysql、redis-cli 及其本机连接配置。填写数据库名或 Redis 主机查看列或键。查询需再次点击确认，历史仅保留在内存中。请勿在命令收藏或查询中输入密码。
@@ -267,6 +267,7 @@ AI 对话也能管理项目：比如说「把我这个月改过代码的项目�
   - `rust-toolchain.toml` → 用该工具链的 rust-analyzer（通过 rustup 安装）。
   - `.nvmrc`、`.node-version`、`.python-version`、`.ruby-version`、`.tool-versions`、`mise.toml` → 语言服务器跑在指定版本的 Node/Python/Ruby/Go 上（从 nvm、fnm、volta、pyenv、rbenv、asdf、mise 等找）。
   - `.mojipad/settings.json` 指定语言服务器版本：`{"language_servers": {"intelephense": "1.10"}}`。
+- **Go、Node、Python、PHP、Rust 的版本**：状态栏显示当前文件所在语言、这个项目在用的版本（`Go 1.25.0`、`Node.js 18.20.7` 等），点一下可换，也可选「自动」（按项目文件的要求：`go.mod` 的 `go` / `toolchain` 行、`.go-version`、`.nvmrc`、`.python-version`、`.php-version`、`rust-toolchain.toml`、`.tool-versions`、`mise.toml`）或「系统」（不改动）。Studio 面板的「项目偏好」里有全部五个。选择保存在 Mojipad 自己的项目数据里，不写进你的仓库，并且在程序启动的每个地方生效：**新开的终端**（shell 跑完你自己的启动文件之后，再输入一行把版本设上去，所以 gvm、nvm 把别的版本设为默认也不会盖掉；Go 还会同时设好 `GOPATH`，用 gvm 对应那个版本的包集）、**运行、测试、调试任务**、**语言服务器**。Go 从 gvm、goenv、asdf、mise、`~/sdk` 和 Go 自己下载的工具链里找；Node 从 nvm、fnm、volta、asdf、mise、Homebrew；Python 从 pyenv、uv、asdf、mise、Homebrew、python.org（选了才用项目里的 `.venv`）；PHP 从 phpenv、phpbrew、asdf、mise、Homebrew 的 `php@8.x`；Rust 用 rustup 工具链。已经开着的终端保持原样。
 
   项目里的文件只能写**版本号**。Mojipad 从不运行项目里自带的程序，所以打开不可信仓库里的文件不会执行它的代码。
 

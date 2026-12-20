@@ -1,6 +1,7 @@
 use super::Tool::Search;
 use super::Tool::*;
 use super::*;
+use mojipad_core::pins::Runtime;
 type Cx<'a> = Context<'a, Workspace>;
 fn action(
     id: impl Into<ElementId>,
@@ -317,55 +318,7 @@ impl Workspace {
             }
             Debug => {
                 if go_file {
-                    let view = cx.entity();
-                    let label = p
-                        .go_root
-                        .as_deref()
-                        .and_then(Path::file_name)
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| tr("系统默认", "System").into());
-                    body = body.child(
-                        Button::new("go-toolchain")
-                            .ghost()
-                            .small()
-                            .label(format!("Go · {label} ▾"))
-                            .dropdown_menu(move |mut menu: PopupMenu, w, _| {
-                                menu = menu.item(
-                                    PopupMenuItem::new(tr("系统默认", "System")).on_click(
-                                        w.listener_for(&view, |s, _, _, cx| {
-                                            s.studio.state.profile.go_root = None;
-                                            s.studio.save(&s.data_dir);
-                                            cx.notify()
-                                        }),
-                                    ),
-                                );
-                                if let Some(home) = dirs::home_dir()
-                                    && let Ok(entries) = std::fs::read_dir(home.join(".gvm/gos"))
-                                {
-                                    let mut versions: Vec<_> = entries
-                                        .flatten()
-                                        .map(|e| e.path())
-                                        .filter(|p| p.join("bin/go").is_file())
-                                        .collect();
-                                    versions.sort();
-                                    for root in versions.into_iter().rev() {
-                                        let title = root
-                                            .file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy()
-                                            .into_owned();
-                                        menu = menu.item(PopupMenuItem::new(title).on_click(
-                                            w.listener_for(&view, move |s, _, _, cx| {
-                                                s.studio.state.profile.go_root = Some(root.clone());
-                                                s.studio.save(&s.data_dir);
-                                                cx.notify()
-                                            }),
-                                        ))
-                                    }
-                                }
-                                menu
-                            }),
-                    );
+                    body = body.child(self.runtime_button(Runtime::Go, 0, cx));
                 }
                 body = body.child(action(
                     "start-debug",
@@ -759,6 +712,12 @@ impl Workspace {
                             Ok(())
                         },
                     ));
+                // The versions of the languages the project runs on: one choice each.
+                let mut versions = row().child(tr("语言版本", "Versions"));
+                for (i, rt) in [Runtime::Go, Runtime::Node, Runtime::Python, Runtime::Php, Runtime::Rust].into_iter().enumerate() {
+                    versions = versions.child(self.runtime_button(rt, i + 1, cx));
+                }
+                body = body.child(versions);
                 let mut keys = row().child(tr("运行快捷键", "Run key"));
                 for (i, key) in ["", "f7", "f8", "f9"].into_iter().enumerate() {
                     keys = keys.child(

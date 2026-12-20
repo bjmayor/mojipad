@@ -30,6 +30,7 @@ pub mod mojibake;
 pub mod notebook;
 pub mod novel;
 pub mod recent;
+pub mod runtimes;
 pub mod remote;
 pub mod scm;
 pub mod terminal;

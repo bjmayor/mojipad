@@ -804,6 +804,12 @@ impl Workspace {
                 return None;
             }
         };
+        // The project's versions of Go, Node, Python …, once the shell has run its own start-up files.
+        if remote.is_none()
+            && let Some(line) = self.runtime_shell_line(program.as_ref().map(|(p, _)| p.as_str()), cwd.as_deref())
+        {
+            session.write(format!("{line}\r").into_bytes());
+        }
         if let Some((a, resume)) = agent {
             session.write(format!("{}\r", a.command(resume, full_access)).into_bytes());
         }
@@ -846,18 +852,23 @@ impl Workspace {
         if self.remote_shell().is_some() {
             return Err("Local projects only".into());
         }
-        // GVM may set GOROOT to a different compiler than the first go on PATH.
+        // The versions the project settled on (Go, Node, Python, PHP, Rust) come first for every
+        // program it runs: a gvm that makes another Go the default must not win here, and
         // Delve builds with the same toolchain as the project's run and test jobs.
-        let go = matches!(job.program.as_str(), "go" | "dlv").then(|| self.project_go_root()).flatten();
-        let exe = match &go {
-            Some(root) if job.program == "go" => root.join("bin").join(if cfg!(windows) { "go.exe" } else { "go" }),
-            _ => job.resolve()?,
+        let acts = if job.dir.starts_with(self.sidebar.root.as_deref().unwrap_or(std::path::Path::new("/nonexistent"))) { self.runtime_activations() } else { Vec::new() };
+        let first: Vec<PathBuf> = acts.iter().flat_map(|a| a.path.iter().cloned()).collect();
+        let found = first.iter().find_map(|d| {
+            [job.program.clone(), format!("{}.exe", job.program)].into_iter().map(|n| d.join(n)).find(|p| p.is_file())
+        });
+        let exe = match found {
+            Some(p) => p,
+            None => job.resolve()?,
         };
-        let first: Vec<_> = go.iter().map(|root| root.join("bin")).collect();
         let path = mojipad_core::servers::spawn_path_with(&first, &exe);
-        let mut env = vec![("PATH".into(), path.to_string_lossy().into_owned())];
-        if let Some(root) = go {
-            env.push(("GOROOT".into(), root.to_string_lossy().into_owned()));
+        let mut env: Vec<(String, String)> = vec![("PATH".into(), path.to_string_lossy().into_owned())];
+        let (home, gopath) = (dirs::home_dir().unwrap_or_default(), std::env::var("GOPATH").ok());
+        for a in &acts {
+            env.extend(a.process_vars(&home, gopath.as_deref()));
         }
         let session = Session::spawn(Spawn {
             cwd: Some(job.dir.clone()),

@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::actions::*;
 
 mod studio;
+mod runtimes;
 mod ai;
 mod appearance;
 mod bigedit;
@@ -122,6 +123,8 @@ struct Settings {
     /// Claude in Chrome: `Some(true)` starts Claude Code with `--chrome`, `Some(false)` with
     /// `--no-chrome`, `None` leaves it to Claude Code's own setting.
     claude_chrome: Option<bool>,
+    /// Where to look for installed versions of Go, Node …, instead of the home folder (for tests).
+    runtime_home: Option<String>,
     /// DeepSeek Harness's `dsh`, when it is not on the PATH or in its app.
     deepseek_command: Option<String>,
     /// Where Claude Code keeps its files, when not `CLAUDE_CONFIG_DIR` / `~/.claude`.
@@ -159,6 +162,7 @@ impl Default for Settings {
             claude_command: None,
             codex_command: None,
             claude_chrome: None,
+            runtime_home: None,
             deepseek_command: None,
             claude_config_dir: None,
             tells: false,
@@ -423,6 +427,7 @@ pub struct Workspace {
     ai_agents: Vec<ai_panel::HostedAgent>,
     /// The native Claude Code conversations, one per project.
     agent_chats: Vec<agent_chat::AgentChat>,
+    runtime_cache: runtimes::RuntimeCache,
     studio: studio::Studio,
     chat: chat::Chat,
     /// In-window project switches keep conversations and drafts separate.
@@ -624,6 +629,7 @@ impl Workspace {
             terms: Default::default(),
             ai_agents: Vec::new(),
             agent_chats: Vec::new(),
+            runtime_cache: Default::default(),
             studio: Default::default(),
             chat,
             project_chats: Default::default(),
@@ -2480,6 +2486,7 @@ impl Workspace {
             });
 
         let lsp_btn = self.render_lsp_button(cx);
+        let runtime_chip = self.render_runtime_chip(doc, cx);
         let index_label = self.index_status().map(|m| div().text_xs().text_color(cx.theme().muted_foreground).child(m));
         let vim_label = self.vim_status().map(|m| {
             div().px_1().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().primary).child(m)
@@ -2535,6 +2542,7 @@ impl Workspace {
                     language_label(&lang)
                 },
             ))
+            .when_some(runtime_chip, |bar, b| bar.right(b))
             .when_some(lsp_btn, |bar, b| bar.right(b))
             .when_some(vcs_btn, |bar, b| bar.right(b))
             .right(eol_btn)

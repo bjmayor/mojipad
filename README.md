@@ -109,7 +109,7 @@ file (`<meta charset>`, `# coding:`) respected.
 Choose **Tools** in the title bar and dock the panel left, right or below the editor. Quick tabs switch between Run, AI, Calls, Outline and Issues. Project Preferences can swap the sidebar and chat, add a run shortcut and keep a local font and theme. The active window determines the app theme. Preferences and command favorites live in local app data.
 
 - **Run & Terminal** uses nearby Cargo, Go, frontend, Flutter, Swift, Python, PHP and Godot manifests. Save first. F5 runs, F6 filters tests by the preceding test declaration and Shift+F5 repeats. Filters depend on the test framework. Godot runs tests/run.gd if present and falls back to a headless editor check. Click a diagnostic to jump, save commands, rename terminals or split with ◫. Switching projects keeps terminal sessions separate.
-- **Debug** starts pdb for Python, Delve for Go or LLDB for a built executable. For Go projects the debugger menu can select an installed GVM version for running, testing and debugging. At the debugger prompt use the panel for breakpoints, stepping, locals and stack traces.
+- **Debug** starts pdb for Python, Delve for Go or LLDB for a built executable. The Go version used for running, testing and debugging is the project's (see *Versions of Go, Node, Python, PHP and Rust* below). At the debugger prompt use the panel for breakpoints, stepping, locals and stack traces.
 - **AI Tasks and Review** lists built-in chat activity and estimates Claude Code and Codex status from terminal output. In a Git project choose Start before a task and Collect afterwards. Review includes all intervening working tree edits and non-ignored new files. Compare, mark as kept or confirm a restore. Restoring a new file deletes it. Later edits block restoration. Reviews last for the window session.
 - **Navigation and APIs** adds definition previews, current function signatures, name-based caller trees, bookmarks and jump history. Pick related repositories to search up to 500 results. Match a URL on the current line to Go routes, handlers and HTTP files. Open a request and send it manually to inspect its response.
 - **Worktrees and Database** accepts a branch and destination to create a checkout or two branches to compare. Refresh to switch or remove without force. Database uses installed psql, mysql and redis-cli clients and their local connection defaults. Enter a database or Redis host for column or key discovery. Confirm queries twice. History stays in memory. Keep passwords out of queries and command favorites.
@@ -485,6 +485,23 @@ the index otherwise.
   Project files can only name *versions*. Mojipad never runs a program
   that comes inside the project, so opening a file from an untrusted
   repository can't run its code.
+- **Versions of Go, Node, Python, PHP and Rust.** The status bar shows the
+  version the project uses for the file you are editing (`Go 1.25.0`, `Node.js
+  18.20.7` …); click it to choose another, or *Automatic* (what the project's
+  files ask for: `go.mod`'s `go` / `toolchain` line, `.go-version`, `.nvmrc`,
+  `.python-version`, `.php-version`, `rust-toolchain.toml`, `.tool-versions`,
+  `mise.toml`) or *System* (change nothing). *Project Preferences* in the Studio
+  panel has all five. The choice is kept in Mojipad's own data for the project,
+  not in your repository, and it is used everywhere a program starts: **new
+  terminals** (the shell is typed one line after it has run your own start-up
+  files, so gvm or nvm setting another default does not win; for Go that also sets
+  `GOPATH`, using gvm's package set for that release), **run, test and debug
+  tasks**, and the **language servers**. Versions are found in gvm, goenv, asdf,
+  mise, `~/sdk` and Go's own downloaded toolchains for Go; nvm, fnm, volta, asdf,
+  mise and Homebrew for Node; pyenv, uv, asdf, mise, Homebrew and python.org for
+  Python (and a `.venv` in the project, when you choose it); phpenv, phpbrew,
+  asdf, mise and Homebrew's `php@8.x` for PHP; rustup toolchains for Rust. A terminal that is already
+  open keeps what it had.
 
 **Folder tools** (File menu):
 - *Find in Folder* (⇧⌘F) searches every text file in a folder **whatever its

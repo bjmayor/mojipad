@@ -88,6 +88,10 @@ struct Profile {
     roots: Vec<PathBuf>,
     local: Option<(appearance::Appearance, f32)>,
     hotkey: String,
+    /// What the project chose for each runtime ("go", "node" …): a version, "system", "venv:.venv".
+    /// Left out: what its files ask for.
+    runtimes: std::collections::BTreeMap<String, String>,
+    /// What an earlier Go picker kept: read as the choice for "go" when that has none.
     go_root: Option<PathBuf>,
     full_access_root: Option<PathBuf>,
 }
@@ -210,21 +214,6 @@ impl Workspace {
         })
     }
 
-    pub(super) fn project_go_root(&self) -> Option<PathBuf> {
-        self.studio
-            .state
-            .profile
-            .go_root
-            .clone()
-            .or_else(|| std::env::var_os("GOROOT").map(PathBuf::from))
-            .filter(|path| {
-                path.is_absolute()
-                    && path
-                        .join("bin")
-                        .join(if cfg!(windows) { "go.exe" } else { "go" })
-                        .is_file()
-            })
-    }
     pub(super) fn global_settings(&self) -> Settings {
         let mut settings = self.settings.clone();
         if let Some((a, f)) = &self.studio.global {
