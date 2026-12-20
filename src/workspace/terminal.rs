@@ -788,6 +788,7 @@ impl Workspace {
     /// the user, when it can't start.
     pub(super) fn spawn_session(&mut self, dir: Option<PathBuf>, agent: Option<(Agent, bool)>, window: &mut Window, cx: &mut Context<Self>) -> Option<(Session, String, bool)> {
         let remote = if dir.is_none() { self.remote_shell() } else { None };
+        let on_a_server = remote.is_some();
         let cwd = dir.or_else(|| self.default_root()).or_else(dirs::home_dir);
         let full_access = agent.is_some() && remote.is_none() && self.agent_full_access()
             && cwd.as_deref() == self.agent_access_root();
@@ -805,7 +806,7 @@ impl Workspace {
             }
         };
         // The project's versions of Go, Node, Python …, once the shell has run its own start-up files.
-        if remote.is_none()
+        if !on_a_server
             && let Some(line) = self.runtime_shell_line(program.as_ref().map(|(p, _)| p.as_str()), cwd.as_deref())
         {
             session.write(format!("{line}\r").into_bytes());

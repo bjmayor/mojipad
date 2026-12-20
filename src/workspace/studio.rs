@@ -122,6 +122,36 @@ pub(super) struct Studio {
     refresh: Option<Task<()>>,
 }
 impl Studio {
+    /// The project the tools belong to.
+    pub(super) fn project_root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    /// What the project chose for each runtime; what an earlier Go picker kept counts as the choice for Go.
+    pub(super) fn runtime_settings(&self) -> std::collections::BTreeMap<String, String> {
+        let p = &self.state.profile;
+        let mut m = p.runtimes.clone();
+        if !m.contains_key("go")
+            && let Some(name) = p.go_root.as_deref().and_then(Path::file_name)
+        {
+            m.insert("go".into(), name.to_string_lossy().trim_start_matches("go").to_string());
+        }
+        m
+    }
+
+    /// Keep a choice for `key` ("go", "node" …), or none (what the project's files ask for), and save it.
+    pub(super) fn set_runtime_setting(&mut self, key: &str, value: Option<String>, data: &Path) {
+        let p = &mut self.state.profile;
+        p.runtimes.retain(|k, _| k != key);
+        if let Some(v) = value {
+            p.runtimes.insert(key.to_string(), v);
+        }
+        if key == "go" {
+            p.go_root = None;
+        }
+        self.save(data);
+    }
+
     fn profile_path(&self, data: &Path) -> Option<PathBuf> {
         Some(
             mojipad_core::session::project_layout_file(data, self.root.as_ref()?)

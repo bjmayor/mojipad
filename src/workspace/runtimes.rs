@@ -105,19 +105,12 @@ impl Workspace {
     /// The local project the choices belong to.
     fn runtime_root(&self) -> Option<PathBuf> {
         let root = self.sidebar.root.clone()?;
-        (self.studio.root.as_deref() == Some(root.as_path()) && self.remote_folder().is_none()).then_some(root)
+        (self.studio.project_root() == Some(root.as_path()) && self.remote_folder().is_none()).then_some(root)
     }
 
     /// The project's choices as kept: what an earlier Go picker kept is read as the same choice.
     fn runtime_settings(&self) -> BTreeMap<String, String> {
-        let p = &self.studio.state.profile;
-        let mut m = p.runtimes.clone();
-        if !m.contains_key("go")
-            && let Some(name) = p.go_root.as_deref().and_then(std::path::Path::file_name)
-        {
-            m.insert("go".into(), name.to_string_lossy().trim_start_matches("go").to_string());
-        }
-        m
+        self.studio.runtime_settings()
     }
 
     pub(super) fn runtime_choice(&self, rt: Runtime) -> Choice {
@@ -185,23 +178,8 @@ impl Workspace {
         if self.runtime_root().is_none() {
             return;
         }
-        let p = &mut self.studio.state.profile;
-        p.runtimes.retain(|k, _| k != rt.key());
-        match choice.setting() {
-            Some(s) => {
-                p.runtimes.insert(rt.key().to_string(), s);
-            }
-            None => {
-                // "Auto" also ends what an earlier Go picker kept.
-                if rt == Runtime::Go {
-                    p.go_root = None;
-                }
-            }
-        }
-        if rt == Runtime::Go && choice != Choice::Auto {
-            p.go_root = None;
-        }
-        self.studio.save(&self.data_dir);
+        let data = self.data_dir.clone();
+        self.studio.set_runtime_setting(rt.key(), choice.setting(), &data);
         self.runtime_forget();
         // The language servers run on the runtime too.
         self.lsp_reread_pins(cx);
@@ -319,7 +297,20 @@ impl Workspace {
         let rt = runtime_of_language(&doc.editor.read(cx).language_name())?;
         let (label, warn) = self.runtime_label(rt);
         let view = cx.entity();
-        let button = Button::new("runtime").ghost().xsmall().label(label).tooltip(format!("{} {}", rt.name(), tr("版本：用于这个项目的终端、运行任务和语言服务器", "version: for this project's terminals, run tasks and language servers")));
+        // Why this version: the user chose it, or a file asked for it.
+        let why = match self.runtime_resolved(rt).map(|r| r.source) {
+            Some(Source::Chosen) => tr("你选的", "chosen by you").to_string(),
+            Some(Source::Pinned { file, wanted, minimum }) => {
+                let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                format!("{name}: {wanted}{}", if minimum { tr("（至少）", " (at least)") } else { "" })
+            }
+            None => tr("没有改动环境", "the environment is left as it is").to_string(),
+        };
+        let button = Button::new("runtime")
+            .ghost()
+            .xsmall()
+            .label(label)
+            .tooltip(format!("{} {} · {why}", rt.name(), tr("版本：用于这个项目的终端、运行任务和语言服务器", "version: for this project's terminals, run tasks and language servers")));
         let button = if warn { button.text_color(cx.theme().warning) } else { button };
         Some(button.dropdown_menu_with_anchor(Anchor::BottomRight, move |menu: PopupMenu, window, cx| view.read(cx).runtime_menu(rt, menu, window, &view)).into_any_element())
     }
