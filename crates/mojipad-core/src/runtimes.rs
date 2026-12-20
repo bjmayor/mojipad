@@ -619,6 +619,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&h);
     }
 
+    // gvm is a tool of unix shells: its paths here are written with `/`.
+    #[cfg(unix)]
     #[test]
     fn go_under_gvm_gets_its_own_package_set_and_others_leave_a_gvm_one() {
         let h = home("gopath");
