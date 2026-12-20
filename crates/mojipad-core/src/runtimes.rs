@@ -318,7 +318,7 @@ pub fn find_at_least(l: &Layout, rt: Runtime, min: &str) -> Option<Install> {
         return Some(same);
     }
     let floor = version_key(min);
-    installed(l, rt).into_iter().filter(|i| version_key(&i.version) >= floor).last()
+    installed(l, rt).into_iter().rfind(|i| version_key(&i.version) >= floor)
 }
 
 /// Virtual environments in a project (`.venv`, `venv`): what the user chooses
@@ -707,9 +707,9 @@ mod tests {
         assert!(sh.contains("export PATH='/g/pkg/bin':'/g/bin':'/n/bin':\"$PATH\"\n"), "{sh}");
         assert!(sh.contains("*/.gvm/pkgsets/*) export GOPATH=\"$HOME/go\""), "{sh}");
         assert!(sh.contains("'Go 1.25 · Node.js 20'"), "{sh}");
-        let fish = script(&[a.clone()], Shell::Fish);
+        let fish = script(std::slice::from_ref(&a), Shell::Fish);
         assert!(fish.contains("set -gx GOROOT '/g'") && fish.contains("set -gx PATH '/g/pkg/bin' '/g/bin' $PATH"), "{fish}");
-        let ps = script(&[a.clone()], Shell::PowerShell);
+        let ps = script(std::slice::from_ref(&a), Shell::PowerShell);
         assert!(ps.contains("$env:GOROOT = '/g'"), "{ps}");
         let cmd = script(&[a], Shell::Cmd);
         assert!(cmd.contains("set \"GOROOT=/g\"") && cmd.contains("set \"PATH=/g/pkg/bin;/g/bin;%PATH%\""), "{cmd}");
