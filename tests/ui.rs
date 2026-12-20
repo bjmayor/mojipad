@@ -1328,7 +1328,7 @@ async fn a_projects_runtime_versions_reach_its_terminals(cx: &mut TestAppContext
     choose(cx, "go", "1.23.12");
     assert_eq!(label(cx, "go"), "Go 1.23.12");
     cx.update_window(h, |_, window, cx| window.press("ctrl-`", cx)).unwrap();
-    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("launch.txt")).is_ok_and(|l| l.starts_with(" . '") && l.contains("/runtimes/"))), "{:?}", std::fs::read_to_string(project.join("launch.txt")));
+    assert!(wait_for(cx, |_| std::fs::read_to_string(project.join("launch.txt")).is_ok_and(|l| l.starts_with(". '") && l.contains("/runtimes/"))), "{:?}", std::fs::read_to_string(project.join("launch.txt")));
     let sh = script(cx).unwrap();
     assert!(sh.contains(&format!("export GOROOT='{}'", home.join(".gvm/gos/go1.23.12").display())), "{sh}");
     assert!(sh.contains("*/.gvm/pkgsets/*) export GOPATH=\"$HOME/go\""), "no package set made for it, so a gvm one left in the shell is put back: {sh}");

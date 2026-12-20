@@ -712,12 +712,6 @@ impl Workspace {
                             Ok(())
                         },
                     ));
-                // The versions of the languages the project runs on: one choice each.
-                let mut versions = row().child(tr("语言版本", "Versions"));
-                for (i, rt) in [Runtime::Go, Runtime::Node, Runtime::Python, Runtime::Php, Runtime::Rust].into_iter().enumerate() {
-                    versions = versions.child(self.runtime_button(rt, i + 1, cx));
-                }
-                body = body.child(versions);
                 let mut keys = row().child(tr("运行快捷键", "Run key"));
                 for (i, key) in ["", "f7", "f8", "f9"].into_iter().enumerate() {
                     keys = keys.child(
@@ -739,6 +733,12 @@ impl Workspace {
                     )
                 }
                 body = body.child(keys)
+                // The versions of the languages the project runs on: one choice each.
+                let mut versions = row().child(tr("语言版本", "Versions"));
+                for (i, rt) in [Runtime::Go, Runtime::Node, Runtime::Python, Runtime::Php, Runtime::Rust].into_iter().enumerate() {
+                    versions = versions.child(self.runtime_button(rt, i + 1, cx));
+                }
+                body = body.child(versions);
             }
             Search | Notes | Routes | Godot | Story => {
                 let mode = match tab {
