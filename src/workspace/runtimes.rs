@@ -270,7 +270,9 @@ impl Workspace {
             let label = format!("{} {} ({})", tr("项目里的", "In the project:"), v.name, v.version.split(' ').next().unwrap_or(""));
             menu = menu.item(PopupMenuItem::new(label).checked(choice == Choice::Venv(name.clone())).on_click(window.listener_for(view, move |this, _, window, cx| this.set_runtime_choice(rt, Choice::Venv(name.clone()), window, cx))));
         }
-        for i in installed {
+        // The same version from two places (gvm and Go's own download) is one entry.
+        let mut seen = std::collections::HashSet::new();
+        for i in installed.into_iter().filter(|i| seen.insert(i.version.clone())) {
             let version = i.version.clone();
             let checked = matches!(&choice, Choice::Version(v) if *v == i.version);
             menu = menu.item(PopupMenuItem::new(format!("{}   {}", i.version, i.manager)).checked(checked).on_click(window.listener_for(view, move |this, _, window, cx| this.set_runtime_choice(rt, Choice::Version(version.clone()), window, cx))));

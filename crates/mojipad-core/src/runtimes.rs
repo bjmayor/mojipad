@@ -245,7 +245,9 @@ pub fn installed(l: &Layout, rt: Runtime) -> Vec<Install> {
             scan(rt, &place(l.dir("VOLTA_HOME", ".volta").join("tools/image/node"), "bin", "volta", "node"), &mut out);
             scan(rt, &place(asdf.join("nodejs"), "bin", "asdf", "node"), &mut out);
             scan(rt, &place(mise.join("node"), "bin", "mise", "node"), &mut out);
-            scan(rt, &place(PathBuf::from("/usr/local/n/versions/node"), "bin", "n", "node"), &mut out);
+            if l.system {
+                scan(rt, &place(PathBuf::from("/usr/local/n/versions/node"), "bin", "n", "node"), &mut out);
+            }
             brew(l, rt, &["node"], "bin", "node", &mut out);
         }
         Runtime::Python => {
@@ -277,6 +279,10 @@ pub fn installed(l: &Layout, rt: Runtime) -> Vec<Install> {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let bin = e.path().join("bin");
+                // The ones for another processor are not what this computer runs.
+                if !toolchain_is_for_this_computer(&name) {
+                    continue;
+                }
                 if has_program(&bin, "rustc") {
                     out.push(Install { rt, version: toolchain_short(&name), manager: "rustup", root: e.path(), bin, name });
                 }
@@ -289,6 +295,17 @@ pub fn installed(l: &Layout, rt: Runtime) -> Vec<Install> {
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     out.retain(|i| seen.insert(canon(&i.root)));
     out
+}
+
+/// A rustup toolchain's name says which processor it is for (`stable-aarch64-apple-darwin`);
+/// one that says nothing (a linked custom toolchain) is kept.
+fn toolchain_is_for_this_computer(name: &str) -> bool {
+    let others: &[&str] = match std::env::consts::ARCH {
+        "aarch64" => &["-x86_64-", "-i686-", "-i586-", "-armv7-", "-arm-", "-riscv64", "-powerpc", "-s390x-"],
+        "x86_64" => &["-aarch64-", "-i686-", "-i586-", "-armv7-", "-arm-", "-riscv64", "-powerpc", "-s390x-"],
+        _ => &[],
+    };
+    !others.iter().any(|a| name.contains(a))
 }
 
 /// `stable-aarch64-apple-darwin` → `stable`, `1.85.0-x86_64-unknown-linux-gnu` → `1.85.0`.
@@ -426,7 +443,8 @@ pub enum Shell {
 impl Shell {
     /// The shell a program is, from its name.
     pub fn of(program: &str) -> Option<Shell> {
-        let name = Path::new(program).file_name()?.to_string_lossy().to_lowercase();
+        // Either kind of separator: the program may be a Windows path.
+        let name = program.rsplit(['/', '\\']).next()?.to_lowercase();
         let name = name.trim_end_matches(".exe");
         match name {
             "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" => Some(Shell::Posix),
@@ -635,17 +653,21 @@ mod tests {
         file(&h.join(".local/share/uv/python/cpython-3.13.0-macos-aarch64-none/bin/python3"));
         file(&h.join(".phpenv/versions/8.2.10/bin/php"));
         file(&h.join(".phpbrew/php/php-8.3.4/bin/php"));
-        file(&h.join(".rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc"));
-        file(&h.join(".rustup/toolchains/1.85.0-aarch64-apple-darwin/bin/rustc"));
-        file(&h.join(".rustup/toolchains/nightly-2024-08-01-x86_64-unknown-linux-gnu/bin/rustc"));
+        let host = if std::env::consts::ARCH == "aarch64" { "aarch64-apple-darwin" } else { "x86_64-apple-darwin" };
+        let other = if std::env::consts::ARCH == "aarch64" { "x86_64-apple-darwin" } else { "aarch64-apple-darwin" };
+        file(&h.join(format!(".rustup/toolchains/stable-{host}/bin/rustc")));
+        file(&h.join(format!(".rustup/toolchains/1.85.0-{host}/bin/rustc")));
+        file(&h.join(format!(".rustup/toolchains/nightly-2024-08-01-{host}/bin/rustc")));
+        // One for the other processor is left out.
+        file(&h.join(format!(".rustup/toolchains/beta-{other}/bin/rustc")));
         let l = Layout::at(&h);
         assert_eq!(versions(&l, Runtime::Node), [("22.1.0".into(), "fnm"), ("21.0.0".into(), "volta"), ("20.11.0".into(), "nvm"), ("18.20.7".into(), "nvm")]);
         assert_eq!(versions(&l, Runtime::Python), [("3.13.0".into(), "uv"), ("3.12.1".into(), "pyenv")]);
         assert_eq!(versions(&l, Runtime::Php), [("8.3.4".into(), "phpbrew"), ("8.2.10".into(), "phpenv")]);
         let rust = versions(&l, Runtime::Rust);
-        assert!(rust.contains(&("stable".into(), "rustup")) && rust.contains(&("1.85.0".into(), "rustup")) && rust.contains(&("nightly-2024-08-01".into(), "rustup")), "{rust:?}");
+        assert!(rust.contains(&("1.85.0".into(), "rustup")) && rust.contains(&("nightly-2024-08-01".into(), "rustup")) && !rust.iter().any(|(v, _)| v == "beta"), "{rust:?}");
         let r = activate(&l, &find(&l, Runtime::Rust, "1.85").unwrap());
-        assert_eq!(r.vars, [("RUSTUP_TOOLCHAIN".to_string(), "1.85.0-aarch64-apple-darwin".to_string())]);
+        assert_eq!(r.vars, [("RUSTUP_TOOLCHAIN".to_string(), format!("1.85.0-{host}"))]);
         let n = activate(&l, &find(&l, Runtime::Node, "20").unwrap());
         assert_eq!(n.path, [h.join(".nvm/versions/node/v20.11.0/bin")]);
         assert_eq!(n.label, "Node.js 20.11.0");
@@ -681,6 +703,17 @@ mod tests {
         assert_eq!(a.vars, [("VIRTUAL_ENV".to_string(), proj.join(".venv").to_string_lossy().into_owned())]);
         assert!(venvs(&h).is_empty());
         let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// What this computer has installed, as the developer's own setup shows it (versions only).
+    #[test]
+    #[ignore = "looks at the real home folder of whoever runs it"]
+    fn the_real_computer_lists_its_versions() {
+        let Some(l) = Layout::from_env() else { return };
+        for rt in Runtime::ALL {
+            let all = installed(&l, rt);
+            println!("{}: {}", rt.name(), all.iter().map(|i| format!("{} ({})", i.version, i.manager)).collect::<Vec<_>>().join(", "));
+        }
     }
 
     #[test]

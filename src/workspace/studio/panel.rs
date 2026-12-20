@@ -732,7 +732,7 @@ impl Workspace {
                         .selected(p.hotkey == key),
                     )
                 }
-                body = body.child(keys)
+                body = body.child(keys);
                 // The versions of the languages the project runs on: one choice each.
                 let mut versions = row().child(tr("语言版本", "Versions"));
                 for (i, rt) in [Runtime::Go, Runtime::Node, Runtime::Python, Runtime::Php, Runtime::Rust].into_iter().enumerate() {
